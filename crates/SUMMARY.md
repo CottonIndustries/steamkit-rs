@@ -163,7 +163,7 @@ Typical path: read §3 of the guide for the shape, find the module in `FILE_INDE
 Pins and the refresh procedure live in **`DEPENDENCIES.md`**; that file is the single maintenance reference. In brief:
 
 - Pins: SteamKit2 `94812dc3` + fixes through `a84877dea`, protobufs `bdb3957d`, `CURRENT_PROTOCOL` 65581, bundled protoc 3.3.0.
-- 36 direct dependencies; only `flate2` 1.1.11 (patch), `dashmap` 7 (release candidate), `windows` 0.63+ and `rsa` 0.10.1 are pending.
+- 36 direct dependencies; only `dashmap` 7 (release candidate) is held back. All others are at their latest stable versions.
 - The 1.1.0 dependency refresh moves `prost` to 0.14.6, `windows` to 0.101.0 and `zstd` to 0.14.5 (which bundles zstd 1.6.0, containing the CVE-2026-124851 fix).
 - A version bump touches the workspace `Cargo.toml`, the protos pin in `crates/steamkit/Cargo.toml`, `Cargo.lock`, the root `README.md` and the two crate READMEs, then tags and releases.
 - Gates: `cargo check --workspace --all-targets`, then `cargo test --workspace --no-fail-fast` (502 tests), then the live checks — QR logon, TCP and WebSocket, a soak, the proxy tunnel and the CDN sample.
