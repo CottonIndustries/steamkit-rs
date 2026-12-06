@@ -1,6 +1,6 @@
 # Dependencies and maintenance
 
-Last audited: **2026-11-09**. Crate **1.0.3**, MSRV **1.89**, edition 2021.
+Last audited: **2026-12-06**. Crate **1.1.0**, MSRV **1.89**, edition 2021.
 This file is the dependency inventory. Architecture is in `SUMMARY.md` and `DEVELOPER_GUIDE.md`;
 file locations are in `FILE_INDEX.md`.
 
@@ -8,22 +8,22 @@ file locations are in `FILE_INDEX.md`.
 
 | Crate | Manifest | Locked | Latest stable | Action |
 |---|---|---|---|---|
-| prost | `0.14` | 0.14.4 | 0.14.4 | current |
-| prost-types | `0.14` | 0.14.4 | 0.14.4 | current |
-| prost-build | `0.14` | 0.14.4 | 0.14.4 | current |
+| prost | `0.14` | 0.14.6 | 0.14.6 | current |
+| prost-types | `0.14` | 0.14.6 | 0.14.6 | current |
+| prost-build | `0.14` | 0.14.6 | 0.14.6 | current |
 | protoc-bin-vendored | `3` | 3.3.0 | 3.3.0 | current |
 | tokio | `1` | 1.54.1 | 1.54.1 | current |
 | tokio-util | `0.7` | 0.7.20 | 0.7.20 | current |
 | async-trait | `0.1` | 0.1.92 | 0.1.92 | current |
 | futures | `0.3` | 0.3.34 | 0.3.34 | current |
 | thiserror | `2` | 2.0.21 | 2.0.21 | current |
-| anyhow | `1` | 1.0.104 | 1.0.104 | current |
+| anyhow | `1` | 1.0.105 | 1.0.105 | current |
 | tracing | `0.1` | 0.1.44 | 0.1.44 | current |
 | tracing-subscriber | `0.3` | 0.3.23 | 0.3.23 | current |
-| bytes | `1` | 1.12.1 | 1.12.1 | current |
+| bytes | `1` | 1.12.2 | 1.12.2 | current |
 | hex | `0.4` | 0.4.3 | 0.4.3 | current |
 | base64 | `0.23` | 0.23.1 | 0.23.1 | current |
-| rand | `0.10` | 0.10.3 | 0.10.3 | current |
+| rand | `0.10` | 0.10.4 | 0.10.4 | current |
 | serde | `1` | 1.0.229 | 1.0.229 | current |
 | serde_json | `1` | 1.0.154 | 1.0.154 | current |
 | percent-encoding | `2` | 2.3.2 | 2.3.2 | current |
@@ -33,14 +33,16 @@ file locations are in `FILE_INDEX.md`.
 | ecb | `0.2` | 0.2.1 | 0.2.1 | current |
 | hmac | `0.13` | 0.13.0 | 0.13.0 | current |
 | sha1 | `0.11` | 0.11.0 | 0.11.0 | current |
-| sha2 | `0.11` | 0.11.1 | 0.11.1 | current |
+| sha2 | `0.11` | 0.11.3 | 0.11.3 | current |
 | md-5 | `0.11` | 0.11.0 | 0.11.0 | current |
 | rsa | `0.10` | 0.10.0 | 0.10.0 | current (as of 2026-11-09 19:31 UTC) |
-| crc32fast | `1` | 1.5.4 | 1.5.4 | current |
-| zstd | `0.14` | 0.14.3 | 0.14.3 | current |
-| flate2 | `1` | 1.1.10 | 1.1.11 | `cargo update` |
+| crc32fast | `1` | 1.5.6 | 1.5.6 | current |
+| zstd | `0.14` | 0.14.5 | 0.14.5 | current |
+| flate2 | `1` | 1.1.11 | 1.1.11 | current |
 | dashmap | `6` | 6.2.1 | 6.2.1 (7.0.0-rc2 only) | wait for 7.0.0 stable |
 | parking_lot | `0.13` | 0.13.0 | 0.13.0 | current (0.12.5 also via tokio) |
 | reqwest | `0.13` | 0.13.5 | 0.13.5 | current |
 | tokio-tungstenite | `0.30` | 0.30.0 | 0.30.0 | current |
-| windows | `0.62` | 0.62.2 | 0.62.2 | current; next major when 0.63+ |
+| windows | `0.101` | 0.101.0 | 0.101.0 | current |
+
+The 2026-12-06 refresh applied 10 compatible crate updates plus the `windows` 0.101.0 major (Microsoft's unified versioning; no `steamkit-nethook` source changes were needed), and `zstd` now bundles zstd 1.6.0 with the CVE-2026-124851 fix.

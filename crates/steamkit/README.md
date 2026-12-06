@@ -2,13 +2,13 @@
 
 A Rust port of [SteamKit2](https://github.com/SteamRE/SteamKit), the .NET library for talking to the Steam network.
 
-**Complete port of SteamKit2 4.0.0-Beta.1**, including the post-Beta.1 fixes through `7c6e2f030` - every public type, sample and test file, with no known behavioural gaps.
+**Complete port of SteamKit2 4.0.0-Beta.1**, including the post-Beta.1 fixes through `a84877dea` - every public type, sample and test file, with no known behavioural gaps.
 
 The package is `steamkit-rs` (the `steamkit` name was taken on crates.io), but the library is called `steamkit`:
 
 ```toml
 [dependencies]
-steamkit-rs = "1.0.3"
+steamkit-rs = "1.1.0"
 tokio = { version = "1", features = ["full"] }
 ```
 

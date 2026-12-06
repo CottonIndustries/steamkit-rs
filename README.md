@@ -4,10 +4,11 @@ A Rust port of [SteamKit2](https://github.com/SteamRE/SteamKit), the .NET librar
 
 ## Status
 
-**Complete.** This is a full port of SteamKit2 **4.0.0-Beta.1** (commit `94812dc3`), including the post-Beta.1 fixes through `7c6e2f030` (`4.0.0-Beta.2` + 15): every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, with no known behavioural gaps. The crate is **1.0.3**.
+**Complete.** This is a full port of SteamKit2 **4.0.0-Beta.1** (commit `94812dc3`), including the post-Beta.1 fixes through `a84877dea` (`4.0.0-Beta.2` + 18): every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, with no known behavioural gaps. The crate is **1.1.0**.
 
-- 494 tests pass (`cargo test --workspace --no-fail-fast`); the live tests are `#[ignore]`d.
-- Protocol pins: SteamKit2 `94812dc3` (base) + fixes through `7c6e2f030`, Protobufs `bdb3957d`.
+- 502 tests pass (`cargo test --workspace --no-fail-fast`); the live tests are `#[ignore]`d.
+- Protocol pins: SteamKit2 `94812dc3` (base) + fixes through `a84877dea`, Protobufs `bdb3957d`.
+- Port includes the Steam mobile-app enum sync (EOSType/OS/EResult renames and new TVOS values) and the dependency refresh (prost 0.14.6, windows 0.101.0, zstd 0.14.5 with zstd 1.6.0 CVE fix).
 
 It covers the CM protocol (TCP, WebSocket and UDP transports, channel encryption), the handlers (`SteamUser`, `SteamFriends`, `SteamApps`, unified messages, game coordinator, ...), the authentication flows (credentials and QR code), the Web API, the CDN client and depot manifests. It also ports SteamKit's tooling: the `.steamd` code generator, the protobuf dumper, and the NetHook2 DLL plus its dump analyzer.
 
@@ -15,7 +16,7 @@ It covers the CM protocol (TCP, WebSocket and UDP transports, channel encryption
 
 ```toml
 [dependencies]
-steamkit-rs = "1.0.3"
+steamkit-rs = "1.1.0"
 ```
 
 The package is `steamkit-rs` on crates.io (the `steamkit` name was taken), but the library is still called `steamkit`:
