@@ -70,7 +70,7 @@ fn detect_os_type() -> EOSType {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        EOSType::Unknown
+        EOSType::OSUnknown
     }
 }
 
@@ -117,7 +117,7 @@ fn detect_windows_os_type() -> EOSType {
             3 => EOSType::Windows81, // Also Server 2012 R2
             _ => EOSType::WinUnknown,
         },
-        10 if build >= 22000 => EOSType::Win11,
+        10 if build >= 22000 => EOSType::Windows11,
         10 => EOSType::Windows10, // Also Server 2016, Server 2019, Server 2022
         _ => EOSType::WinUnknown,
     }
@@ -149,7 +149,7 @@ fn detect_linux_os_type() -> EOSType {
             10 => EOSType::Linux310,
             16 => EOSType::Linux316,
             18 => EOSType::Linux318,
-            _ => EOSType::Linux3x,
+            _ => EOSType::Linux3Unknown,
         },
         4 => match minor {
             1 => EOSType::Linux41,
@@ -157,15 +157,15 @@ fn detect_linux_os_type() -> EOSType {
             9 => EOSType::Linux49,
             14 => EOSType::Linux414,
             19 => EOSType::Linux419,
-            _ => EOSType::Linux4x,
+            _ => EOSType::Linux4Unknown,
         },
         5 => match minor {
             4 => EOSType::Linux54,
             10 => EOSType::Linux510,
-            _ => EOSType::Linux5x,
+            _ => EOSType::Linux5Unknown,
         },
-        6 => EOSType::Linux6x,
-        7 => EOSType::Linux7x,
+        6 => EOSType::Linux6Unknown,
+        7 => EOSType::Linux7Unknown,
         _ => EOSType::LinuxUnknown,
     }
 }
@@ -191,8 +191,8 @@ fn map_macos_version(major: u64, minor: u64) -> EOSType {
         10 => match minor {
             11 => EOSType::MacOS1011,
             12 => EOSType::MacOS1012,
-            13 => EOSType::Macos1013,
-            14 => EOSType::Macos1014,
+            13 => EOSType::MacOS1013,
+            14 => EOSType::MacOS1014,
             16 => EOSType::MacOS1016,
             17 => EOSType::MacOS1017,
             18 => EOSType::MacOS1018,
@@ -201,10 +201,10 @@ fn map_macos_version(major: u64, minor: u64) -> EOSType {
             21 => EOSType::MacOS1021,
             22 => EOSType::MacOS1022,
             23 => EOSType::MacOS1023,
-            _ => EOSType::Macos1015,
+            _ => EOSType::MacOS1015,
         },
         11 if minor == 0 => EOSType::MacOS11,
-        11 => EOSType::MacOS111,
+        11 => EOSType::MacOS11_1,
         12 => EOSType::MacOS12,
         13 => EOSType::MacOS13,
         14 => EOSType::MacOS14,
@@ -244,12 +244,12 @@ mod tests {
     #[test]
     fn maps_macos_product_versions() {
         assert_eq!(EOSType::MacOS1011, map_macos_version(10, 11));
-        assert_eq!(EOSType::Macos1015, map_macos_version(10, 15));
+        assert_eq!(EOSType::MacOS1015, map_macos_version(10, 15));
         assert_eq!(EOSType::MacOS1016, map_macos_version(10, 16));
         assert_eq!(EOSType::MacOS1021, map_macos_version(10, 21));
         assert_eq!(EOSType::MacOS1023, map_macos_version(10, 23));
         assert_eq!(EOSType::MacOS11, map_macos_version(11, 0));
-        assert_eq!(EOSType::MacOS111, map_macos_version(11, 1));
+        assert_eq!(EOSType::MacOS11_1, map_macos_version(11, 1));
         assert_eq!(EOSType::MacOS15, map_macos_version(15, 0));
         assert_eq!(EOSType::MacOS26, map_macos_version(26, 0));
         assert_eq!(EOSType::MacOS28, map_macos_version(28, 0));
