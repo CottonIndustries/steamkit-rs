@@ -4,11 +4,11 @@ A Rust port of [SteamKit2](https://github.com/SteamRE/SteamKit), the .NET librar
 
 ## Status
 
-**Complete.** This is a full port of SteamKit2 **4.0.0-Beta.1** (commit `94812dc3`), including the post-Beta.1 fixes through `a84877dea` (`4.0.0-Beta.2` + 18): every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, with no known behavioural gaps. The crate is **1.1.0**.
+**Complete.** This is a full port of SteamKit2 **4.0.0-Beta.1** (commit `94812dc3`), including the post-Beta.1 fixes through `a31c53d7` (`4.0.0-Beta.3`): every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, with no known behavioural gaps. The crate is **1.1.1**.
 
 - 502 tests pass (`cargo test --workspace --no-fail-fast`); the live tests are `#[ignore]`d.
-- Protocol pins: SteamKit2 `94812dc3` (base) + fixes through `a84877dea`, Protobufs `bdb3957d`.
-- Port includes the Steam mobile-app enum sync (EOSType/OS/EResult renames and new TVOS values) and the dependency refresh (prost 0.14.6, windows 0.101.0, zstd 0.14.5 with zstd 1.6.0 CVE fix).
+- Protocol pins: SteamKit2 `94812dc3` (base) + fixes through `a31c53d7`, Protobufs `bdb3957d`.
+- Port includes the Steam mobile-app enum sync (EOSType/OS/EResult renames and new TVOS values), the 1.1.0 dependency refresh (prost 0.14.6, windows 0.101.0, zstd 0.14.5 with zstd 1.6.0 CVE fix) and the 1.1.1 refresh (tokio 1.54.2, serde 1.0.230, serde_json 1.0.157, chrono 0.4.46, rand 0.10.5, tracing 0.1.45).
 
 It covers the CM protocol (TCP, WebSocket and UDP transports, channel encryption), the handlers (`SteamUser`, `SteamFriends`, `SteamApps`, unified messages, game coordinator, ...), the authentication flows (credentials and QR code), the Web API, the CDN client and depot manifests. It also ports SteamKit's tooling: the `.steamd` code generator, the protobuf dumper, and the NetHook2 DLL plus its dump analyzer.
 
@@ -16,7 +16,7 @@ It covers the CM protocol (TCP, WebSocket and UDP transports, channel encryption
 
 ```toml
 [dependencies]
-steamkit-rs = "1.1.0"
+steamkit-rs = "1.1.1"
 ```
 
 The package is `steamkit-rs` on crates.io (the `steamkit` name was taken), but the library is still called `steamkit`:

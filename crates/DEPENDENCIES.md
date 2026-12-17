@@ -1,6 +1,6 @@
 # Dependencies and maintenance
 
-Last audited: **2026-12-06**. Crate **1.1.0**, MSRV **1.89**, edition 2021.
+Last audited: **2026-12-17**. Crate **1.1.1**, MSRV **1.89**, edition 2021.
 This file is the dependency inventory. Architecture is in `SUMMARY.md` and `DEVELOPER_GUIDE.md`;
 file locations are in `FILE_INDEX.md`.
 
@@ -12,22 +12,22 @@ file locations are in `FILE_INDEX.md`.
 | prost-types | `0.14` | 0.14.6 | 0.14.6 | current |
 | prost-build | `0.14` | 0.14.6 | 0.14.6 | current |
 | protoc-bin-vendored | `3` | 3.3.0 | 3.3.0 | current |
-| tokio | `1` | 1.54.1 | 1.54.1 | current |
+| tokio | `1` | 1.54.2 | 1.54.2 | current |
 | tokio-util | `0.7` | 0.7.20 | 0.7.20 | current |
 | async-trait | `0.1` | 0.1.92 | 0.1.92 | current |
 | futures | `0.3` | 0.3.34 | 0.3.34 | current |
 | thiserror | `2` | 2.0.21 | 2.0.21 | current |
 | anyhow | `1` | 1.0.105 | 1.0.105 | current |
-| tracing | `0.1` | 0.1.44 | 0.1.44 | current |
-| tracing-subscriber | `0.3` | 0.3.23 | 0.3.23 | current |
+| tracing | `0.1` | 0.1.45 | 0.1.45 | current |
+| tracing-subscriber | `0.3` | 0.3.24 | 0.3.24 | current |
 | bytes | `1` | 1.12.2 | 1.12.2 | current |
 | hex | `0.4` | 0.4.3 | 0.4.3 | current |
 | base64 | `0.23` | 0.23.1 | 0.23.1 | current |
-| rand | `0.10` | 0.10.4 | 0.10.4 | current |
-| serde | `1` | 1.0.229 | 1.0.229 | current |
-| serde_json | `1` | 1.0.154 | 1.0.154 | current |
+| rand | `0.10` | 0.10.5 | 0.10.5 | current |
+| serde | `1` | 1.0.230 | 1.0.230 | current |
+| serde_json | `1` | 1.0.157 | 1.0.157 | current |
 | percent-encoding | `2` | 2.3.2 | 2.3.2 | current |
-| chrono | `0.4` | 0.4.45 | 0.4.45 | current |
+| chrono | `0.4` | 0.4.46 | 0.4.46 | current |
 | aes | `0.9` | 0.9.4 | 0.9.4 | current |
 | cbc | `0.2` | 0.2.1 | 0.2.1 | current |
 | ecb | `0.2` | 0.2.1 | 0.2.1 | current |
@@ -45,4 +45,4 @@ file locations are in `FILE_INDEX.md`.
 | tokio-tungstenite | `0.30` | 0.30.0 | 0.30.0 | current |
 | windows | `0.101` | 0.101.0 | 0.101.0 | current |
 
-The 2026-12-06 refresh applied 10 compatible crate updates plus the `windows` 0.101.0 major (Microsoft's unified versioning; no `steamkit-nethook` source changes were needed), and `zstd` now bundles zstd 1.6.0 with the CVE-2026-124851 fix.
+The 2026-12-17 refresh applied 41 compatible updates (direct: tokio 1.54.2, tracing 0.1.45, tracing-subscriber 0.3.24, rand 0.10.5, serde 1.0.230, serde_json 1.0.157, chrono 0.4.46); 1.1.0 had applied 10 crate updates plus the `windows` 0.101.0 major (Microsoft's unified versioning; no `steamkit-nethook` source changes) and `zstd` 0.14.5 (zstd 1.6.0, CVE-2026-124851 fix).
