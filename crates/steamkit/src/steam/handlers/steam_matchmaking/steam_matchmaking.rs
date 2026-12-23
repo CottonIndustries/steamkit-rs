@@ -66,10 +66,47 @@ impl Drop for ManipulationGuard<'_> {
     }
 }
 
+/// The most lobbies cached or returned from one lobby-list response.
+const MAX_LOBBIES_PER_RESPONSE: usize = 1000;
+
+/// The most members read from one lobby-data message.
+const MAX_LOBBY_MEMBERS: usize = 1024;
+
+/// A lobby request whose response is still expected.
+#[derive(Clone, Debug)]
+enum PendingLobbyRequest {
+    /// A `get_lobby_list` request: the app and how many lobbies were asked for.
+    GetLobbyList { app_id: u32, max_lobbies: i32 },
+    /// A `get_lobby_data` request: the app and lobby it was for.
+    GetLobbyData {
+        app_id: u32,
+        lobby_steam_id: SteamID,
+    },
+}
+
+/// Removes a pending lobby request when the request fails or is cancelled.
+struct PendingLobbyGuard<'a> {
+    requests: &'a DashMap<JobID, PendingLobbyRequest>,
+    job_id: JobID,
+}
+
+impl<'a> PendingLobbyGuard<'a> {
+    fn new(requests: &'a DashMap<JobID, PendingLobbyRequest>, job_id: JobID) -> Self {
+        Self { requests, job_id }
+    }
+}
+
+impl Drop for PendingLobbyGuard<'_> {
+    fn drop(&mut self) {
+        self.requests.remove(&self.job_id);
+    }
+}
+
 /// Creates, joins and looks up lobbies.
 pub struct SteamMatchmaking {
     client: Weak<SteamClient>,
     lobby_manipulation_requests: DashMap<JobID, LobbyManipulationRequest>,
+    pending_lobby_requests: DashMap<JobID, PendingLobbyRequest>,
     lobby_cache: LobbyCache,
 }
 
@@ -77,6 +114,7 @@ impl std::fmt::Debug for SteamMatchmaking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SteamMatchmaking")
             .field("pending_manipulations", &self.lobby_manipulation_requests.len())
+            .field("pending_lobby_requests", &self.pending_lobby_requests.len())
             .finish()
     }
 }
@@ -87,6 +125,7 @@ impl SteamMatchmaking {
         Self {
             client: Arc::downgrade(client),
             lobby_manipulation_requests: DashMap::new(),
+            pending_lobby_requests: DashMap::new(),
             lobby_cache: LobbyCache::new(),
         }
     }
@@ -323,6 +362,15 @@ impl SteamMatchmaking {
 
         let job = client.start_job::<GetLobbyListCallback>(job_id);
 
+        self.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::GetLobbyList {
+                app_id,
+                max_lobbies,
+            },
+        );
+        let _guard = PendingLobbyGuard::new(&self.pending_lobby_requests, job_id);
+
         if let Err(error) = self.send(&mut get_lobbies, app_id) {
             return Err(error);
         }
@@ -417,6 +465,15 @@ impl SteamMatchmaking {
         get_lobby_data.set_source_job_id(job_id);
 
         let job = client.start_job::<LobbyDataCallback>(job_id);
+
+        self.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::GetLobbyData {
+                app_id,
+                lobby_steam_id,
+            },
+        );
+        let _guard = PendingLobbyGuard::new(&self.pending_lobby_requests, job_id);
 
         if let Err(error) = self.send(&mut get_lobby_data, app_id) {
             return Err(error);
@@ -656,11 +713,34 @@ impl SteamMatchmaking {
             ClientMsgProtobuf::<CMsgClientMmsGetLobbyListResponse>::from_packet(packet_msg)?;
         let body = response.body();
         let job_id = response.target_job_id();
-        let app_id = body.app_id.unwrap_or(0);
 
-        let mut lobby_list = Vec::with_capacity(body.lobbies.len());
+        // Only the response to our own request is processed; an unsolicited
+        // one must not grow the cache or the callback queue.
+        let requested = self
+            .pending_lobby_requests
+            .get(&job_id)
+            .and_then(|request| match &*request {
+                PendingLobbyRequest::GetLobbyList {
+                    app_id,
+                    max_lobbies,
+                } => Some((*app_id, *max_lobbies)),
+                _ => None,
+            });
 
-        for lobby in &body.lobbies {
+        let Some((app_id, requested_max)) = requested else {
+            return Ok(());
+        };
+        self.pending_lobby_requests.remove(&job_id);
+
+        let max_lobbies = if requested_max < 0 {
+            MAX_LOBBIES_PER_RESPONSE
+        } else {
+            (requested_max as usize).min(MAX_LOBBIES_PER_RESPONSE)
+        };
+
+        let mut lobby_list = Vec::with_capacity(body.lobbies.len().min(max_lobbies));
+
+        for lobby in body.lobbies.iter().take(max_lobbies) {
             let existing_lobby = self
                 .lobby_cache
                 .get_lobby(app_id, SteamID::from_id(lobby.steam_id.unwrap_or(0)));
@@ -798,11 +878,34 @@ impl SteamMatchmaking {
     ) -> SteamResult<()> {
         let response = ClientMsgProtobuf::<CMsgClientMmsLobbyData>::from_packet(packet_msg)?;
         let body = response.body();
-        let app_id = body.app_id.unwrap_or(0);
+        let job_id = response.target_job_id();
+        let lobby_steam_id = SteamID::from_id(body.steam_id_lobby.unwrap_or(0));
 
-        let cached_lobby = self
-            .lobby_cache
-            .get_lobby(app_id, SteamID::from_id(body.steam_id_lobby.unwrap_or(0)));
+        // The request knows the app id even when the response omits it.
+        let requested_app_id = self
+            .pending_lobby_requests
+            .get(&job_id)
+            .and_then(|request| match &*request {
+                PendingLobbyRequest::GetLobbyData {
+                    app_id,
+                    lobby_steam_id: request_lobby_id,
+                } if *request_lobby_id == lobby_steam_id => Some(*app_id),
+                _ => None,
+            });
+        let app_id = requested_app_id.unwrap_or_else(|| body.app_id.unwrap_or(0));
+
+        let cached_lobby = self.lobby_cache.get_lobby(app_id, lobby_steam_id);
+
+        // Unsolicited lobby data must not create cache entries or callbacks:
+        // accept it only for a known lobby, or as the response to our own
+        // get_lobby_data request.
+        if cached_lobby.is_none() && requested_app_id.is_none() {
+            return Ok(());
+        }
+
+        if requested_app_id.is_some() {
+            self.pending_lobby_requests.remove(&job_id);
+        }
 
         let members = if body.members.is_empty() {
             cached_lobby
@@ -810,9 +913,9 @@ impl SteamMatchmaking {
                 .map(|cached| cached.members().to_vec())
                 .unwrap_or_default()
         } else {
-            let mut members = Vec::with_capacity(body.members.len());
+            let mut members = Vec::with_capacity(body.members.len().min(MAX_LOBBY_MEMBERS));
 
-            for member in &body.members {
+            for member in body.members.iter().take(MAX_LOBBY_MEMBERS) {
                 let metadata =
                     Lobby::decode_metadata(&member.metadata, member.metadata_kv.as_deref())?;
 
@@ -829,7 +932,7 @@ impl SteamMatchmaking {
         let metadata = Lobby::decode_metadata(&body.metadata, body.metadata_kv.as_deref())?;
 
         let updated_lobby = Lobby::new(
-            SteamID::from_id(body.steam_id_lobby.unwrap_or(0)),
+            lobby_steam_id,
             lobby_type_of(body.lobby_type),
             body.lobby_flags.unwrap_or(0),
             Some(SteamID::from_id(body.steam_id_owner.unwrap_or(0))),
@@ -844,7 +947,7 @@ impl SteamMatchmaking {
         self.lobby_cache.cache_lobby(app_id, updated_lobby.clone());
 
         client.post_callback(Box::new(LobbyDataCallback::new(
-            response.target_job_id(),
+            job_id,
             app_id,
             updated_lobby,
         )));
@@ -992,4 +1095,229 @@ fn result_of(eresult: Option<i32>) -> EResult {
 /// Converts a raw lobby type into an [`ELobbyType`].
 fn lobby_type_of(lobby_type: Option<i32>) -> ELobbyType {
     ELobbyType::from_value(lobby_type.unwrap_or(0)).unwrap_or(ELobbyType::Private)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steamkit_protos::steam::{
+        c_msg_client_mms_get_lobby_list_response, c_msg_client_mms_lobby_data,
+    };
+
+    use crate::base::client_msg::IClientMsg;
+    use crate::base::packet_base::PacketClientMsgProtobuf;
+
+    const APP_ID: u32 = 480;
+
+    fn proto_packet<T>(e_msg: EMsg, job_id: Option<JobID>, body: T) -> PacketClientMsgProtobuf
+    where
+        T: prost::Message + Default,
+    {
+        let mut msg = ClientMsgProtobuf::<T>::new(e_msg);
+        msg.set_body(body);
+        if let Some(job_id) = job_id {
+            msg.set_target_job_id(job_id);
+        }
+
+        PacketClientMsgProtobuf::new(e_msg, msg.serialize())
+            .expect("the crafted message must serialize into a packet")
+    }
+
+    fn handler_and_client() -> (Arc<SteamClient>, Arc<SteamMatchmaking>) {
+        let client = SteamClient::new();
+        let handler = client
+            .get_handler::<SteamMatchmaking>()
+            .expect("SteamMatchmaking is registered by default");
+        (client, handler)
+    }
+
+    fn lobby_data(lobby_id: SteamID, members: usize) -> CMsgClientMmsLobbyData {
+        CMsgClientMmsLobbyData {
+            app_id: Some(APP_ID),
+            steam_id_lobby: Some(lobby_id.convert_to_u64()),
+            members: (0..members)
+                .map(|index| c_msg_client_mms_lobby_data::Member {
+                    steam_id: Some(76561197960265728 + index as u64),
+                    persona_name: Some("member".to_string()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn unsolicited_lobby_data_is_ignored() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(1);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(EMsg::ClientMMSLobbyData, None, lobby_data(lobby_id, 3)),
+            )
+            .await
+            .expect("lobby data must be handled");
+
+        assert!(handler.get_lobby(APP_ID, lobby_id).is_none());
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn requested_lobby_data_is_accepted_and_capped() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(2);
+        let job_id = JobID::from_value(77);
+
+        handler.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::GetLobbyData {
+                app_id: APP_ID,
+                lobby_steam_id: lobby_id,
+            },
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSLobbyData,
+                    Some(job_id),
+                    lobby_data(lobby_id, MAX_LOBBY_MEMBERS + 10),
+                ),
+            )
+            .await
+            .expect("lobby data must be handled");
+
+        let lobby = handler
+            .get_lobby(APP_ID, lobby_id)
+            .expect("the requested lobby is cached");
+        assert_eq!(lobby.members().len(), MAX_LOBBY_MEMBERS);
+
+        let callback = client
+            .get_callback()
+            .expect("a LobbyDataCallback is posted for a requested lobby");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<LobbyDataCallback>()
+            .expect("the callback is a LobbyDataCallback");
+        assert_eq!(callback.lobby().steam_id(), lobby_id);
+
+        assert!(handler.pending_lobby_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lobby_data_for_another_lobby_does_not_consume_the_request() {
+        let (client, handler) = handler_and_client();
+        let requested_id = SteamID::from_id(3);
+        let other_id = SteamID::from_id(4);
+        let job_id = JobID::from_value(78);
+
+        handler.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::GetLobbyData {
+                app_id: APP_ID,
+                lobby_steam_id: requested_id,
+            },
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSLobbyData,
+                    Some(job_id),
+                    lobby_data(other_id, 1),
+                ),
+            )
+            .await
+            .expect("lobby data must be handled");
+
+        assert!(handler.get_lobby(APP_ID, other_id).is_none());
+        assert!(client.get_callback().is_none());
+        assert_eq!(
+            handler.pending_lobby_requests.len(),
+            1,
+            "the request is still pending"
+        );
+    }
+
+    fn lobby_list_response(count: usize) -> CMsgClientMmsGetLobbyListResponse {
+        CMsgClientMmsGetLobbyListResponse {
+            app_id: Some(APP_ID),
+            lobbies: (0..count)
+                .map(|index| c_msg_client_mms_get_lobby_list_response::Lobby {
+                    steam_id: Some(index as u64 + 1),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn unsolicited_lobby_list_response_is_ignored() {
+        let (client, handler) = handler_and_client();
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSGetLobbyListResponse,
+                    None,
+                    lobby_list_response(10),
+                ),
+            )
+            .await
+            .expect("lobby list response must be handled");
+
+        assert!(handler.get_lobby(APP_ID, SteamID::from_id(1)).is_none());
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn requested_lobby_list_response_is_accepted_and_capped() {
+        let (client, handler) = handler_and_client();
+        let job_id = JobID::from_value(79);
+
+        handler.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::GetLobbyList {
+                app_id: APP_ID,
+                max_lobbies: -1,
+            },
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSGetLobbyListResponse,
+                    Some(job_id),
+                    lobby_list_response(MAX_LOBBIES_PER_RESPONSE + 100),
+                ),
+            )
+            .await
+            .expect("lobby list response must be handled");
+
+        let callback = client
+            .get_callback()
+            .expect("a GetLobbyListCallback is posted for a requested list");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<GetLobbyListCallback>()
+            .expect("the callback is a GetLobbyListCallback");
+        assert_eq!(callback.lobbies().len(), MAX_LOBBIES_PER_RESPONSE);
+
+        assert!(handler.get_lobby(APP_ID, SteamID::from_id(1)).is_some());
+        assert!(handler
+            .get_lobby(APP_ID, SteamID::from_id(MAX_LOBBIES_PER_RESPONSE as u64))
+            .is_some());
+        assert!(handler
+            .get_lobby(
+                APP_ID,
+                SteamID::from_id(MAX_LOBBIES_PER_RESPONSE as u64 + 1)
+            )
+            .is_none());
+    }
 }

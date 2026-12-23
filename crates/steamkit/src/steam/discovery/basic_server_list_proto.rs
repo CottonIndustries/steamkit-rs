@@ -18,7 +18,7 @@
 use crate::error::SteamError;
 use crate::networking::steam3::protocol_type::ProtocolTypes;
 
-use super::server_record::{tcp_udp_protocol_types, ServerRecord};
+use super::server_record::{is_valid_host, tcp_udp_protocol_types, ServerRecord};
 
 /// One cached server list entry.
 #[derive(Clone, Debug, Default)]
@@ -67,7 +67,17 @@ impl BasicServerListProto {
     }
 
     /// Converts back to a server record, resolving a DNS address.
+    ///
+    /// The address comes from an untrusted cache file, so it is validated
+    /// before it can reach the WebSocket URI builder.
     pub(crate) async fn to_server_record(&self) -> Result<ServerRecord, SteamError> {
+        if !is_valid_host(&self.address) {
+            return Err(SteamError::InvalidArgument(format!(
+                "Server list entry has an invalid host: {:?}",
+                self.address
+            )));
+        }
+
         Ok(ServerRecord::create_server(
             &self.address,
             self.port,

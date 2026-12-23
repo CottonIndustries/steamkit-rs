@@ -141,7 +141,7 @@ impl IConnection for WebSocketConnection {
 
     async fn connect(&self, end_point: SocketAddr, timeout: Duration) -> Result<(), SteamError> {
         let uri = match &self.host {
-            Some(host) => construct_uri_for_host(host, end_point.port()),
+            Some(host) => construct_uri_for_host(host, end_point.port())?,
             None => construct_uri(end_point),
         };
 

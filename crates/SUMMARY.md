@@ -14,7 +14,7 @@ SteamKit2 is based on commit `94812dc3` (**4.0.0-Beta.1**); the post-Beta.1 fixe
 | MSRV / edition | 1.89 / 2021 |
 | Release | **v1.1.1** tagged 2026-12-17 (not pushed); **v1.1.0** released 2026-12-06 (`CottonIndustries/steamkit-rs`) |
 | crates.io | 0.1.4 — 0.1.5, 1.0.0, 1.0.1, 1.0.2, 1.0.3, 1.1.0 and 1.1.1 are not published |
-| Tests | `cargo test --workspace --no-fail-fast` → **502 passed, 0 failed, 4 ignored** (78 binaries) |
+| Tests | `cargo test --workspace --no-fail-fast` → **573 passed, 0 failed, 4 ignored** (78 binaries) |
 | Crypto stack | `rsa` 0.10.0, `hmac` 0.13.0, `sha1` 0.11.0 since 2026-11-09, one `digest` 0.11.3 |
 | `CURRENT_PROTOCOL` | 65581 |
 
@@ -140,7 +140,8 @@ The async model is the largest deliberate redesign:
 | `IDisposable` | `Drop`, or `SubscriptionGuard` for callbacks |
 
 - **Deviations are documented, not incidental.** Anything not called out in this file or in the per-file entries of `DEVELOPER_GUIDE.md` is intended to be behaviour-identical.
-- **Hardening beyond the C#.** A 16 MiB TCP frame cap, hard errors for a non-32-byte AES key and a short channel challenge, and a failed envelope decrypt disconnects instead of silently dropping the frame.
+- **Hardening beyond the C#.** The port rejects input that upstream would accept, so a hostile or broken peer cannot exhaust memory or stall the client: a 16 MiB TCP frame cap; hard errors for a non-32-byte AES key and a short channel challenge; a failed envelope decrypt disconnects; Multi gzip output is capped at 16 MiB and must match `size_unzipped`; peer-supplied counts never size allocations (VAC bans, guest passes, manifests, ZIP entries); KeyValue nesting is capped at 256 levels; chat-enter parsing stops at the payload; friends/clans use hash-set membership and bounded persona/lobby/token caches; UDP reassembly is bounded and truncated datagrams are dropped; auth replies are bound to the requested job name and polling is clamped to 60 s; unified-message response types are authoritative; server-list hosts are validated and lists capped; manifest chunks must tile the file and the payload CRC is verified; the CDN directory prefers HTTPS; NetHook2 caps Multi nesting at 8 levels and 64 MiB. Per-file details are in `DEVELOPER_GUIDE.md`.
+- **API notes for the hardening.** `UnifiedService::set_response_type` returns `SteamResult<()>`; `construct_uri_for_host` returns `Result<String, SteamError>`; `PICSProductInfo::http_uri()` returns `None` unless `use_http()` is true; unsolicited persona/lobby data for unknown accounts or lobbies is ignored.
 - **Remaining known differences**, all language- or platform-shaped: WebSocket proxy discovery reads environment variables only; unknown protobuf fields are dropped (`prost` has no `IExtensible`); nested `WebApiValue::List` values render empty; `log_debug` has no variadic formatting; the process start time is read once through PowerShell; transports are tried TCP, WebSocket, UDP.
 
 ## 6. Where to look
@@ -166,7 +167,7 @@ Pins and the refresh procedure live in **`DEPENDENCIES.md`**; that file is the s
 - 36 direct dependencies; only `dashmap` 7 (release candidate) is held back. All others are at their latest stable versions.
 - The 1.1.1 refresh updates tokio to 1.54.2, tracing 0.1.45, tracing-subscriber 0.3.24, rand 0.10.5, serde 1.0.230, serde_json 1.0.157 and chrono 0.4.46; `prost` 0.14.6, `windows` 0.101.0 and `zstd` 0.14.5 (zstd 1.6.0, CVE-2026-124851 fix) came in 1.1.0.
 - A version bump touches the workspace `Cargo.toml`, the protos pin in `crates/steamkit/Cargo.toml`, `Cargo.lock`, the root `README.md` and the two crate READMEs, then tags and releases.
-- Gates: `cargo check --workspace --all-targets`, then `cargo test --workspace --no-fail-fast` (502 tests), then the live checks — QR logon, TCP and WebSocket, a soak, the proxy tunnel and the CDN sample.
+- Gates: `cargo check --workspace --all-targets`, then `cargo test --workspace --no-fail-fast` (573 tests), then the live checks — QR logon, TCP and WebSocket, a soak, the proxy tunnel and the CDN sample.
 - After any SteamKit2 or protobuf re-pin: regenerate, re-audit the changed handlers, update `CURRENT_PROTOCOL` if it moved, and refresh `SUMMARY.md`, `DEVELOPER_GUIDE.md` and `FILE_INDEX.md`.
 - Docs are local-only, committed in the repository; they are not published with the crates.
 

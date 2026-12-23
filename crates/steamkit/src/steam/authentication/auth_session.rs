@@ -80,7 +80,7 @@ impl AuthSession {
             client_id: AtomicU64::new(client_id),
             request_id,
             allowed_confirmations: sort_confirmations(allowed_confirmations),
-            polling_interval: Duration::from_secs_f64(f64::from(polling_interval)),
+            polling_interval: polling_interval_duration(polling_interval),
             kind,
         }
     }
@@ -410,4 +410,60 @@ fn sort_confirmations(
     });
 
     sorted
+}
+
+/// Default poll delay when the server sends no usable interval.
+const DEFAULT_POLLING_INTERVAL: f32 = 5.0;
+
+/// Longest poll delay honoured from the server.
+const MAX_POLLING_INTERVAL: f32 = 60.0;
+
+/// Converts the server-supplied polling interval into a bounded delay.
+///
+/// The value comes from the BeginAuthSession response: a missing, non-finite
+/// or non-positive value falls back to the default, and the delay is capped so
+/// a hostile or broken server cannot stall the poll loop.
+fn polling_interval_duration(interval: f32) -> Duration {
+    if !interval.is_finite() || interval <= 0.0 {
+        return Duration::from_secs_f64(f64::from(DEFAULT_POLLING_INTERVAL));
+    }
+
+    Duration::from_secs_f64(f64::from(interval.min(MAX_POLLING_INTERVAL)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_polling_interval_is_bounded() {
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+            -f32::MAX,
+            0.0,
+        ] {
+            assert_eq!(
+                Duration::from_secs(5),
+                polling_interval_duration(bad),
+                "{bad}"
+            );
+        }
+
+        assert_eq!(Duration::from_secs_f64(1.5), polling_interval_duration(1.5));
+        assert_eq!(
+            Duration::from_secs_f64(f64::from(f32::MIN_POSITIVE)),
+            polling_interval_duration(f32::MIN_POSITIVE)
+        );
+
+        for huge in [60.0, 61.0, 1e30, f32::MAX] {
+            assert_eq!(
+                Duration::from_secs(60),
+                polling_interval_duration(huge),
+                "{huge}"
+            );
+        }
+    }
 }

@@ -12,6 +12,10 @@ use crate::types::steam_id::SteamID;
 
 use super::lobby::{Lobby, Member};
 
+/// The most lobbies kept per app. Far above what a real app lists; it bounds
+/// what a hostile peer can retain.
+const MAX_LOBBIES_PER_APP: usize = 4096;
+
 /// The lobbies known locally.
 #[derive(Debug, Default)]
 pub struct LobbyCache {
@@ -28,14 +32,17 @@ impl LobbyCache {
 
     /// The cached lobby, if it's known.
     pub fn get_lobby(&self, app_id: u32, lobby_steam_id: SteamID) -> Option<Lobby> {
-        self.app_lobbies(app_id)
-            .get(&lobby_steam_id)
-            .map(|lobby| lobby.clone())
+        let app_lobbies = self.lobbies.get(&app_id)?;
+        app_lobbies.get(&lobby_steam_id).map(|lobby| lobby.clone())
     }
 
-    /// Stores a lobby in the cache.
+    /// Stores a lobby in the cache, unless the app already holds the maximum.
     pub fn cache_lobby(&self, app_id: u32, lobby: Lobby) {
-        self.app_lobbies(app_id).insert(lobby.steam_id(), lobby);
+        let app_lobbies = self.app_lobbies(app_id);
+
+        if app_lobbies.contains_key(&lobby.steam_id()) || app_lobbies.len() < MAX_LOBBIES_PER_APP {
+            app_lobbies.insert(lobby.steam_id(), lobby);
+        }
     }
 
     /// Adds a member to a lobby. Returns `None` if the member was already in it.

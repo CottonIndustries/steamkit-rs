@@ -84,7 +84,7 @@ impl UnifiedService {
 
     /// Registers the response body type of one of this service's methods, so
     /// responses can be turned into a [`ServiceMethodResponse`].
-    pub fn set_response_type<T>(&self, method: &str)
+    pub fn set_response_type<T>(&self, method: &str) -> SteamResult<()>
     where
         T: prost::Message + Default + Clone + 'static,
     {
@@ -103,9 +103,8 @@ impl UnifiedService {
             ),
         };
 
-        if let Ok(unified) = self.unified_messages() {
-            unified.register_response_decoder(&self.service_name, method, entry);
-        }
+        self.unified_messages()?
+            .register_response_decoder(&self.service_name, method, entry)
     }
 
     /// Registers the notification body type of one of this service's methods.
@@ -163,7 +162,7 @@ impl UnifiedService {
         TRequest: prost::Message + Default,
         TResult: prost::Message + Default + Clone + 'static,
     {
-        self.set_response_type::<TResult>(method);
+        self.set_response_type::<TResult>(method)?;
 
         let name = service_method_name(&self.service_name, method);
 
@@ -246,19 +245,27 @@ impl SteamUnifiedMessages {
         let _ = self.services.remove(service_name);
     }
 
-    fn register_response_decoder(&self, service_name: &str, method: &str, entry: DecoderEntry) {
+    fn register_response_decoder(
+        &self,
+        service_name: &str,
+        method: &str,
+        entry: DecoderEntry,
+    ) -> SteamResult<()> {
         let key = (service_name.to_string(), method.to_string());
 
         match self.response_decoders.entry(key) {
             Entry::Occupied(existing) => {
-                if existing.get().type_id != entry.type_id {
-                    tracing::warn!(
-                        "Unified message response for {service_name}.{method} is already registered with another type"
-                    );
+                if existing.get().type_id == entry.type_id {
+                    return Ok(());
                 }
+
+                Err(SteamError::InvalidArgument(format!(
+                    "Unified message response for {service_name}.{method} is already registered with another type"
+                )))
             }
             Entry::Vacant(slot) => {
                 slot.insert(entry);
+                Ok(())
             }
         }
     }

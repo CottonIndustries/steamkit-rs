@@ -11,7 +11,7 @@
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 
 use crate::error::SteamError;
 use crate::networking::steam3::protocol_type::ProtocolTypes;
@@ -244,6 +244,12 @@ impl ServerRecord {
             ));
         }
 
+        if !is_valid_host(host) {
+            return Err(SteamError::InvalidArgument(format!(
+                "Host name is not a valid host name or IP literal: {host:?}"
+            )));
+        }
+
         Ok(ServerRecord::new(
             EndPoint::unresolved_dns(host, port),
             protocol_types,
@@ -287,4 +293,30 @@ pub(crate) async fn resolve_host(host: &str, port: u16) -> Result<SocketAddr, St
 /// `Tcp | Udp`.
 pub(crate) fn tcp_udp_protocol_types() -> ProtocolTypes {
     ProtocolTypes(ProtocolTypes::TCP.raw() | ProtocolTypes::UDP.raw())
+}
+
+/// The longest host name a DNS name can have.
+const MAX_HOST_LENGTH: usize = 255;
+
+/// Whether `host` is a bare host name or IP literal that can be safely placed
+/// in the authority of a URI.
+///
+/// Server-list entries are untrusted: a host such as
+/// `cmp1.steamserver.net@attacker.example` would be re-interpreted by a URL
+/// parser and connect to `attacker.example`. Only ASCII letters, digits, `.`,
+/// `-` and `_` are accepted, plus a bracketed IPv6 literal.
+pub(crate) fn is_valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > MAX_HOST_LENGTH {
+        return false;
+    }
+
+    if let Some(ipv6) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return ipv6.parse::<Ipv6Addr>().is_ok();
+    }
+
+    host.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }

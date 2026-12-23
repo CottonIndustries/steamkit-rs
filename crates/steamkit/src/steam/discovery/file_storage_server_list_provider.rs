@@ -11,6 +11,14 @@ use super::basic_server_list::BasicServerList;
 use super::i_server_list_provider::IServerListProvider;
 use super::server_record::ServerRecord;
 
+/// The largest cache file that is decoded. A bigger file is ignored: no real
+/// server list comes anywhere near it.
+const MAX_SERVER_LIST_FILE_SIZE: usize = 4 * 1024 * 1024;
+
+/// The most server entries accepted from a cache file. Keep in sync with
+/// `SmartCMServerList`.
+const MAX_SERVER_LIST_ENTRIES: usize = 10_000;
+
 /// A server list provider that caches the server list in a file.
 #[derive(Clone, Debug)]
 pub struct FileStorageServerListProvider {
@@ -45,10 +53,21 @@ impl FileStorageServerListProvider {
             }
         };
 
-        let server_list = BasicServerList::decode(&data)?;
-        let mut servers = Vec::with_capacity(server_list.servers().len());
+        if data.len() > MAX_SERVER_LIST_FILE_SIZE {
+            tracing::warn!(
+                "FileStorageServerListProvider: ignoring file {}: {} bytes is over the {} byte limit",
+                self.filename.display(),
+                data.len(),
+                MAX_SERVER_LIST_FILE_SIZE
+            );
+            return Ok(Vec::new());
+        }
 
-        for item in server_list.servers() {
+        let server_list = BasicServerList::decode(&data)?;
+        let entries = server_list.servers();
+        let mut servers = Vec::with_capacity(entries.len().min(MAX_SERVER_LIST_ENTRIES));
+
+        for item in entries.iter().take(MAX_SERVER_LIST_ENTRIES) {
             match item.to_server_record().await {
                 Ok(record) => servers.push(record),
                 Err(error) => {

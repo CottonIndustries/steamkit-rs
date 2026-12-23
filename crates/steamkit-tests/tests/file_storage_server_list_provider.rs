@@ -3,9 +3,11 @@
 //! The list is written to a uniquely named file in the temp directory, which
 //! is removed afterwards.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use steamkit::networking::steam3::protocol_type::ProtocolTypes;
+use steamkit::steam::discovery::basic_server_list_proto::BasicServerListProto;
 use steamkit::steam::discovery::file_storage_server_list_provider::FileStorageServerListProvider;
 use steamkit::steam::discovery::i_server_list_provider::IServerListProvider;
 use steamkit::steam::discovery::server_record::ServerRecord;
@@ -66,6 +68,103 @@ async fn reads_updated_server_list() {
         cleared.is_ok(),
         "clearing the list should succeed: {cleared:?}"
     );
+
+    let _ = std::fs::remove_file(&filename);
+}
+
+/// Wraps encoded entries as the repeated field 1 of a `BasicServerList`.
+fn encode_list(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    for entry in entries {
+        out.push(0x0A);
+
+        let mut length = entry.len() as u64;
+        loop {
+            let byte = (length & 0x7F) as u8;
+            length >>= 7;
+            if length == 0 {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+
+        out.extend_from_slice(entry);
+    }
+
+    out
+}
+
+#[tokio::test]
+async fn skips_an_entry_with_a_poisoned_host() {
+    let filename = temporary_filename();
+    let poisoned = BasicServerListProto::new(
+        "cmp1.steamserver.net@attacker.example".to_string(),
+        443,
+        ProtocolTypes::WEB_SOCKET,
+    );
+    let valid = BasicServerListProto::new(
+        "cmp1.steamserver.net".to_string(),
+        443,
+        ProtocolTypes::WEB_SOCKET,
+    );
+
+    std::fs::write(&filename, encode_list(&[poisoned.encode(), valid.encode()]))
+        .expect("the cache file can be written");
+
+    let provider = FileStorageServerListProvider::new(&filename);
+    let servers = provider
+        .fetch_server_list()
+        .await
+        .expect("a poisoned entry is skipped, not fatal");
+
+    assert_eq!(1, servers.len());
+    assert_eq!("cmp1.steamserver.net", servers[0].get_host());
+
+    let _ = std::fs::remove_file(&filename);
+}
+
+#[tokio::test]
+async fn reads_at_most_max_server_list_entries() {
+    const MAX_ENTRIES: u16 = 10_000;
+
+    let filename = temporary_filename();
+    let provider = FileStorageServerListProvider::new(&filename);
+
+    let records: Vec<ServerRecord> = (0..=MAX_ENTRIES)
+        .map(|port| ServerRecord::create_socket_server(SocketAddr::from(([127, 0, 0, 1], port))))
+        .collect();
+
+    provider
+        .update_server_list(records)
+        .await
+        .expect("the cache file can be written");
+
+    let servers = provider
+        .fetch_server_list()
+        .await
+        .expect("the cache file can be read");
+
+    assert_eq!(usize::from(MAX_ENTRIES), servers.len());
+
+    let _ = std::fs::remove_file(&filename);
+}
+
+#[tokio::test]
+async fn ignores_a_cache_file_over_the_size_limit() {
+    let filename = temporary_filename();
+
+    std::fs::write(&filename, vec![0u8; 4 * 1024 * 1024 + 1])
+        .expect("the cache file can be written");
+
+    let provider = FileStorageServerListProvider::new(&filename);
+    let servers = provider
+        .fetch_server_list()
+        .await
+        .expect("an oversized file is ignored rather than decoded");
+
+    assert!(servers.is_empty());
 
     let _ = std::fs::remove_file(&filename);
 }

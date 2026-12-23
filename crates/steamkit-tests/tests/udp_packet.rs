@@ -185,15 +185,29 @@ fn a_datagram_claiming_an_oversized_payload_is_invalid() {
 }
 
 #[test]
-fn a_datagram_shorter_than_its_payload_size_is_zero_padded() {
+fn a_datagram_shorter_than_its_payload_size_is_rejected() {
     let mut header = sample_header();
     header.payload_size = 8;
     let mut bytes = header.serialize();
     bytes.extend_from_slice(&[1, 2, 3]);
 
     let parsed = UdpPacket::from_bytes(&bytes);
-    assert!(parsed.is_valid());
-    assert_eq!(&[1, 2, 3, 0, 0, 0, 0, 0], parsed.payload());
+    assert!(!parsed.is_valid());
+    assert!(parsed.payload().is_empty());
+
+    // One byte short of the declared size is already truncated.
+    let mut header = sample_header();
+    header.payload_size = 3;
+    let mut bytes = header.serialize();
+    bytes.extend_from_slice(&[1, 2]);
+    assert!(!UdpPacket::from_bytes(&bytes).is_valid());
+
+    // The exact declared size is accepted.
+    let mut header = sample_header();
+    header.payload_size = 3;
+    let mut bytes = header.serialize();
+    bytes.extend_from_slice(&[1, 2, 3]);
+    assert!(UdpPacket::from_bytes(&bytes).is_valid());
 }
 
 #[test]

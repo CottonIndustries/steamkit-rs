@@ -107,10 +107,14 @@ impl ContentServerDirectoryService {
 
         for child in &response.servers {
             let https_support = child.https_support.as_deref();
-            let protocol = if https_support == Some("mandatory") {
-                ConnectionProtocol::Https
-            } else {
+            // HTTPS is the default; only an explicit negative switches to HTTP.
+            let https_unsupported = https_support.is_some_and(|support| {
+                support.eq_ignore_ascii_case("disabled") || support.eq_ignore_ascii_case("unsupported")
+            });
+            let protocol = if https_unsupported {
                 ConnectionProtocol::Http
+            } else {
+                ConnectionProtocol::Https
             };
 
             server_records.push(Server {
@@ -137,5 +141,44 @@ impl ContentServerDirectoryService {
         }
 
         server_records
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steamkit_protos::steam::CContentServerDirectoryServerInfo;
+
+    fn protocol_for(https_support: Option<&str>) -> (ConnectionProtocol, i32) {
+        let response = CContentServerDirectoryGetServersForSteamPipeResponse {
+            servers: vec![CContentServerDirectoryServerInfo {
+                host: Some("cdn.example.com".to_string()),
+                vhost: Some("cdn.example.com".to_string()),
+                https_support: https_support.map(str::to_string),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let servers = ContentServerDirectoryService::convert_server_list(&response);
+
+        (servers[0].protocol(), servers[0].port())
+    }
+
+    #[test]
+    fn convert_server_list_defaults_to_https() {
+        for https_support in [None, Some("mandatory"), Some("optional")] {
+            assert_eq!(
+                (ConnectionProtocol::Https, 443),
+                protocol_for(https_support)
+            );
+        }
+    }
+
+    #[test]
+    fn convert_server_list_uses_http_only_when_https_is_disabled_or_unsupported() {
+        for https_support in [Some("disabled"), Some("unsupported")] {
+            assert_eq!((ConnectionProtocol::Http, 80), protocol_for(https_support));
+        }
     }
 }

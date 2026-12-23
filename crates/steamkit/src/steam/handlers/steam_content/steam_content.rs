@@ -102,12 +102,13 @@ impl SteamContent {
 
         service.set_response_type::<CContentServerDirectoryGetServersForSteamPipeResponse>(
             "GetServersForSteamPipe",
-        );
+        )?;
         service.set_response_type::<CContentServerDirectoryGetManifestRequestCodeResponse>(
             "GetManifestRequestCode",
-        );
-        service
-            .set_response_type::<CContentServerDirectoryGetCdnAuthTokenResponse>("GetCDNAuthToken");
+        )?;
+        service.set_response_type::<CContentServerDirectoryGetCdnAuthTokenResponse>(
+            "GetCDNAuthToken",
+        )?;
 
         let _ = self.service.set(Arc::clone(&service));
 

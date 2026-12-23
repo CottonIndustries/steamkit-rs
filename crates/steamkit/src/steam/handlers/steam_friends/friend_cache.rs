@@ -91,6 +91,13 @@ pub(crate) struct AccountCache {
     clans: DashMap<SteamID, Clan>,
 }
 
+/// The most account records kept. Steam's real limits are far lower; past
+/// these, updates are applied to a temporary record and not retained, so a
+/// hostile peer cannot grow the cache without bound. (A concurrent insert can
+/// overshoot by the number of racing writers; the handlers are single-task.)
+const MAX_CACHED_USERS: usize = 65_536;
+const MAX_CACHED_CLANS: usize = 4_096;
+
 impl AccountCache {
     /// Creates an empty cache.
     pub(crate) fn new() -> Self {
@@ -143,11 +150,31 @@ impl AccountCache {
             .clone()
     }
 
+    /// Whether a user record exists for the given SteamID (the local user
+    /// counts).
+    pub(crate) fn has_user(&self, steam_id: SteamID) -> bool {
+        self.is_local_user(steam_id) || self.users.contains_key(&steam_id)
+    }
+
+    /// Whether a clan record exists for the given SteamID.
+    pub(crate) fn has_clan(&self, steam_id: SteamID) -> bool {
+        self.clans.contains_key(&steam_id)
+    }
+
     /// Modifies the cached user; creates the entry if it's unknown.
     pub(crate) fn with_user<R>(&self, steam_id: SteamID, f: impl FnOnce(&mut User) -> R) -> R {
         if self.is_local_user(steam_id) {
             let mut local_user = self.local_user.write();
             return f(&mut local_user);
+        }
+
+        if let Some(mut entry) = self.users.get_mut(&steam_id) {
+            return f(entry.value_mut());
+        }
+
+        if self.users.len() >= MAX_CACHED_USERS {
+            let mut user = User::new(steam_id);
+            return f(&mut user);
         }
 
         let mut entry = self
@@ -167,6 +194,15 @@ impl AccountCache {
 
     /// Modifies the cached clan; creates the entry if it's unknown.
     pub(crate) fn with_clan<R>(&self, steam_id: SteamID, f: impl FnOnce(&mut Clan) -> R) -> R {
+        if let Some(mut entry) = self.clans.get_mut(&steam_id) {
+            return f(entry.value_mut());
+        }
+
+        if self.clans.len() >= MAX_CACHED_CLANS {
+            let mut clan = Clan::new(steam_id);
+            return f(&mut clan);
+        }
+
         let mut entry = self
             .clans
             .entry(steam_id)

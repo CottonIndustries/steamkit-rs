@@ -62,9 +62,9 @@ impl SteamCloud {
         let unified_messages = client.get_required_handler::<SteamUnifiedMessages>()?;
         let service = unified_messages.create_service(SERVICE_NAME)?;
 
-        service.set_response_type::<CCloudGetFileDetailsResponse>("GetFileDetails");
-        service.set_response_type::<CCloudGetSingleFileInfoResponse>("GetSingleFileInfo");
-        service.set_response_type::<CCloudShareFileResponse>("ShareFile");
+        service.set_response_type::<CCloudGetFileDetailsResponse>("GetFileDetails")?;
+        service.set_response_type::<CCloudGetSingleFileInfoResponse>("GetSingleFileInfo")?;
+        service.set_response_type::<CCloudShareFileResponse>("ShareFile")?;
 
         let _ = self.service.set(Arc::clone(&service));
 

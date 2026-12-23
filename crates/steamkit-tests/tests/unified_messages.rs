@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use steamkit::base::generated::steam_language::EResult;
+use steamkit::error::SteamError;
 use steamkit::steam::handlers::steam_unified_messages::callbacks::ServiceMethodNotification;
 use steamkit::steam::handlers::steam_unified_messages::steam_unified_messages::{
     ServiceMessage, SteamUnifiedMessages,
@@ -15,6 +16,7 @@ use steamkit::steam::steam_client::steam_client::SteamClient;
 use steamkit::types::job_id::JobID;
 use steamkit_protos::steam::{
     CAuthenticationGetPasswordRsaPublicKeyRequest, CPlayerGetGameBadgeLevelsRequest,
+    CPlayerGetGameBadgeLevelsResponse,
 };
 
 /// The service and method the subscription names.
@@ -155,5 +157,70 @@ async fn a_second_body_type_for_the_same_method_is_ignored() {
             .downcast_ref::<ServiceMethodNotification<CAuthenticationGetPasswordRsaPublicKeyRequest>>()
             .is_some(),
         "the first registered body type must win"
+    );
+}
+
+#[tokio::test]
+async fn registering_the_same_response_type_twice_succeeds() {
+    let client = SteamClient::new();
+    let unified = client
+        .get_required_handler::<SteamUnifiedMessages>()
+        .expect("SteamUnifiedMessages is a default handler");
+    let service = unified
+        .create_service(SERVICE)
+        .expect("the service can be created");
+
+    service
+        .set_response_type::<CAuthenticationGetPasswordRsaPublicKeyRequest>(METHOD)
+        .expect("the first registration succeeds");
+    service
+        .set_response_type::<CAuthenticationGetPasswordRsaPublicKeyRequest>(METHOD)
+        .expect("registering the same type again succeeds");
+}
+
+#[tokio::test]
+async fn a_second_response_type_for_the_same_method_is_rejected() {
+    let client = SteamClient::new();
+    let unified = client
+        .get_required_handler::<SteamUnifiedMessages>()
+        .expect("SteamUnifiedMessages is a default handler");
+    let service = unified
+        .create_service(SERVICE)
+        .expect("the service can be created");
+
+    service
+        .set_response_type::<CAuthenticationGetPasswordRsaPublicKeyRequest>(METHOD)
+        .expect("the first registration succeeds");
+
+    let result = service.set_response_type::<CPlayerGetGameBadgeLevelsResponse>(METHOD);
+
+    assert!(
+        matches!(result, Err(SteamError::InvalidArgument(_))),
+        "a conflicting response type must be refused: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn send_message_refuses_a_conflicting_response_type() {
+    let client = SteamClient::new();
+    let unified = client
+        .get_required_handler::<SteamUnifiedMessages>()
+        .expect("SteamUnifiedMessages is a default handler");
+    let service = unified
+        .create_service(SERVICE)
+        .expect("the service can be created");
+
+    service
+        .set_response_type::<CPlayerGetGameBadgeLevelsResponse>(METHOD)
+        .expect("the first registration succeeds");
+
+    let result = service.send_message::<CPlayerGetGameBadgeLevelsRequest, CAuthenticationGetPasswordRsaPublicKeyRequest>(
+        METHOD,
+        CPlayerGetGameBadgeLevelsRequest { appid: Some(1) },
+    );
+
+    assert!(
+        matches!(result, Err(SteamError::InvalidArgument(_))),
+        "the request must be refused before a job starts: {result:?}"
     );
 }

@@ -575,18 +575,10 @@ impl VACStatusCallback {
     /// Builds the callback from a received `ClientVACBanStatus` message.
     pub(crate) fn from_packet(packet_msg: &dyn IPacketMsg) -> SteamResult<Self> {
         let vac_status = ClientMsg::<MsgClientVACBanStatus>::from_packet(packet_msg)?;
-        let num_bans = vac_status.body().num_bans as usize;
-
-        let mut banned_apps = Vec::with_capacity(num_bans);
-        let mut reader = vac_status.payload().reader();
-
-        for _ in 0..num_bans {
-            banned_apps.push(reader.read_u32()?);
-        }
 
         Ok(Self {
             base: CallbackMsgBase::new(),
-            banned_apps,
+            banned_apps: parse_vac_bans(vac_status.body().num_bans, vac_status.payload())?,
         })
     }
 
@@ -594,6 +586,19 @@ impl VACStatusCallback {
     pub fn banned_apps(&self) -> &[u32] {
         &self.banned_apps
     }
+}
+
+/// Reads the VAC-banned app ids. The count is peer-supplied, so the
+/// reservation is bounded by what the payload can actually hold.
+fn parse_vac_bans(num_bans: u32, payload: &MsgBase) -> SteamResult<Vec<u32>> {
+    let mut reader = payload.reader();
+    let mut banned_apps = Vec::with_capacity((num_bans as usize).min(reader.remaining() / 4));
+
+    for _ in 0..num_bans {
+        banned_apps.push(reader.read_u32()?);
+    }
+
+    Ok(banned_apps)
 }
 
 impl CallbackMsg for VACStatusCallback {
@@ -973,7 +978,7 @@ impl PICSProductInfo {
 
         let key_values = decode_text_key_values(buffer);
         let has_valid_http_uri =
-            sha_hash.as_ref().is_some_and(|sha| !sha.is_empty()) && !http_host.is_empty();
+            sha_hash.as_ref().is_some_and(|sha| !sha.is_empty()) && is_valid_http_host(http_host);
 
         Self {
             id: app_info.appid.unwrap_or_default(),
@@ -1058,8 +1063,12 @@ impl PICSProductInfo {
 
     /// For an app metadata-only request, gets the URI for the HTTP appinfo request.
     pub fn http_uri(&self) -> Option<String> {
+        if !self.use_http {
+            return None;
+        }
+
         let sha_hash = self.sha_hash.as_ref()?;
-        if sha_hash.is_empty() || self.http_host.is_empty() {
+        if sha_hash.is_empty() {
             return None;
         }
 
@@ -1070,6 +1079,16 @@ impl PICSProductInfo {
             hex::encode(sha_hash)
         ))
     }
+}
+
+/// Whether `host` is a bare `host[:port]` (IPv6 literals included): no scheme,
+/// path, user info, query, fragment, whitespace or control characters.
+fn is_valid_http_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+        })
+        && host.bytes().any(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// Decodes the text key values of an app info buffer.
@@ -1129,6 +1148,35 @@ fn decode_binary_key_values(buffer: Option<&[u8]>) -> KeyValue {
     key_value
 }
 
+/// The most guest-pass entries ever reserved up front; the counts are
+/// peer-supplied and each entry is variable sized.
+const MAX_GUEST_PASS_RESERVATION: usize = 1024;
+
+/// Reads the guest-pass entries. The counts are peer-supplied, so they are
+/// added with saturation and only a small reservation is made.
+fn parse_guest_passes(
+    payload: &mut MsgBase,
+    count_guest_passes_to_give: i32,
+    count_guest_passes_to_redeem: i32,
+) -> Vec<KeyValue> {
+    let total = count_guest_passes_to_give
+        .saturating_add(count_guest_passes_to_redeem)
+        .max(0) as usize;
+
+    let mut passes = Vec::with_capacity(total.min(MAX_GUEST_PASS_RESERVATION));
+    let mut reader = PayloadReader { payload };
+
+    for _ in 0..total {
+        let mut key_value = KeyValue::new();
+        if !key_value.try_read_as_binary(&mut reader) {
+            break;
+        }
+        passes.push(key_value);
+    }
+
+    passes
+}
+
 /// This callback is received when the list of guest passes is updated.
 #[derive(Clone, Debug)]
 pub struct GuestPassListCallback {
@@ -1149,20 +1197,11 @@ impl GuestPassListCallback {
         let count_guest_passes_to_give = guest_passes.body().count_guest_passes_to_give;
         let count_guest_passes_to_redeem = guest_passes.body().count_guest_passes_to_redeem;
 
-        let total = (count_guest_passes_to_give + count_guest_passes_to_redeem).max(0) as usize;
-
-        let mut passes = Vec::with_capacity(total);
-        let mut reader = PayloadReader {
-            payload: &mut guest_passes.payload,
-        };
-
-        for _ in 0..total {
-            let mut key_value = KeyValue::new();
-            if !key_value.try_read_as_binary(&mut reader) {
-                break;
-            }
-            passes.push(key_value);
-        }
+        let passes = parse_guest_passes(
+            &mut guest_passes.payload,
+            count_guest_passes_to_give,
+            count_guest_passes_to_redeem,
+        );
 
         Ok(Self {
             base: CallbackMsgBase::new(),
@@ -1612,5 +1651,64 @@ mod tests {
         let info = PICSProductInfo::from_package(&package, false);
 
         assert!(info.key_values().children().is_empty());
+    }
+
+    #[test]
+    fn vac_ban_status_with_a_huge_count_fails_without_a_large_reservation() {
+        // Four bytes of payload: one app id can be read, the second read fails.
+        let payload = MsgBase::from_bytes(&[1, 0, 0, 0]);
+
+        assert!(parse_vac_bans(u32::MAX, &payload).is_err());
+    }
+
+    #[test]
+    fn guest_pass_list_with_huge_counts_does_not_overflow_or_reserve() {
+        let mut payload = MsgBase::from_bytes(&[]);
+
+        assert!(parse_guest_passes(&mut payload, i32::MAX, i32::MAX).is_empty());
+    }
+
+    #[test]
+    fn guest_pass_list_reads_entries_until_the_payload_ends() {
+        let entry = hex::decode("00546573744F626A65637400016B65790076616C7565000808")
+            .expect("the fixture is valid hex");
+        let mut payload = MsgBase::from_bytes(&entry);
+
+        let passes = parse_guest_passes(&mut payload, 2, 3);
+
+        assert_eq!(1, passes.len());
+        assert_eq!(Some("value"), passes[0].get("key").as_string());
+    }
+
+    #[test]
+    fn use_http_rejects_hosts_that_are_not_bare_host_names() {
+        let app = app_info(Some(vec![0]), 10);
+
+        for host in [
+            "evil.example@attacker.example",
+            "evil.example/path",
+            "evil.example?query",
+            "evil.example#fragment",
+            "evil example",
+            "http://evil.example",
+            "",
+        ] {
+            let info = PICSProductInfo::from_app(&app, host, 1, true);
+
+            assert!(!info.use_http, "host {host:?} must be rejected");
+            assert!(info.http_uri().is_none(), "host {host:?} must yield no uri");
+        }
+
+        for host in [
+            "cdn.example.com",
+            "cdn.example.com:443",
+            "127.0.0.1",
+            "[::1]:80",
+        ] {
+            let info = PICSProductInfo::from_app(&app, host, 1, true);
+
+            assert!(info.use_http, "host {host:?} must be accepted");
+            assert!(info.http_uri().is_some(), "host {host:?} must yield a uri");
+        }
     }
 }

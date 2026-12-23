@@ -33,7 +33,7 @@ fn uri_parts(uri: &str) -> (String, String, String, String) {
 fn dns_end_point() {
     assert_eq!(
         "wss://example.com:1337/cmsocket/",
-        construct_uri_for_host("example.com", 1337)
+        construct_uri_for_host("example.com", 1337).expect("example.com is a valid host")
     );
 }
 
@@ -57,7 +57,7 @@ fn throws_wrong_end_point() {
     assert_eq!("wss", WEBSOCKET_SCHEME);
     assert_eq!("/cmsocket/", WEBSOCKET_PATH);
 
-    let dns_uri = construct_uri_for_host("example.com", 1337);
+    let dns_uri = construct_uri_for_host("example.com", 1337).expect("example.com is a valid host");
     let (scheme, host, port, path) = uri_parts(&dns_uri);
     assert_eq!("wss", scheme);
     assert_eq!("example.com", host);
@@ -70,4 +70,29 @@ fn throws_wrong_end_point() {
     assert_eq!("127.0.0.1", host);
     assert_eq!("1337", port);
     assert_eq!("/cmsocket/", path);
+}
+
+#[test]
+fn rejects_hosts_with_url_syntax() {
+    for host in [
+        "example.com@attacker.example",
+        "example.com/attacker",
+        "example.com?x",
+        "example.com#x",
+        "example.com\\x",
+        "example com",
+        "example\tcom",
+        "",
+    ] {
+        let uri = construct_uri_for_host(host, 1337);
+        assert!(uri.is_err(), "{host:?} must be rejected: {uri:?}");
+    }
+}
+
+#[test]
+fn accepts_a_bracketed_ipv6_literal() {
+    assert_eq!(
+        "wss://[::1]:1337/cmsocket/",
+        construct_uri_for_host("[::1]", 1337).expect("[::1] is a valid host")
+    );
 }

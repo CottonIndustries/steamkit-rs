@@ -299,9 +299,10 @@ impl UdpPacket {
 
     /// Parses a received datagram.
     ///
-    /// A malformed header or a bad magic gives a packet with no payload, so
-    /// [`UdpPacket::is_valid`] returns `false`. SteamKit2 treats a truncated
-    /// datagram as a valid empty packet instead; dropping it is safer.
+    /// A malformed header, a bad magic, an oversized payload size or a datagram
+    /// shorter than its declared payload gives a packet with no payload, so
+    /// [`UdpPacket::is_valid`] returns `false`. SteamKit2 zero-pads a truncated
+    /// datagram instead; dropping it is safer.
     pub fn from_bytes(data: &[u8]) -> Self {
         let mut header = UdpHeader::new();
 
@@ -328,16 +329,17 @@ impl UdpPacket {
             };
         }
 
-        // A datagram shorter than `payload_size` gives a zero-padded payload,
-        // same as SteamKit2.
-        let mut payload = vec![0u8; length];
-        let available = data
-            .len()
-            .saturating_sub(UdpHeader::SERIALIZED_SIZE)
-            .min(length);
-        payload[..available].copy_from_slice(
-            &data[UdpHeader::SERIALIZED_SIZE..UdpHeader::SERIALIZED_SIZE + available],
-        );
+        // The datagram is shorter than its declared payload size, so it was
+        // truncated on the wire: drop it instead of synthesising zero bytes.
+        if data.len() < UdpHeader::SERIALIZED_SIZE + length {
+            return Self {
+                header,
+                payload: None,
+            };
+        }
+
+        let payload =
+            data[UdpHeader::SERIALIZED_SIZE..UdpHeader::SERIALIZED_SIZE + length].to_vec();
 
         header.payload_size = length as u16;
         header.msg_size = length as u32;

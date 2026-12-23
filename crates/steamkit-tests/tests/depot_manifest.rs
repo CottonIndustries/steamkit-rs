@@ -8,7 +8,8 @@ mod common;
 use std::path::MAIN_SEPARATOR_STR;
 use std::time::{Duration, UNIX_EPOCH};
 
-use steamkit::types::depot_manifest::DepotManifest;
+use steamkit::error::SteamError;
+use steamkit::types::depot_manifest::{ChunkData, DepotManifest, FileData};
 
 /// The decryption key of depot 440.
 const DEPOT440_DECRYPTION_KEY: [u8; 32] = [
@@ -196,6 +197,107 @@ fn roundtrip_serializes_manifest_encrypted_manifest() {
     let actual_tail = actual_offset + 8;
 
     assert_eq!(&expected[expected_tail..], &actual[actual_tail..]);
+}
+
+#[test]
+fn rejects_a_chunk_that_lies_outside_the_file() {
+    let mut manifest = DepotManifest::new();
+    manifest.set_files(Some(vec![FileData {
+        file_name: "file.bin".to_string(),
+        total_size: 10,
+        chunks: vec![ChunkData::with_values(vec![0], 0, 11, 0, 1)],
+        ..Default::default()
+    }]));
+
+    let mut data = Vec::new();
+    manifest.serialize(&mut data).expect("the manifest serializes");
+
+    match DepotManifest::deserialize(&data) {
+        Err(SteamError::Malformed(message)) => {
+            assert!(message.contains("file.bin"), "got: {message}");
+            assert!(message.contains("chunk 0"), "got: {message}");
+        }
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_overlapping_chunks() {
+    let mut manifest = DepotManifest::new();
+    manifest.set_files(Some(vec![FileData {
+        file_name: "file.bin".to_string(),
+        total_size: 15,
+        chunks: vec![
+            ChunkData::with_values(vec![0], 0, 0, 0, 10),
+            ChunkData::with_values(vec![1], 0, 5, 0, 5),
+        ],
+        ..Default::default()
+    }]));
+
+    let mut data = Vec::new();
+    manifest.serialize(&mut data).expect("the manifest serializes");
+
+    match DepotManifest::deserialize(&data) {
+        Err(SteamError::Malformed(message)) => assert!(message.contains("overlaps"), "got: {message}"),
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_chunks_that_do_not_add_up_to_the_file_size() {
+    let mut manifest = DepotManifest::new();
+    manifest.set_files(Some(vec![FileData {
+        file_name: "file.bin".to_string(),
+        total_size: 20,
+        chunks: vec![ChunkData::with_values(vec![0], 0, 0, 0, 10)],
+        ..Default::default()
+    }]));
+
+    let mut data = Vec::new();
+    manifest.serialize(&mut data).expect("the manifest serializes");
+
+    match DepotManifest::deserialize(&data) {
+        Err(SteamError::Malformed(message)) => assert!(message.contains("add up to"), "got: {message}"),
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn accepts_a_file_with_contiguous_chunks() {
+    let mut manifest = DepotManifest::new();
+    manifest.set_files(Some(vec![FileData {
+        file_name: "file.bin".to_string(),
+        total_size: 15,
+        chunks: vec![
+            ChunkData::with_values(vec![0], 0, 0, 0, 10),
+            ChunkData::with_values(vec![1], 0, 10, 0, 5),
+        ],
+        ..Default::default()
+    }]));
+
+    let mut data = Vec::new();
+    manifest.serialize(&mut data).expect("the manifest serializes");
+
+    let parsed = DepotManifest::deserialize(&data).expect("the manifest is valid");
+    let files = parsed.files().expect("the files are present");
+
+    assert_eq!(2, files[0].chunks.len());
+    assert_eq!(15, files[0].total_size);
+}
+
+#[test]
+fn rejects_a_manifest_whose_payload_does_not_match_its_crc() {
+    let mut manifest_data = read_manifest("depot_440_1118032470228587934_decrypted.manifest");
+
+    let offset =
+        find_subslice(&manifest_data, b"dxsupport").expect("the fixture has a file name");
+    // Keep the protobuf valid: change the string content, not its framing.
+    manifest_data[offset] ^= 0x01;
+
+    match DepotManifest::deserialize(&manifest_data) {
+        Err(SteamError::Malformed(message)) => assert!(message.contains("CRC"), "got: {message}"),
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
 }
 
 #[test]

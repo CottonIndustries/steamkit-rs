@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::SteamError;
+use crate::steam::discovery::server_record::is_valid_host;
 
 use super::disconnected_event_args::DisconnectedEventArgs;
 use super::i_connection::ConnectionEventSenders;
@@ -251,11 +252,25 @@ impl WebSocketContext {
 
 /// Builds the WebSocket URI for an endpoint.
 pub fn construct_uri(end_point: SocketAddr) -> String {
-    construct_uri_for_host(&format_host(end_point.ip()), end_point.port())
+    uri_for_host(&format_host(end_point.ip()), end_point.port())
 }
 
 /// Builds the WebSocket URI for a host name and port.
-pub fn construct_uri_for_host(host: &str, port: u16) -> String {
+///
+/// The host is validated first: it comes from a server list, and a host such
+/// as `cmp1.steamserver.net@attacker.example` would otherwise be re-interpreted
+/// by the URL parser and connect to `attacker.example`.
+pub fn construct_uri_for_host(host: &str, port: u16) -> Result<String, SteamError> {
+    if !is_valid_host(host) {
+        return Err(SteamError::InvalidArgument(format!(
+            "Invalid host for a WebSocket URI: {host:?}"
+        )));
+    }
+
+    Ok(uri_for_host(host, port))
+}
+
+fn uri_for_host(host: &str, port: u16) -> String {
     format!("{WEBSOCKET_SCHEME}://{host}:{port}{WEBSOCKET_PATH}")
 }
 

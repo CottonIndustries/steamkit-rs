@@ -32,6 +32,11 @@ impl<'a> ByteReader<'a> {
         self.position as u64
     }
 
+    /// The number of bytes left after the current position.
+    pub(crate) fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.position)
+    }
+
     /// Reads a little endian `uint32`.
     pub(crate) fn read_u32(&mut self) -> Result<u32, SteamError> {
         let bytes = self.read_exact(4)?;
@@ -126,8 +131,14 @@ pub(crate) struct Steam3ManifestFileMapping {
 }
 
 impl Steam3ManifestFileMapping {
-    /// Reads a file entry.
-    fn deserialize(reader: &mut ByteReader<'_>) -> Result<Steam3ManifestFileMapping, SteamError> {
+    /// Reads a file entry. `remaining` is the number of bytes the caller's
+    /// mapping header says are left in the file mapping section.
+    fn deserialize(
+        reader: &mut ByteReader<'_>,
+        remaining: u64,
+    ) -> Result<Steam3ManifestFileMapping, SteamError> {
+        let start = reader.position();
+
         let file_name = reader.read_null_term_string()?;
         let total_size = reader.read_u64()?;
         let flags = reader.read_u32()?;
@@ -135,7 +146,22 @@ impl Steam3ManifestFileMapping {
         let hash_file_name = reader.read_bytes(20);
         let num_chunks = reader.read_u32()?;
 
-        let mut chunks = Vec::with_capacity(num_chunks as usize);
+        // `num_chunks` is peer-supplied: every chunk record is 40 bytes, so it
+        // can never exceed the bytes actually left in this mapping.
+        const CHUNK_RECORD_SIZE: u64 = 40;
+        let consumed = reader.position() - start;
+        let budget = remaining
+            .saturating_sub(consumed)
+            .min(reader.remaining() as u64);
+        if u64::from(num_chunks).saturating_mul(CHUNK_RECORD_SIZE) > budget {
+            return Err(SteamError::Malformed(format!(
+                "chunk count {num_chunks} exceeds the remaining file mapping size"
+            )));
+        }
+
+        // The count is bounded now, but cap the reservation anyway: the header
+        // size it was checked against is peer-chosen too.
+        let mut chunks = Vec::with_capacity((num_chunks as usize).min(1024));
         for _ in 0..num_chunks {
             chunks.push(Steam3ManifestChunk::deserialize(reader)?);
         }
@@ -238,7 +264,7 @@ impl Steam3Manifest {
         while remaining > 0 {
             let start = reader.position();
 
-            let file_mapping = Steam3ManifestFileMapping::deserialize(reader)?;
+            let file_mapping = Steam3ManifestFileMapping::deserialize(reader, remaining as u64)?;
             mapping.push(file_mapping);
 
             let consumed = reader.position() - start;
@@ -302,5 +328,60 @@ mod tests {
         assert!(
             matches!(error, SteamError::Malformed(message) if message.contains("exceeds the declared size"))
         );
+    }
+
+    #[test]
+    fn rejects_a_chunk_count_that_exceeds_the_remaining_mapping() {
+        let mut data = manifest_header(200);
+
+        // One mapping header, then a chunk count that cannot fit.
+        data.push(0);
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 20]);
+        data.extend_from_slice(&[0u8; 20]);
+        data.extend_from_slice(&u32::MAX.to_le_bytes());
+
+        let mut reader = ByteReader::new(&data);
+        let error = Steam3Manifest::default()
+            .deserialize(&mut reader)
+            .expect_err("a chunk count larger than the mapping must be rejected");
+
+        assert!(
+            matches!(error, SteamError::Malformed(message) if message.contains("chunk count"))
+        );
+    }
+
+    #[test]
+    fn reads_a_mapping_with_its_chunks() {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&[0u8; 20]); // chunk gid
+        chunk.extend_from_slice(&0u32.to_le_bytes()); // checksum
+        chunk.extend_from_slice(&0u64.to_le_bytes()); // offset
+        chunk.extend_from_slice(&16u32.to_le_bytes()); // decompressed size
+        chunk.extend_from_slice(&8u32.to_le_bytes()); // compressed size
+
+        // Name (1) + total size (8) + flags (4) + hashes (40) + count (4) + chunk.
+        let mapping_size = 1 + 8 + 4 + 40 + 4 + chunk.len() as u32;
+        let mut data = manifest_header(mapping_size);
+
+        data.push(0);
+        data.extend_from_slice(&16u64.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 20]);
+        data.extend_from_slice(&[0u8; 20]);
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&chunk);
+
+        let mut reader = ByteReader::new(&data);
+        let mut manifest = Steam3Manifest::default();
+        manifest
+            .deserialize(&mut reader)
+            .expect("the mapping is valid");
+
+        assert_eq!(1, manifest.mapping.len());
+        assert_eq!(1, manifest.mapping[0].chunks.len());
+        assert_eq!(16, manifest.mapping[0].chunks[0].decompressed_size);
+        assert_eq!(16, manifest.mapping[0].total_size);
     }
 }

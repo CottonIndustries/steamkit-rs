@@ -23,6 +23,18 @@ use crate::crypto::message_name;
 use crate::steam::emsg::EMsg;
 use crate::zip;
 
+/// Steam never nests Multi batches more than a couple of levels deep.
+const MAX_MULTI_DEPTH: u8 = 8;
+
+/// Upper bound on the decompressed size of a Multi batch. The wire frame is
+/// capped at 16 MiB, so a batch never legitimately expands past this.
+const MAX_MULTI_UNZIPPED: u32 = 64 * 1024 * 1024;
+
+/// Whether a Multi batch nested `depth` levels deep may still be unpacked.
+fn can_unpack_multi(depth: u8) -> bool {
+    depth < MAX_MULTI_DEPTH
+}
+
 /// The direction a captured message travelled in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetDirection {
@@ -181,6 +193,11 @@ impl Logger {
 
     /// Records a captured message.
     pub fn log_net_message(&self, direction: NetDirection, data: &[u8]) {
+        self.log_net_message_at_depth(direction, data, 0);
+    }
+
+    /// Records a captured message nested `depth` Multi batches deep.
+    fn log_net_message_at_depth(&self, direction: NetDirection, data: &[u8], depth: u8) {
         if data.len() < 2 {
             return;
         }
@@ -188,7 +205,12 @@ impl Logger {
         let emsg = EMsg::from_raw(u16::from_le_bytes([data[0], data[1]]) as u32);
 
         if emsg == EMsg::MULTI {
-            self.multiplex_multi(direction, data);
+            if can_unpack_multi(depth) {
+                self.multiplex_multi(direction, data, depth);
+            } else {
+                self.log_console("Multi: nesting too deep\n");
+                self.log_session_data(direction, data);
+            }
             return;
         }
 
@@ -249,7 +271,7 @@ impl Logger {
     }
 
     /// Splits a multiplexed batch into the messages it carries.
-    fn multiplex_multi(&self, direction: NetDirection, data: &[u8]) {
+    fn multiplex_multi(&self, direction: NetDirection, data: &[u8], depth: u8) {
         if data.len() < 8 {
             return;
         }
@@ -280,6 +302,13 @@ impl Logger {
         let size_unzipped = body.size_unzipped.unwrap_or(0);
         let message_body = body.message_body.unwrap_or_default();
 
+        // The size is peer-declared: refuse an unreasonable one before
+        // allocating anything.
+        if size_unzipped > MAX_MULTI_UNZIPPED {
+            self.log_console("Multi: size_unzipped too large\n");
+            return;
+        }
+
         let payload = if size_unzipped != 0 {
             match zip::inflate(&message_body, size_unzipped) {
                 Some(decompressed) => decompressed,
@@ -306,7 +335,7 @@ impl Logger {
                 break;
             }
 
-            self.log_net_message(direction, message);
+            self.log_net_message_at_depth(direction, message, depth + 1);
         }
     }
 }
@@ -342,7 +371,7 @@ fn current_module_path() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_file_name, NetDirection};
+    use super::{can_unpack_multi, capture_file_name, NetDirection, MAX_MULTI_DEPTH};
 
     #[test]
     fn capture_file_name_matches_the_c_format_string() {
@@ -362,5 +391,13 @@ mod tests {
             "1000_out_1_Name",
             capture_file_name(1000, NetDirection::Outgoing, 1, "Name")
         );
+    }
+
+    #[test]
+    fn multi_unpacking_is_allowed_up_to_the_depth_limit() {
+        assert!(can_unpack_multi(0));
+        assert!(can_unpack_multi(MAX_MULTI_DEPTH - 1));
+        assert!(!can_unpack_multi(MAX_MULTI_DEPTH));
+        assert!(!can_unpack_multi(u8::MAX));
     }
 }

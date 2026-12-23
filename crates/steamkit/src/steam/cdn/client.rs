@@ -386,7 +386,9 @@ fn extract_first_zip_entry(data: &[u8]) -> Result<Vec<u8>, SteamError> {
     let data_end = if compressed_size == 0 {
         data.len()
     } else {
-        data_start + compressed_size
+        data_start
+            .checked_add(compressed_size)
+            .ok_or_else(|| SteamError::Malformed("Truncated zip archive".to_string()))?
     };
 
     if data_end > data.len() {
@@ -397,15 +399,41 @@ fn extract_first_zip_entry(data: &[u8]) -> Result<Vec<u8>, SteamError> {
 
     let compressed = &data[data_start..data_end];
 
+    const MAX_MANIFEST_SIZE: usize = 64 * 1024 * 1024;
+
     match method {
-        0 => Ok(compressed.to_vec()),
+        0 => {
+            if uncompressed_size > MAX_MANIFEST_SIZE || compressed.len() > MAX_MANIFEST_SIZE {
+                return Err(SteamError::Malformed("Zip entry too large".to_string()));
+            }
+
+            Ok(compressed.to_vec())
+        }
         8 => {
-            let mut output = Vec::with_capacity(uncompressed_size);
-            let mut decoder = flate2::read::DeflateDecoder::new(compressed);
+            if uncompressed_size > MAX_MANIFEST_SIZE {
+                return Err(SteamError::Malformed("Zip entry too large".to_string()));
+            }
+
+            // Never reserve what the archive claims; real manifests are tiny.
+            let mut output =
+                Vec::with_capacity(uncompressed_size.min(compressed.len().saturating_mul(4)));
+            let decoder = flate2::read::DeflateDecoder::new(compressed);
 
             decoder
+                .take(MAX_MANIFEST_SIZE as u64 + 1)
                 .read_to_end(&mut output)
                 .map_err(|error| SteamError::Decompression(format!("Failed to inflate zip entry: {error}")))?;
+
+            if output.len() > MAX_MANIFEST_SIZE {
+                return Err(SteamError::Malformed("Zip entry too large".to_string()));
+            }
+
+            if output.len() != uncompressed_size {
+                return Err(SteamError::Malformed(format!(
+                    "Zip entry size mismatch: the archive says {uncompressed_size}, the entry is {}",
+                    output.len()
+                )));
+            }
 
             Ok(output)
         }
@@ -461,4 +489,126 @@ fn read_u32(data: &[u8], offset: usize) -> Result<u32, SteamError> {
         .ok_or_else(|| SteamError::Malformed("Truncated zip archive".to_string()))?;
 
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Builds a single-entry ZIP archive around `entry_data`.
+    fn zip_with_entry(method: u16, uncompressed_size: u32, entry_data: &[u8]) -> Vec<u8> {
+        const LOCAL_FILE_HEADER: u32 = 0x0403_4b50;
+        const CENTRAL_FILE_HEADER: u32 = 0x0201_4b50;
+        const END_OF_CENTRAL_DIRECTORY: u32 = 0x0605_4b50;
+
+        let name = b"entry";
+        let mut data = Vec::new();
+
+        // Local file header.
+        data.extend_from_slice(&LOCAL_FILE_HEADER.to_le_bytes());
+        data.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        data.extend_from_slice(&0u16.to_le_bytes()); // flags
+        data.extend_from_slice(&method.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        data.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        data.extend_from_slice(&0u32.to_le_bytes()); // crc
+        data.extend_from_slice(&(entry_data.len() as u32).to_le_bytes());
+        data.extend_from_slice(&uncompressed_size.to_le_bytes());
+        data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // extra length
+        data.extend_from_slice(name);
+        data.extend_from_slice(entry_data);
+
+        let central_offset = data.len();
+
+        // Central directory.
+        data.extend_from_slice(&CENTRAL_FILE_HEADER.to_le_bytes());
+        data.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        data.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        data.extend_from_slice(&0u16.to_le_bytes()); // flags
+        data.extend_from_slice(&method.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        data.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        data.extend_from_slice(&0u32.to_le_bytes()); // crc
+        data.extend_from_slice(&(entry_data.len() as u32).to_le_bytes());
+        data.extend_from_slice(&uncompressed_size.to_le_bytes());
+        data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // extra length
+        data.extend_from_slice(&0u16.to_le_bytes()); // comment length
+        data.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        data.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
+        data.extend_from_slice(&0u32.to_le_bytes()); // external attributes
+        data.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        data.extend_from_slice(name);
+
+        let central_size = data.len() - central_offset;
+
+        // End of central directory.
+        data.extend_from_slice(&END_OF_CENTRAL_DIRECTORY.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        data.extend_from_slice(&0u16.to_le_bytes()); // central directory disk
+        data.extend_from_slice(&1u16.to_le_bytes()); // entries on this disk
+        data.extend_from_slice(&1u16.to_le_bytes()); // entries
+        data.extend_from_slice(&(central_size as u32).to_le_bytes());
+        data.extend_from_slice(&(central_offset as u32).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // comment length
+
+        data
+    }
+
+    fn deflate(data: &[u8]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(data)
+            .expect("in-memory deflate cannot fail");
+        encoder.finish().expect("in-memory deflate cannot fail")
+    }
+
+    #[test]
+    fn extract_first_zip_entry_inflates_a_valid_entry() {
+        let content = b"hello manifest";
+        let archive = zip_with_entry(8, content.len() as u32, &deflate(content));
+
+        assert_eq!(
+            content.to_vec(),
+            extract_first_zip_entry(&archive).expect("the entry inflates")
+        );
+    }
+
+    #[test]
+    fn extract_first_zip_entry_reads_a_stored_entry() {
+        let content = b"stored manifest";
+        let archive = zip_with_entry(0, content.len() as u32, content);
+
+        assert_eq!(
+            content.to_vec(),
+            extract_first_zip_entry(&archive).expect("the stored entry is returned")
+        );
+    }
+
+    #[test]
+    fn extract_first_zip_entry_rejects_an_implausible_uncompressed_size() {
+        let archive = zip_with_entry(8, u32::MAX, &deflate(b"tiny"));
+
+        match extract_first_zip_entry(&archive) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("too large"), "got: {message}")
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_first_zip_entry_rejects_a_size_mismatch() {
+        let archive = zip_with_entry(8, 100, &deflate(b"tiny"));
+
+        match extract_first_zip_entry(&archive) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("mismatch"), "got: {message}")
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+    }
 }

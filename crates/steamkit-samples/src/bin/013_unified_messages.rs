@@ -57,7 +57,13 @@ async fn on_logged_on(
         }
     };
 
-    player_service.set_response_type::<CPlayerGetGameBadgeLevelsResponse>(GET_GAME_BADGE_LEVELS_METHOD);
+    if let Err(error) = player_service
+        .set_response_type::<CPlayerGetGameBadgeLevelsResponse>(GET_GAME_BADGE_LEVELS_METHOD)
+    {
+        eprintln!("Unable to register the response type: {error}");
+        is_running.store(false, Ordering::SeqCst);
+        return;
+    }
 
     let job = match player_service
         .send_message::<CPlayerGetGameBadgeLevelsRequest, CPlayerGetGameBadgeLevelsResponse>(

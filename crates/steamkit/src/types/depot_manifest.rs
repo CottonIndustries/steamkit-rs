@@ -433,6 +433,7 @@ impl DepotManifest {
         let mut payload: Option<ContentManifestPayload> = None;
         let mut metadata: Option<ContentManifestMetadata> = None;
         let mut signature: Option<ContentManifestSignature> = None;
+        let mut payload_crc: Option<u32> = None;
 
         loop {
             let magic = reader.read_u32()?;
@@ -447,7 +448,7 @@ impl DepotManifest {
                     binary_manifest.deserialize(reader)?;
 
                     let mut manifest = DepotManifest::new();
-                    manifest.parse_binary_manifest(&binary_manifest);
+                    manifest.parse_binary_manifest(&binary_manifest)?;
 
                     let marker = reader.read_u32()?;
                     if marker != magic {
@@ -463,6 +464,13 @@ impl DepotManifest {
                 PROTOBUF_PAYLOAD_MAGIC => {
                     let length = reader.read_u32()? as usize;
                     let bytes = reader.read_bytes(length);
+
+                    // Same layout `serialize` hashes: the length prefix and the payload.
+                    let mut crc_data = Vec::with_capacity(4 + bytes.len());
+                    crc_data.extend_from_slice(&(length as u32).to_le_bytes());
+                    crc_data.extend_from_slice(&bytes);
+                    payload_crc = Some(crc32fast::hash(&crc_data));
+
                     payload = Some(ContentManifestPayload::decode(bytes.as_slice())?);
                 }
                 PROTOBUF_METADATA_MAGIC => {
@@ -485,9 +493,11 @@ impl DepotManifest {
 
         match (payload, metadata, signature) {
             (Some(payload), Some(metadata), Some(_)) => {
+                verify_payload_crc(&metadata, payload_crc)?;
+
                 let mut manifest = DepotManifest::new();
                 manifest.parse_protobuf_manifest_metadata(&metadata);
-                manifest.parse_protobuf_manifest_payload(&payload);
+                manifest.parse_protobuf_manifest_payload(&payload)?;
                 Ok(manifest)
             }
             _ => Err(SteamError::Malformed(
@@ -497,7 +507,7 @@ impl DepotManifest {
     }
 
     /// Fills this in from a v4 (binary) manifest.
-    fn parse_binary_manifest(&mut self, manifest: &Steam3Manifest) {
+    fn parse_binary_manifest(&mut self, manifest: &Steam3Manifest) -> Result<(), SteamError> {
         let filenames_encrypted = manifest.are_file_names_encrypted;
         let mut files = Vec::with_capacity(manifest.mapping.len());
 
@@ -523,6 +533,8 @@ impl DepotManifest {
                 ));
             }
 
+            validate_chunk_layout(&file_data.file_name, file_data.total_size, &file_data.chunks)?;
+
             files.push(file_data);
         }
 
@@ -534,10 +546,15 @@ impl DepotManifest {
         self.total_uncompressed_size = manifest.total_uncompressed_size;
         self.total_compressed_size = manifest.total_compressed_size;
         self.encrypted_crc = manifest.encrypted_crc;
+
+        Ok(())
     }
 
     /// Fills this in from a protobuf manifest payload.
-    fn parse_protobuf_manifest_payload(&mut self, payload: &ContentManifestPayload) {
+    fn parse_protobuf_manifest_payload(
+        &mut self,
+        payload: &ContentManifestPayload,
+    ) -> Result<(), SteamError> {
         let mut files = Vec::with_capacity(payload.mappings.len());
 
         for file_mapping in &payload.mappings {
@@ -562,10 +579,14 @@ impl DepotManifest {
                 ));
             }
 
+            validate_chunk_layout(&file_data.file_name, file_data.total_size, &file_data.chunks)?;
+
             files.push(file_data);
         }
 
         self.files = Some(files);
+
+        Ok(())
     }
 
     /// Fills this in from protobuf manifest metadata.
@@ -578,6 +599,77 @@ impl DepotManifest {
         self.total_compressed_size = metadata.cb_disk_compressed.unwrap_or(0);
         self.encrypted_crc = metadata.crc_encrypted.unwrap_or(0);
     }
+}
+
+/// Checks the payload CRC against the metadata when the metadata carries one.
+/// A zero field means the manifest doesn't carry that CRC.
+fn verify_payload_crc(
+    metadata: &ContentManifestMetadata,
+    payload_crc: Option<u32>,
+) -> Result<(), SteamError> {
+    let Some(computed) = payload_crc else {
+        return Ok(());
+    };
+
+    let expected = if metadata.filenames_encrypted.unwrap_or(false) {
+        metadata.crc_encrypted.unwrap_or(0)
+    } else {
+        metadata.crc_clear.unwrap_or(0)
+    };
+
+    if expected != 0 && expected != computed {
+        return Err(SteamError::Malformed(format!(
+            "Depot manifest payload CRC mismatch: the metadata says {expected:X}, the payload is {computed:X}."
+        )));
+    }
+
+    Ok(())
+}
+
+/// Rejects a file whose chunks don't exactly cover it: every chunk must lie
+/// inside the file, chunks must be in ascending non-overlapping order and
+/// their lengths must add up to the file size.
+fn validate_chunk_layout(
+    file_name: &str,
+    total_size: u64,
+    chunks: &[ChunkData],
+) -> Result<(), SteamError> {
+    let mut next_offset = 0u64;
+    let mut chunks_total = 0u64;
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        if chunk.offset < next_offset {
+            return Err(SteamError::Malformed(format!(
+                "Depot manifest chunk {index} of file {file_name:?} overlaps the previous chunk."
+            )));
+        }
+
+        let end = chunk
+            .offset
+            .checked_add(u64::from(chunk.uncompressed_length))
+            .ok_or_else(|| {
+                SteamError::Malformed(format!(
+                    "Depot manifest chunk {index} of file {file_name:?} has an overflowing range."
+                ))
+            })?;
+
+        if end > total_size {
+            return Err(SteamError::Malformed(format!(
+                "Depot manifest chunk {index} of file {file_name:?} ends at {end}, past the file size {total_size}."
+            )));
+        }
+
+        next_offset = end;
+        chunks_total = chunks_total.saturating_add(u64::from(chunk.uncompressed_length));
+    }
+
+    if chunks_total != total_size {
+        return Err(SteamError::Malformed(format!(
+            "Depot manifest chunks of file {file_name:?} add up to {chunks_total} bytes, but the file is {total_size} bytes."
+        )));
+    }
+
+    Ok(())
 }
 
 /// Decrypts a single base64-encoded, encrypted file name.

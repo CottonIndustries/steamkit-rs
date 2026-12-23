@@ -478,3 +478,32 @@ async fn marking_bad_matches_the_host_case_sensitively() {
     );
     assert!(list.try_mark(&exact, ProtocolTypes::WEB_SOCKET, ServerQuality::Bad));
 }
+
+#[tokio::test]
+async fn replace_list_deduplicates_and_preserves_order() {
+    let list = server_list();
+
+    let a = socket_server([10, 0, 0, 1], 27015);
+    let b = socket_server([10, 0, 0, 2], 27015);
+    let c = socket_server([10, 0, 0, 3], 27015);
+
+    replace_list(
+        &list,
+        vec![b.clone(), a.clone(), b.clone(), c.clone(), a.clone()],
+    )
+    .await;
+
+    assert_eq!(vec![b, a, c], list.get_all_end_points());
+}
+
+#[tokio::test]
+async fn replace_list_caps_the_number_of_records() {
+    let list = server_list();
+    let records: Vec<ServerRecord> = (0..20_000u16)
+        .map(|port| socket_server([10, 1, 0, 1], port))
+        .collect();
+
+    replace_list(&list, records).await;
+
+    assert_eq!(10_000, list.get_all_end_points().len());
+}

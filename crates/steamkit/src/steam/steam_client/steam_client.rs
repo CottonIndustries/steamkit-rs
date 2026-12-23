@@ -664,6 +664,9 @@ impl SteamClient {
         if let Some(handler) = self.get_handler::<SteamMatchmaking>() {
             handler.clear_lobby_cache();
         }
+        if let Some(handler) = self.get_handler::<SteamAuthTicket>() {
+            handler.clear_game_connect_tokens();
+        }
     }
 }
 

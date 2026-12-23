@@ -196,3 +196,42 @@ fn create_web_socket_server_uses_the_web_socket_protocol() {
 fn create_dns_socket_server_rejects_an_invalid_port() {
     assert!(ServerRecord::create_dns_socket_server("example.com:not-a-port").is_err());
 }
+
+#[test]
+fn create_web_socket_server_rejects_a_host_with_url_syntax() {
+    for address in [
+        "cmp1.steamserver.net@attacker.example:443",
+        "cmp1.steamserver.net/attacker:443",
+        "cmp1.steamserver.net?x:443",
+        "cmp1.steamserver.net#x:443",
+        "cmp1.steamserver.net\\x:443",
+        "cmp1 steamserver.net:443",
+        "cmp1\tsteamserver.net:443",
+    ] {
+        assert!(
+            ServerRecord::create_web_socket_server(address).is_err(),
+            "{address:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn create_dns_socket_server_rejects_an_overlong_host() {
+    let host = "a".repeat(256);
+    assert!(ServerRecord::create_dns_socket_server(&host).is_err());
+}
+
+#[test]
+fn create_web_socket_server_accepts_plain_hosts_and_ip_literals() {
+    for address in [
+        "cmp1.steamserver.net",
+        "127.0.0.1",
+        "example.com:443",
+        "_service.example.com:27017",
+    ] {
+        assert!(
+            ServerRecord::create_web_socket_server(address).is_ok(),
+            "{address:?} must be accepted"
+        );
+    }
+}

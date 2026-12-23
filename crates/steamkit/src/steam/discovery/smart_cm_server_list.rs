@@ -12,6 +12,7 @@
 //! * [`SmartCMServerList::with_directory_loader`] takes your own loader.
 //! * [`SmartCMServerList::with_provider`] doesn't use the directory at all.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -51,6 +52,10 @@ static DEFAULT_SERVER_NETFILTER: LazyLock<StdRwLock<String>> = LazyLock::new(|| 
 
 /// Timeout of the Steam Directory request.
 const DIRECTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most server records accepted from a provider or directory response.
+/// Keep in sync with `FileStorageServerListProvider`.
+const MAX_SERVER_LIST_ENTRIES: usize = 10_000;
 
 /// The quality a server has been marked with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,13 +416,16 @@ impl SmartCMServerList {
 
     async fn replace_list_internal(
         &self,
-        endpoint_list: Vec<ServerRecord>,
+        mut endpoint_list: Vec<ServerRecord>,
         write_provider: bool,
         servers_time: Option<SystemTime>,
     ) -> Result<(), SteamError> {
+        endpoint_list.truncate(MAX_SERVER_LIST_ENTRIES);
+
+        let mut seen: HashSet<ServerRecord> = HashSet::with_capacity(endpoint_list.len());
         let mut distinct_end_points: Vec<ServerRecord> = Vec::with_capacity(endpoint_list.len());
         for record in endpoint_list {
-            if !distinct_end_points.contains(&record) {
+            if seen.insert(record.clone()) {
                 distinct_end_points.push(record);
             }
         }
@@ -535,9 +543,10 @@ impl SmartCMServerList {
 
         let state = self.state.read();
         let mut end_points: Vec<ServerRecord> = Vec::with_capacity(state.servers.len());
+        let mut seen: HashSet<ServerRecord> = HashSet::with_capacity(state.servers.len());
 
         for server in &state.servers {
-            if !end_points.contains(&server.record) {
+            if seen.insert(server.record.clone()) {
                 end_points.push(server.record.clone());
             }
         }

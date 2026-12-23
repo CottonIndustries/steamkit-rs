@@ -62,16 +62,24 @@ struct RawServiceResponse {
     body: Vec<u8>,
 }
 
+/// A call waiting for its response, and the job name its response must carry.
+struct PendingRequest {
+    job_name: String,
+    sender: oneshot::Sender<RawServiceResponse>,
+}
+
 /// Unified service calls waiting for their response.
 #[derive(Clone, Default)]
 struct PendingRequests {
-    requests: Arc<Mutex<HashMap<JobID, oneshot::Sender<RawServiceResponse>>>>,
+    requests: Arc<Mutex<HashMap<JobID, PendingRequest>>>,
 }
 
 impl PendingRequests {
     /// Registers a call that's waiting for its response.
-    fn insert(&self, job_id: JobID, sender: oneshot::Sender<RawServiceResponse>) {
-        self.requests.lock().insert(job_id, sender);
+    fn insert(&self, job_id: JobID, job_name: String, sender: oneshot::Sender<RawServiceResponse>) {
+        self.requests
+            .lock()
+            .insert(job_id, PendingRequest { job_name, sender });
     }
 
     /// Removes a call that won't be answered anymore.
@@ -80,13 +88,25 @@ impl PendingRequests {
     }
 
     /// Hands a response to the caller waiting for it.
-    fn complete(&self, job_id: JobID, response: RawServiceResponse) {
-        let sender = self.requests.lock().remove(&job_id);
+    fn complete(&self, job_id: JobID, job_name: &str, response: RawServiceResponse) {
+        let mut requests = self.requests.lock();
 
-        if let Some(sender) = sender {
-            // Fails only if the caller already gave up; nothing to do then.
-            let _ = sender.send(response);
+        let Some(request) = requests.remove(&job_id) else {
+            return;
+        };
+
+        // The response must name the method the call was made to: a reply for
+        // any other service or method is not an answer to this call. Keep the
+        // pending call so the legitimate response can still complete it.
+        if request.job_name != job_name {
+            requests.insert(job_id, request);
+            return;
         }
+
+        drop(requests);
+
+        // Fails only if the caller already gave up; nothing to do then.
+        let _ = request.sender.send(response);
     }
 }
 
@@ -120,6 +140,7 @@ impl ClientMsgHandler for AuthenticationServiceHandler {
         let header = proto_packet.header();
 
         let job_id = JobID::from_value(header.proto.jobid_target.unwrap_or(u64::MAX));
+        let job_name = header.proto.target_job_name.clone().unwrap_or_default();
         let result = header
             .proto
             .eresult
@@ -134,7 +155,7 @@ impl ClientMsgHandler for AuthenticationServiceHandler {
             .unwrap_or_default();
 
         self.pending
-            .complete(job_id, RawServiceResponse { result, body });
+            .complete(job_id, &job_name, RawServiceResponse { result, body });
 
         Ok(())
     }
@@ -415,7 +436,9 @@ impl SteamAuthentication {
 
         let job_id = client.get_next_job_id();
         let (sender, receiver) = oneshot::channel();
-        self.pending.insert(job_id, sender);
+        let job_name =
+            format!("{AUTHENTICATION_SERVICE}.{method}#{AUTHENTICATION_SERVICE_VERSION}");
+        self.pending.insert(job_id, job_name.clone(), sender);
 
         let e_msg = if client.steam_id().is_some() {
             EMsg::ServiceMethodCallFromClient
@@ -425,9 +448,7 @@ impl SteamAuthentication {
 
         let mut msg = ClientMsgProtobuf::<Req>::with_payload_reserve(e_msg, 64);
         msg.set_source_job_id(job_id);
-        msg.header_mut().proto.target_job_name = Some(format!(
-            "{AUTHENTICATION_SERVICE}.{method}#{AUTHENTICATION_SERVICE_VERSION}"
-        ));
+        msg.header_mut().proto.target_job_name = Some(job_name);
         msg.set_body(request);
 
         if let Err(error) = client.send(&msg) {
@@ -506,4 +527,63 @@ fn encrypt_password(
         .map_err(|error| {
             AuthenticationException::other(format!("Failed to encrypt the password: {error}"))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JOB_NAME: &str = "Authentication.PollAuthSessionStatus#1";
+
+    fn pending_call() -> (PendingRequests, oneshot::Receiver<RawServiceResponse>) {
+        let pending = PendingRequests::default();
+        let (sender, receiver) = oneshot::channel();
+        pending.insert(JobID::from_value(7), JOB_NAME.to_string(), sender);
+        (pending, receiver)
+    }
+
+    fn response() -> RawServiceResponse {
+        RawServiceResponse {
+            result: EResult::OK,
+            body: vec![1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn a_response_with_the_expected_job_name_completes_the_call() {
+        let (pending, mut receiver) = pending_call();
+        pending.complete(JobID::from_value(7), JOB_NAME, response());
+
+        let received = receiver.try_recv().expect("the response is delivered");
+        assert_eq!(EResult::OK, received.result);
+        assert_eq!(vec![1, 2, 3], received.body);
+    }
+
+    #[test]
+    fn a_response_with_a_foreign_job_name_is_dropped_and_the_call_survives() {
+        let (pending, mut receiver) = pending_call();
+
+        pending.complete(
+            JobID::from_value(7),
+            "Player.GetGamePlayStats#1",
+            response(),
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "the forged response is not delivered"
+        );
+
+        pending.complete(JobID::from_value(7), JOB_NAME, response());
+        assert!(
+            receiver.try_recv().is_ok(),
+            "the real response still completes"
+        );
+    }
+
+    #[test]
+    fn a_response_for_an_unknown_job_is_ignored() {
+        let (pending, mut receiver) = pending_call();
+        pending.complete(JobID::from_value(8), JOB_NAME, response());
+        assert!(receiver.try_recv().is_err());
+    }
 }

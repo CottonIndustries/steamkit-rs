@@ -50,6 +50,9 @@ impl KeyValueType {
 /// The escape sequences of the text format.
 const ESCAPED_MAPPING: [(char, char); 4] = [('\\', '\\'), ('n', '\n'), ('r', '\r'), ('t', '\t')];
 
+/// The maximum nesting depth the recursive readers accept.
+const MAX_DEPTH: usize = 256;
+
 /// A tree of string keys to values or child nodes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyValue {
@@ -451,7 +454,7 @@ impl KeyValue {
                 return Err(malformed("LoadFromBuffer: missing {"));
             }
 
-            target.recursive_load_from_buffer(&mut reader)?;
+            target.recursive_load_from_buffer(&mut reader, 0)?;
 
             if reader.end_of_stream() {
                 break;
@@ -509,7 +512,7 @@ impl KeyValue {
             children: Vec::new(),
         };
 
-        match try_read_as_binary_core(&mut reader, carrier, None) {
+        match try_read_as_binary_core(&mut reader, carrier, None, 0) {
             Ok(filled) => {
                 *self = filled;
                 true
@@ -519,7 +522,15 @@ impl KeyValue {
     }
 
     /// Reads the children of this node from the text reader.
-    fn recursive_load_from_buffer(&mut self, reader: &mut KvTextReader) -> Result<(), SteamError> {
+    fn recursive_load_from_buffer(
+        &mut self,
+        reader: &mut KvTextReader,
+        depth: usize,
+    ) -> Result<(), SteamError> {
+        if depth > MAX_DEPTH {
+            return Err(malformed("RecursiveLoadFromBuffer: nesting too deep"));
+        }
+
         loop {
             let Some((name, was_quoted, _was_conditional)) = reader.read_token() else {
                 return Err(malformed("RecursiveLoadFromBuffer: got EOF or empty keyname"));
@@ -555,7 +566,7 @@ impl KeyValue {
             }
 
             if value.starts_with('{') && !was_quoted {
-                child.recursive_load_from_buffer(reader)?;
+                child.recursive_load_from_buffer(reader, depth + 1)?;
             } else {
                 if was_conditional {
                     return Err(malformed(
@@ -707,7 +718,12 @@ fn try_read_as_binary_core(
     reader: &mut ByteReader<'_>,
     mut current: KeyValue,
     mut parent: Option<&mut Vec<KeyValue>>,
+    depth: usize,
 ) -> Result<KeyValue, ()> {
+    if depth > MAX_DEPTH {
+        return Err(());
+    }
+
     current.children.clear();
 
     let mut first_entry: Option<KeyValue> = None;
@@ -730,8 +746,12 @@ fn try_read_as_binary_core(
 
         match value_type {
             KeyValueType::None => {
-                let _child =
-                    try_read_as_binary_core(reader, KeyValue::new(), Some(&mut current.children))?;
+                let _child = try_read_as_binary_core(
+                    reader,
+                    KeyValue::new(),
+                    Some(&mut current.children),
+                    depth + 1,
+                )?;
             }
             KeyValueType::String => {
                 current.value = Some(read_null_term_string(reader).map_err(|_| ())?);

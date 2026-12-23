@@ -728,3 +728,50 @@ fn can_load_text_documents_with_a_byte_order_mark() {
         );
     }
 }
+
+/// A 1 MiB run of zero bytes is one nested `None` node per two bytes; the depth
+/// limit must stop it without overflowing the stack.
+#[test]
+fn binary_reader_rejects_deeply_nested_input() {
+    let data = vec![0u8; 1024 * 1024];
+
+    let mut kv = KeyValue::new();
+    let read = kv.try_read_as_binary(&mut Cursor::new(data));
+
+    assert!(!read);
+}
+
+#[test]
+fn text_reader_rejects_deeply_nested_input() {
+    let mut document = String::new();
+    for level in 0..1_000 {
+        document.push_str(&format!("\"key{level}\" {{ "));
+    }
+    document.push('}');
+
+    assert!(KeyValue::load_from_string(&document).is_none());
+}
+
+#[test]
+fn a_legitimately_nested_document_parses() {
+    let mut document = String::new();
+    for level in 0..10 {
+        document.push_str(&format!("\"key{level}\" {{ "));
+    }
+    document.push_str("\"leaf\" \"value\" ");
+    for _ in 0..10 {
+        document.push_str("} ");
+    }
+
+    let kv = KeyValue::load_from_string(&document).expect("10 levels must parse");
+
+    let mut node = &kv;
+    assert_eq!(Some("key0"), node.name());
+
+    for level in 1..10 {
+        node = node.get(&format!("key{level}"));
+        assert_eq!(Some(format!("key{level}").as_str()), node.name());
+    }
+
+    assert_eq!(Some("value"), node.get("leaf").as_string());
+}

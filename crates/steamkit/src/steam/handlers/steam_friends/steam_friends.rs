@@ -1,9 +1,10 @@
 //! Friends, clans, chat rooms and persona state.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use steamkit_protos::steam::{
     CMsgClientAccountInfo, CMsgClientAddFriend, CMsgClientChangeStatus,
     CMsgClientChatGetFriendMessageHistory, CMsgClientChatGetFriendMessageHistoryForOfflineMessages,
@@ -41,16 +42,50 @@ use super::friend_cache::AccountCache;
 /// The account instance flag that marks a clan chat.
 const CHAT_INSTANCE_FLAG_CLAN: u64 = 0x0008_0000;
 
+/// The most entries processed from one friends-list message. Steam's real
+/// friend limit is far lower; this only bounds a hostile peer's per-message
+/// work and the size of the retained lists.
+const MAX_FRIENDS_LIST_ENTRIES: usize = 50_000;
+
+/// The most entries accepted from one persona-state message.
+const MAX_PERSONA_STATE_ENTRIES: usize = 10_000;
+
+/// The most accounts tracked from `request_friend_info` before the set is
+/// dropped. Tracking is best-effort: anything already cached still updates.
+const MAX_REQUESTED_ACCOUNTS: usize = 4096;
+
+/// Peer-supplied strings are truncated to these lengths.
+const MAX_PERSONA_NAME_LEN: usize = 256;
+const MAX_AVATAR_HASH_LEN: usize = 512;
+const MAX_GAME_NAME_LEN: usize = 256;
+
 /// The friend and clan lists of the local user.
 #[derive(Default)]
 struct FriendLists {
     friend_list: Vec<SteamID>,
     clan_list: Vec<SteamID>,
+    /// Membership mirrors of the lists, so updates stay linear.
+    friend_set: HashSet<SteamID>,
+    clan_set: HashSet<SteamID>,
 }
 
 /// Whether the given raw SteamID belongs to a clan account.
 fn is_clan_account(raw: u64) -> bool {
     ((raw >> 52) & 0x0F) == EAccountType::Clan.value() as u64
+}
+
+/// Truncates a peer-supplied string to `max` bytes on a character boundary.
+fn truncate_str(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_string();
+    }
+
+    let mut end = max;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    value[..end].to_string()
 }
 
 /// Converts a clan SteamID to the SteamID of its group chat (fixes up the
@@ -69,6 +104,9 @@ pub struct SteamFriends {
     client: Weak<SteamClient>,
     lists: RwLock<FriendLists>,
     cache: AccountCache,
+    /// Accounts the application asked about, so their persona updates are
+    /// accepted even when they are not friends. Bounded and best-effort.
+    requested_accounts: Mutex<HashSet<SteamID>>,
 }
 
 impl SteamFriends {
@@ -78,6 +116,7 @@ impl SteamFriends {
             client: Arc::downgrade(client),
             lists: RwLock::new(FriendLists::default()),
             cache: AccountCache::new(),
+            requested_accounts: Mutex::new(HashSet::new()),
         }
     }
 
@@ -437,7 +476,50 @@ impl SteamFriends {
 
         client.send(&request)?;
 
+        self.track_requested_accounts(steam_id_list);
+
         Ok(())
+    }
+
+    /// Remembers accounts the application asked about, so their persona
+    /// updates are accepted. When the set is full it is dropped: entries that
+    /// matter are already in the cache by then.
+    fn track_requested_accounts(&self, steam_ids: &[SteamID]) {
+        let mut requested = self.requested_accounts.lock();
+
+        for steam_id in steam_ids {
+            if requested.len() >= MAX_REQUESTED_ACCOUNTS {
+                requested.clear();
+            }
+            requested.insert(*steam_id);
+        }
+    }
+
+    /// Whether a persona update for this account should be accepted. Cached
+    /// accounts and friend/clan members are accepted; any other account only
+    /// once, after the application requested it.
+    fn accept_persona_update(&self, steam_id: SteamID) -> bool {
+        let account_type = steam_id.account_type();
+
+        if account_type == EAccountType::Individual {
+            if self.cache.has_user(steam_id) {
+                return true;
+            }
+            if self.lists.read().friend_set.contains(&steam_id) {
+                return true;
+            }
+        } else if account_type == EAccountType::Clan {
+            if self.cache.has_clan(steam_id) {
+                return true;
+            }
+            if self.lists.read().clan_set.contains(&steam_id) {
+                return true;
+            }
+        } else {
+            return false;
+        }
+
+        self.requested_accounts.lock().remove(&steam_id)
     }
 
     /// Requests the persona state of a user. Results come in a
@@ -571,6 +653,8 @@ impl SteamFriends {
             let mut lists = self.lists.write();
             lists.friend_list.clear();
             lists.clan_list.clear();
+            lists.friend_set.clear();
+            lists.clan_set.clear();
         }
 
         // we have to request information for all of our friends because steam
@@ -590,7 +674,7 @@ impl SteamFriends {
             let mut friends_to_remove = Vec::new();
             let mut clans_to_remove = Vec::new();
 
-            for friend_obj in &body.friends {
+            for friend_obj in body.friends.iter().take(MAX_FRIENDS_LIST_ENTRIES) {
                 let friend_id = SteamID::from_id(friend_obj.ulfriendid.unwrap_or_default());
 
                 if friend_id.account_type() == EAccountType::Individual {
@@ -599,39 +683,46 @@ impl SteamFriends {
                     )
                     .unwrap_or(EFriendRelationship::None);
 
-                    self.cache
-                        .with_user(friend_id, |user| user.relationship = relationship);
-
-                    if lists.friend_list.contains(&friend_id) {
+                    if lists.friend_set.contains(&friend_id) {
                         // if this is a friend on our list, and they removed us,
                         // mark them for removal
                         if relationship == EFriendRelationship::None {
                             friends_to_remove.push(friend_id);
                         }
-                    } else {
+                    } else if lists.friend_list.len() < MAX_FRIENDS_LIST_ENTRIES {
                         // we don't know about this friend yet, lets add them
                         lists.friend_list.push(friend_id);
+                        lists.friend_set.insert(friend_id);
+                    } else {
+                        // the list is full; a peer cannot grow it further
+                        continue;
                     }
+
+                    self.cache
+                        .with_user(friend_id, |user| user.relationship = relationship);
                 } else if friend_id.account_type() == EAccountType::Clan {
                     let relationship = EClanRelationship::from_value(
                         friend_obj.efriendrelationship.unwrap_or_default() as i32,
                     )
                     .unwrap_or(EClanRelationship::None);
 
-                    self.cache
-                        .with_clan(friend_id, |clan| clan.relationship = relationship);
-
-                    if lists.clan_list.contains(&friend_id) {
+                    if lists.clan_set.contains(&friend_id) {
                         // mark clans we were removed/kicked from
                         if relationship == EClanRelationship::None
                             || relationship == EClanRelationship::Kicked
                         {
                             clans_to_remove.push(friend_id);
                         }
-                    } else {
+                    } else if lists.clan_list.len() < MAX_FRIENDS_LIST_ENTRIES {
                         // don't know about this clan, add it
                         lists.clan_list.push(friend_id);
+                        lists.clan_set.insert(friend_id);
+                    } else {
+                        continue;
                     }
+
+                    self.cache
+                        .with_clan(friend_id, |clan| clan.relationship = relationship);
                 }
 
                 if !incremental {
@@ -642,6 +733,16 @@ impl SteamFriends {
             }
 
             // remove anything we marked for removal
+            let friends_to_remove: HashSet<SteamID> = friends_to_remove.into_iter().collect();
+            let clans_to_remove: HashSet<SteamID> = clans_to_remove.into_iter().collect();
+
+            for id in &friends_to_remove {
+                lists.friend_set.remove(id);
+            }
+            for id in &clans_to_remove {
+                lists.clan_set.remove(id);
+            }
+
             lists
                 .friend_list
                 .retain(|id| !friends_to_remove.contains(id));
@@ -669,17 +770,30 @@ impl SteamFriends {
 
         let flags = body.status_flags.unwrap_or_default();
 
-        for friend in &body.friends {
+        // The peer controls both the entries and the strings in them, so only
+        // known or requested accounts are cached and announced, and the
+        // retained strings are truncated.
+        for friend in body.friends.iter().take(MAX_PERSONA_STATE_ENTRIES) {
             let friend_id = SteamID::from_id(friend.friendid.unwrap_or_default());
+
+            if !self.accept_persona_update(friend_id) {
+                continue;
+            }
 
             if friend_id.account_type() == EAccountType::Individual {
                 self.cache.with_user(friend_id, |user| {
                     if flags & (EClientPersonaStateFlag::PlayerName as u32) != 0 {
-                        user.name = friend.player_name.clone();
+                        user.name = friend
+                            .player_name
+                            .as_deref()
+                            .map(|name| truncate_str(name, MAX_PERSONA_NAME_LEN));
                     }
 
                     if flags & (EClientPersonaStateFlag::Presence as u32) != 0 {
-                        user.avatar_hash = friend.avatar_hash.clone();
+                        user.avatar_hash = friend
+                            .avatar_hash
+                            .as_ref()
+                            .map(|hash| hash.iter().take(MAX_AVATAR_HASH_LEN).copied().collect());
                         user.persona_state = EPersonaState::from_value(
                             friend.persona_state.unwrap_or_default() as i32,
                         )
@@ -688,7 +802,10 @@ impl SteamFriends {
                     }
 
                     if flags & (EClientPersonaStateFlag::GameDataBlob as u32) != 0 {
-                        user.game_name = friend.game_name.clone();
+                        user.game_name = friend
+                            .game_name
+                            .as_deref()
+                            .map(|name| truncate_str(name, MAX_GAME_NAME_LEN));
                         user.game_id = friend.gameid.unwrap_or_default();
                         user.game_app_id = friend.game_played_app_id.unwrap_or_default();
                     }
@@ -696,11 +813,17 @@ impl SteamFriends {
             } else if friend_id.account_type() == EAccountType::Clan {
                 self.cache.with_clan(friend_id, |clan| {
                     if flags & (EClientPersonaStateFlag::PlayerName as u32) != 0 {
-                        clan.name = friend.player_name.clone();
+                        clan.name = friend
+                            .player_name
+                            .as_deref()
+                            .map(|name| truncate_str(name, MAX_PERSONA_NAME_LEN));
                     }
 
                     if flags & (EClientPersonaStateFlag::Presence as u32) != 0 {
-                        clan.avatar_hash = friend.avatar_hash.clone();
+                        clan.avatar_hash = friend
+                            .avatar_hash
+                            .as_ref()
+                            .map(|hash| hash.iter().take(MAX_AVATAR_HASH_LEN).copied().collect());
                     }
                 });
             }
@@ -791,5 +914,278 @@ impl ClientMsgHandler for SteamFriends {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steamkit_protos::steam::{c_msg_client_friends_list, c_msg_client_persona_state};
+
+    use crate::base::client_msg::IClientMsg;
+    use crate::base::packet_base::PacketClientMsgProtobuf;
+
+    /// The base of an Individual account id.
+    const INDIVIDUAL_BASE: u64 = 76561197960265728;
+
+    fn proto_packet<T>(e_msg: EMsg, body: T) -> PacketClientMsgProtobuf
+    where
+        T: prost::Message + Default,
+    {
+        let mut msg = ClientMsgProtobuf::<T>::new(e_msg);
+        msg.set_body(body);
+
+        PacketClientMsgProtobuf::new(e_msg, msg.serialize())
+            .expect("the crafted message must serialize into a packet")
+    }
+
+    fn friend_entry(
+        id: SteamID,
+        relationship: EFriendRelationship,
+    ) -> c_msg_client_friends_list::Friend {
+        c_msg_client_friends_list::Friend {
+            ulfriendid: Some(id.convert_to_u64()),
+            efriendrelationship: Some(relationship.value() as u32),
+            ..Default::default()
+        }
+    }
+
+    fn friends_list(
+        friends: Vec<c_msg_client_friends_list::Friend>,
+        incremental: bool,
+    ) -> CMsgClientFriendsList {
+        CMsgClientFriendsList {
+            bincremental: Some(incremental),
+            friends,
+            ..Default::default()
+        }
+    }
+
+    /// A persona state message with oversized strings for every given id.
+    fn persona_state(ids: &[SteamID]) -> CMsgClientPersonaState {
+        CMsgClientPersonaState {
+            status_flags: Some(
+                (EClientPersonaStateFlag::PlayerName as u32)
+                    | (EClientPersonaStateFlag::Presence as u32)
+                    | (EClientPersonaStateFlag::GameDataBlob as u32),
+            ),
+            friends: ids
+                .iter()
+                .map(|id| c_msg_client_persona_state::Friend {
+                    friendid: Some(id.convert_to_u64()),
+                    player_name: Some("n".repeat(MAX_PERSONA_NAME_LEN * 2)),
+                    avatar_hash: Some(vec![0; MAX_AVATAR_HASH_LEN * 2]),
+                    game_name: Some("g".repeat(MAX_GAME_NAME_LEN * 2)),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn handler_and_client() -> (Arc<SteamClient>, Arc<SteamFriends>) {
+        let client = SteamClient::new();
+        let handler = client
+            .get_handler::<SteamFriends>()
+            .expect("SteamFriends is registered by default");
+        (client, handler)
+    }
+
+    #[tokio::test]
+    async fn large_friends_list_is_handled_in_linear_time() {
+        let (client, handler) = handler_and_client();
+
+        let friends = (0..MAX_FRIENDS_LIST_ENTRIES)
+            .map(|index| {
+                friend_entry(
+                    SteamID::from_id(INDIVIDUAL_BASE + index as u64),
+                    EFriendRelationship::Friend,
+                )
+            })
+            .collect();
+
+        let start = std::time::Instant::now();
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(EMsg::ClientFriendsList, friends_list(friends, true)),
+            )
+            .await
+            .expect("handling an incremental friends list must succeed");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "a friends list must be handled in linear time, took {elapsed:?}"
+        );
+        assert_eq!(handler.get_friend_count(), MAX_FRIENDS_LIST_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn incremental_removal_keeps_list_and_set_in_sync() {
+        let (client, handler) = handler_and_client();
+        let alice = SteamID::from_id(INDIVIDUAL_BASE + 1);
+        let bob = SteamID::from_id(INDIVIDUAL_BASE + 2);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientFriendsList,
+                    friends_list(vec![friend_entry(alice, EFriendRelationship::Friend)], true),
+                ),
+            )
+            .await
+            .expect("adding a friend must succeed");
+
+        assert_eq!(handler.get_friend_count(), 1);
+        assert_eq!(handler.get_friend_by_index(0), alice);
+        assert!(handler.lists.read().friend_set.contains(&alice));
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientFriendsList,
+                    friends_list(vec![friend_entry(alice, EFriendRelationship::None)], true),
+                ),
+            )
+            .await
+            .expect("removing a friend must succeed");
+
+        assert_eq!(handler.get_friend_count(), 0);
+        assert!(!handler.lists.read().friend_set.contains(&alice));
+
+        // A non-incremental list replaces the previous one. (The persona
+        // request that follows cannot be sent without a connection.)
+        let _ = handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientFriendsList,
+                    friends_list(vec![friend_entry(bob, EFriendRelationship::Friend)], false),
+                ),
+            )
+            .await;
+
+        assert_eq!(handler.get_friend_count(), 1);
+        assert_eq!(handler.get_friend_by_index(0), bob);
+        assert!(handler.lists.read().friend_set.contains(&bob));
+        assert!(!handler.lists.read().friend_set.contains(&alice));
+    }
+
+    #[tokio::test]
+    async fn unsolicited_persona_state_is_not_cached_or_posted() {
+        let (client, handler) = handler_and_client();
+        let stranger = SteamID::from_id(INDIVIDUAL_BASE + 7);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(EMsg::ClientPersonaState, persona_state(&[stranger])),
+            )
+            .await
+            .expect("persona state must be handled");
+
+        assert!(
+            client.get_callback().is_none(),
+            "no callback is posted for an unknown account"
+        );
+        assert!(
+            !handler.cache.has_user(stranger),
+            "no cache entry is created for an unknown account"
+        );
+    }
+
+    #[tokio::test]
+    async fn requested_persona_state_is_cached_and_posted() {
+        let (client, handler) = handler_and_client();
+        let requested = SteamID::from_id(INDIVIDUAL_BASE + 8);
+
+        handler.requested_accounts.lock().insert(requested);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(EMsg::ClientPersonaState, persona_state(&[requested])),
+            )
+            .await
+            .expect("persona state must be handled");
+
+        let callback = client
+            .get_callback()
+            .expect("a PersonaStateCallback is posted for a requested account");
+        assert!(callback
+            .as_any()
+            .downcast_ref::<PersonaStateCallback>()
+            .is_some());
+
+        let user = handler.cache.user(requested);
+        assert!(user
+            .name
+            .as_ref()
+            .is_some_and(|name| name.len() <= MAX_PERSONA_NAME_LEN));
+        assert!(user
+            .avatar_hash
+            .as_ref()
+            .is_some_and(|hash| hash.len() <= MAX_AVATAR_HASH_LEN));
+        assert!(user
+            .game_name
+            .as_ref()
+            .is_some_and(|name| name.len() <= MAX_GAME_NAME_LEN));
+
+        assert!(
+            handler.requested_accounts.lock().is_empty(),
+            "the request is consumed once its persona state arrives"
+        );
+    }
+
+    #[tokio::test]
+    async fn friend_persona_state_is_cached_and_posted() {
+        let (client, handler) = handler_and_client();
+        let friend = SteamID::from_id(INDIVIDUAL_BASE + 9);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientFriendsList,
+                    friends_list(
+                        vec![friend_entry(friend, EFriendRelationship::Friend)],
+                        true,
+                    ),
+                ),
+            )
+            .await
+            .expect("adding a friend must succeed");
+        assert!(client.get_callback().is_some(), "the friends list callback");
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(EMsg::ClientPersonaState, persona_state(&[friend])),
+            )
+            .await
+            .expect("persona state must be handled");
+
+        let callback = client
+            .get_callback()
+            .expect("a PersonaStateCallback is posted for a friend");
+        assert!(callback
+            .as_any()
+            .downcast_ref::<PersonaStateCallback>()
+            .is_some());
+        assert!(handler.cache.has_user(friend));
+    }
+
+    #[test]
+    fn truncate_str_keeps_utf8_boundaries() {
+        assert_eq!(truncate_str("short", 10), "short");
+
+        let value = "ä".repeat(10);
+        let truncated = truncate_str(&value, 5);
+        assert!(truncated.len() <= 5);
+        assert!(value.starts_with(&truncated));
+        assert_eq!(truncated.chars().count(), 2);
     }
 }

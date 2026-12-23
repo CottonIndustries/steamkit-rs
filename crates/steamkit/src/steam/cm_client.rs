@@ -792,7 +792,13 @@ impl CMClient {
         let unzipped = msg_multi.body().size_unzipped.unwrap_or(0);
 
         let data = if unzipped > 0 {
-            match decompress_gzip(&payload) {
+            // The peer chooses `size_unzipped`; never let it drive an
+            // unbounded allocation behind the frame cap.
+            let Some(expected_len) = checked_multi_size(unzipped) else {
+                self.log_debug("CMClient", "HandleMulti got implausible size_unzipped");
+                return false;
+            };
+            match decompress_gzip(&payload, expected_len) {
                 Ok(data) => data,
                 Err(error) => {
                     self.log_debug("CMClient", &format!("Failed to decompress multi message: {}", error));
@@ -1106,11 +1112,154 @@ fn same_connection(a: &Arc<dyn Connection>, b: &Arc<dyn Connection>) -> bool {
     std::ptr::eq(Arc::as_ptr(a) as *const (), Arc::as_ptr(b) as *const ())
 }
 
-fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>, SteamError> {
-    let mut decoder = flate2::read::GzDecoder::new(data);
+/// Upper bound for a decompressed `CMsgMulti` body; mirrors the TCP frame cap.
+const MAX_MULTI_UNZIPPED_SIZE: usize = 16 * 1024 * 1024;
+
+/// The announced decompressed size of a `Multi` body, or `None` when it is
+/// implausibly large.
+fn checked_multi_size(unzipped: u32) -> Option<usize> {
+    let size = unzipped as usize;
+    (size <= MAX_MULTI_UNZIPPED_SIZE).then_some(size)
+}
+
+fn decompress_gzip(data: &[u8], expected_len: usize) -> Result<Vec<u8>, SteamError> {
+    let decoder = flate2::read::GzDecoder::new(data);
     let mut decompressed = Vec::new();
+    // Read at most one byte more than announced so an oversize stream is
+    // detected instead of buffered.
     decoder
+        .take((expected_len as u64).saturating_add(1))
         .read_to_end(&mut decompressed)
         .map_err(|error| SteamError::Decompression(error.to_string()))?;
+    if decompressed.len() != expected_len {
+        return Err(SteamError::Decompression(format!(
+            "the decompressed size {} does not match the announced size {expected_len}",
+            decompressed.len()
+        )));
+    }
     Ok(decompressed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CountingDispatcher {
+        received: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ClientMsgDispatcher for CountingDispatcher {
+        async fn on_client_msg_received(&self, _client: &CMClient, _packet: &dyn IPacketMsg) -> bool {
+            self.received.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+
+        async fn on_client_connected(&self, _client: &CMClient) {}
+
+        async fn on_client_disconnected(&self, _client: &CMClient, _user_initiated: bool) {}
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).expect("in-memory gzip cannot fail");
+        encoder.finish().expect("in-memory gzip cannot fail")
+    }
+
+    fn sub_messages(messages: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for message in messages {
+            body.extend_from_slice(&(message.len() as i32).to_le_bytes());
+            body.extend_from_slice(message);
+        }
+        body
+    }
+
+    fn multi_packet(payload: Vec<u8>, size_unzipped: u32) -> PacketClientMsgProtobuf {
+        let mut message = ClientMsgProtobuf::<CMsgMulti>::new(EMsg::Multi);
+        message.body_mut().message_body = Some(payload);
+        message.body_mut().size_unzipped = Some(size_unzipped);
+
+        PacketClientMsgProtobuf::new(EMsg::Multi, message.serialize())
+            .expect("a serialized multi message is a valid packet")
+    }
+
+    fn client(dispatcher: Arc<CountingDispatcher>) -> Arc<CMClient> {
+        Arc::new(CMClient::new(
+            Arc::new(SteamConfiguration::create_default()),
+            "test",
+            dispatcher,
+        ))
+    }
+
+    #[test]
+    fn decompress_gzip_rejects_a_size_that_does_not_match_the_output() {
+        let compressed = gzip(b"hello");
+
+        assert!(decompress_gzip(&compressed, 4).is_err());
+        assert!(decompress_gzip(&compressed, 6).is_err());
+        assert_eq!(
+            b"hello".to_vec(),
+            decompress_gzip(&compressed, 5).expect("the exact size decompresses")
+        );
+    }
+
+    #[test]
+    fn checked_multi_size_rejects_more_than_the_frame_cap() {
+        assert_eq!(
+            Some(MAX_MULTI_UNZIPPED_SIZE),
+            checked_multi_size(MAX_MULTI_UNZIPPED_SIZE as u32)
+        );
+        assert_eq!(
+            None,
+            checked_multi_size(MAX_MULTI_UNZIPPED_SIZE as u32 + 1)
+        );
+        assert_eq!(None, checked_multi_size(u32::MAX));
+    }
+
+    #[tokio::test]
+    async fn handle_multi_rejects_an_announced_size_larger_than_the_output() {
+        let dispatcher = Arc::new(CountingDispatcher::default());
+        let client = client(dispatcher.clone());
+
+        let body = sub_messages(&[
+            ClientMsgProtobuf::<CMsgClientHeartBeat>::new(EMsg::ClientHeartBeat).serialize(),
+        ]);
+        let packet = multi_packet(gzip(&body), body.len() as u32 + 1);
+
+        assert!(client.handle_multi(&packet).await);
+        assert_eq!(0, dispatcher.received.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn handle_multi_rejects_an_implausible_announced_size() {
+        let dispatcher = Arc::new(CountingDispatcher::default());
+        let client = client(dispatcher.clone());
+
+        let packet = multi_packet(gzip(b"anything"), MAX_MULTI_UNZIPPED_SIZE as u32 + 1);
+
+        assert!(!client.handle_multi(&packet).await);
+        assert_eq!(0, dispatcher.received.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn handle_multi_dispatches_the_messages_of_a_valid_gzip_multi() {
+        let dispatcher = Arc::new(CountingDispatcher::default());
+        let client = client(dispatcher.clone());
+
+        let body = sub_messages(&[
+            ClientMsgProtobuf::<CMsgClientHeartBeat>::new(EMsg::ClientHeartBeat).serialize(),
+            ClientMsgProtobuf::<CMsgClientHeartBeat>::new(EMsg::ClientHeartBeat).serialize(),
+        ]);
+        let packet = multi_packet(gzip(&body), body.len() as u32);
+
+        assert!(client.handle_multi(&packet).await);
+        assert_eq!(2, dispatcher.received.load(Ordering::SeqCst));
+    }
 }

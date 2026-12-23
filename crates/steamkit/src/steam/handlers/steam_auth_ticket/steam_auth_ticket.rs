@@ -33,6 +33,11 @@ const WEB_API_TICKET_SIZE: usize = 2560;
 /// How long to wait for Steam to acknowledge a ticket.
 const TICKET_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The most game connect tokens kept, whatever the server asks for. Real
+/// tokens are 52 bytes.
+const MAX_GAME_CONNECT_TOKENS: u32 = 64;
+const MAX_GAME_CONNECT_TOKEN_LEN: usize = 1024;
+
 /// The sequence number put into every generated ticket. Shared by all handler
 /// instances.
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
@@ -302,18 +307,39 @@ impl SteamAuthTicket {
         let max_tokens_to_keep = body.body.max_tokens_to_keep.unwrap_or_default();
 
         let mut tokens = self.game_connect_tokens.lock();
-
-        // Add the tokens.
-        for token in &body.body.tokens {
-            tokens.push_back(token.clone());
-        }
-
-        // Keep only the required number, dropping the oldest.
-        while tokens.len() > max_tokens_to_keep as usize {
-            tokens.pop_front();
-        }
+        keep_game_connect_tokens(&mut tokens, &body.body.tokens, max_tokens_to_keep);
 
         Ok(())
+    }
+
+    /// Drops every retained game connect token. Called when the connection goes
+    /// away so tokens from one server are not reused with another.
+    pub(crate) fn clear_game_connect_tokens(&self) {
+        self.game_connect_tokens.lock().clear();
+    }
+}
+
+/// Appends the peer-supplied tokens, dropping oversized ones and keeping at
+/// most the smaller of the server's limit and [`MAX_GAME_CONNECT_TOKENS`].
+/// Trimming happens as tokens are added, so the deque stays bounded even for a
+/// message carrying thousands of tokens.
+fn keep_game_connect_tokens(
+    tokens: &mut VecDeque<Vec<u8>>,
+    new_tokens: &[Vec<u8>],
+    max_tokens_to_keep: u32,
+) {
+    let max_tokens_to_keep = max_tokens_to_keep.min(MAX_GAME_CONNECT_TOKENS) as usize;
+
+    for token in new_tokens {
+        if token.len() > MAX_GAME_CONNECT_TOKEN_LEN {
+            continue;
+        }
+
+        tokens.push_back(token.clone());
+
+        if tokens.len() > max_tokens_to_keep {
+            tokens.pop_front();
+        }
     }
 }
 
@@ -419,5 +445,67 @@ impl ClientMsgHandler for SteamAuthTicket {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_limit_is_clamped_to_the_cap() {
+        let mut tokens = VecDeque::new();
+        let new_tokens = vec![vec![1u8; 52]; 1000];
+
+        keep_game_connect_tokens(&mut tokens, &new_tokens, u32::MAX);
+
+        assert_eq!(tokens.len(), MAX_GAME_CONNECT_TOKENS as usize);
+        assert!(tokens.iter().all(|token| token.len() == 52));
+    }
+
+    #[test]
+    fn a_smaller_server_limit_is_respected() {
+        let mut tokens = VecDeque::new();
+
+        keep_game_connect_tokens(&mut tokens, &vec![vec![1u8]; 20], 10);
+
+        assert_eq!(tokens.len(), 10);
+    }
+
+    #[test]
+    fn oversized_tokens_are_dropped() {
+        let mut tokens = VecDeque::new();
+
+        keep_game_connect_tokens(
+            &mut tokens,
+            &[vec![0u8; MAX_GAME_CONNECT_TOKEN_LEN + 1]],
+            10,
+        );
+        assert!(tokens.is_empty());
+
+        keep_game_connect_tokens(&mut tokens, &[vec![0u8; MAX_GAME_CONNECT_TOKEN_LEN]], 10);
+        assert_eq!(tokens.len(), 1);
+    }
+
+    #[test]
+    fn the_oldest_tokens_are_dropped_first() {
+        let mut tokens = VecDeque::new();
+
+        keep_game_connect_tokens(&mut tokens, &[vec![1u8], vec![2u8], vec![3u8]], 2);
+
+        assert_eq!(tokens, VecDeque::from(vec![vec![2u8], vec![3u8]]));
+    }
+
+    #[test]
+    fn clear_game_connect_tokens_empties_the_deque() {
+        let client = SteamClient::new();
+        let handler = client
+            .get_handler::<SteamAuthTicket>()
+            .expect("SteamAuthTicket is registered by default");
+
+        handler.game_connect_tokens.lock().push_back(vec![1, 2, 3]);
+        handler.clear_game_connect_tokens();
+
+        assert!(handler.game_connect_tokens.lock().is_empty());
     }
 }

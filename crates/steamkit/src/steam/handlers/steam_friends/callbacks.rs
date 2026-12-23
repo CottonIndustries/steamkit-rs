@@ -1058,10 +1058,21 @@ impl ChatEnterCallback {
         let mut chat_members = None;
         if enter_response == EChatRoomEnterResponse::Success {
             // The rest of the payload is only there if entering succeeded.
+            // `num_members` is peer-controlled, so the loop is bounded by the
+            // payload instead: it stops when the payload is exhausted, when a
+            // member fails to parse, or when an iteration consumes nothing.
             let mut members = Vec::new();
-            for _ in 0..num_members {
+            for _ in 0..num_members.max(0) {
+                if payload.position >= payload.payload.len() as u64 {
+                    break;
+                }
+
                 let mut member_info = ChatMemberInfo::new();
-                member_info.read_from_stream(&mut payload);
+                let before = payload.position;
+                if !member_info.read_from_stream(&mut payload) || payload.position == before {
+                    break;
+                }
+
                 members.push(member_info);
             }
             chat_members = Some(members);
@@ -1247,8 +1258,11 @@ impl StateChangeDetails {
 
         let member_info = if state_change == EChatMemberStateChange::Entered {
             let mut member_info = ChatMemberInfo::new();
-            member_info.read_from_stream(payload);
-            Some(member_info)
+            if member_info.read_from_stream(payload) {
+                Some(member_info)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1734,5 +1748,84 @@ impl CallbackMsg for PersonaChangeCallback {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::client_msg::IClientMsg;
+    use crate::base::generated::steam_language::EMsg;
+    use crate::base::packet_base::PacketClientMsg;
+
+    #[test]
+    fn chat_enter_with_huge_member_count_and_empty_payload_returns_no_members() {
+        let mut msg = ClientMsg::<MsgClientChatEnter>::new(EMsg::ClientChatEnter);
+        msg.body.enter_response = EChatRoomEnterResponse::Success;
+        msg.body.num_members = i32::MAX;
+        msg.payload.write_null_term_string("room");
+
+        let packet = PacketClientMsg::new(EMsg::ClientChatEnter, msg.serialize())
+            .expect("the crafted chat enter message must serialize into a packet");
+
+        let callback =
+            ChatEnterCallback::from_packet(&packet).expect("the chat enter callback must parse");
+
+        assert_eq!(
+            callback.num_chat_members(),
+            i32::MAX,
+            "the header-reported member count is kept"
+        );
+        assert!(
+            callback
+                .chat_members()
+                .expect("a successful enter has a member list")
+                .is_empty(),
+            "no members are parsed from an empty payload"
+        );
+    }
+
+    #[test]
+    fn chat_enter_stops_at_a_truncated_member() {
+        let mut msg = ClientMsg::<MsgClientChatEnter>::new(EMsg::ClientChatEnter);
+        msg.body.enter_response = EChatRoomEnterResponse::Success;
+        msg.body.num_members = 3;
+        msg.payload.write_null_term_string("room");
+        // Not a valid MessageObject; parsing it must fail without looping.
+        msg.payload.write_bytes(&[0x01, 0x02]);
+
+        let packet = PacketClientMsg::new(EMsg::ClientChatEnter, msg.serialize())
+            .expect("the crafted chat enter message must serialize into a packet");
+
+        let callback =
+            ChatEnterCallback::from_packet(&packet).expect("the chat enter callback must parse");
+
+        assert!(callback
+            .chat_members()
+            .expect("a successful enter has a member list")
+            .is_empty());
+    }
+
+    #[test]
+    fn chat_member_info_callback_keeps_no_member_on_a_failed_parse() {
+        let mut msg = ClientMsg::<MsgClientChatMemberInfo>::new(EMsg::ClientChatMemberInfo);
+        msg.body.r#type = EChatInfoType::StateChange;
+        msg.payload.write_u64(1);
+        msg.payload
+            .write_i32(EChatMemberStateChange::Entered.value());
+        msg.payload.write_u64(2);
+        // The member info that follows is truncated.
+        msg.payload.write_bytes(&[0x01]);
+
+        let packet = PacketClientMsg::new(EMsg::ClientChatMemberInfo, msg.serialize())
+            .expect("the crafted member info message must serialize into a packet");
+
+        let callback = ChatMemberInfoCallback::from_packet(&packet)
+            .expect("the member info callback must parse");
+        let state_change = callback
+            .state_change_info()
+            .expect("a state change message has state change details");
+
+        assert!(state_change.member_info().is_none());
     }
 }

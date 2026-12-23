@@ -106,7 +106,7 @@ impl CallbackManager {
     fn ensure_service(
         &self,
         service_name: &str,
-        register: impl FnOnce(&UnifiedService),
+        register: impl FnOnce(&UnifiedService) -> SteamResult<()>,
     ) -> SteamResult<()> {
         let Some(unified) = self.unified_messages() else {
             return Err(crate::error::SteamError::Connection(
@@ -115,9 +115,7 @@ impl CallbackManager {
         };
 
         let service = unified.create_service(service_name)?;
-        register(&service);
-
-        Ok(())
+        register(&service)
     }
 
     /// Subscribes `callback_func` to callbacks of type `T`.
@@ -188,6 +186,7 @@ impl CallbackManager {
     {
         self.ensure_service(service_name, |service| {
             service.set_notification_type::<B>(method);
+            Ok(())
         })?;
 
         Ok(self.register(Callback::new(callback_func, None).into_subscription()))
@@ -207,6 +206,7 @@ impl CallbackManager {
     {
         self.ensure_service(service_name, |service| {
             service.set_notification_type::<B>(method);
+            Ok(())
         })?;
 
         Ok(self.register(AsyncCallback::new(callback_func, None).into_subscription()))
@@ -224,7 +224,7 @@ impl CallbackManager {
         B: prost::Message + Default + Clone + 'static,
     {
         self.ensure_service(service_name, |service| {
-            service.set_response_type::<B>(method);
+            service.set_response_type::<B>(method)
         })?;
 
         Ok(self.register(Callback::new(callback_func, None).into_subscription()))
@@ -243,7 +243,7 @@ impl CallbackManager {
         B: prost::Message + Default + Clone + 'static,
     {
         self.ensure_service(service_name, |service| {
-            service.set_response_type::<B>(method);
+            service.set_response_type::<B>(method)
         })?;
 
         Ok(self.register(AsyncCallback::new(callback_func, None).into_subscription()))
