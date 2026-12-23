@@ -1,6 +1,6 @@
 # Dependencies and maintenance
 
-Last audited: **2026-12-23**. Crate **1.1.1**, MSRV **1.89**, edition 2021.
+Last audited: **2026-12-23**. Crate **1.2.0**, MSRV **1.89**, edition 2021.
 This file is the dependency inventory. Architecture is in `SUMMARY.md` and `DEVELOPER_GUIDE.md`;
 file locations are in `FILE_INDEX.md`.
 

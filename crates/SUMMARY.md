@@ -10,10 +10,10 @@ SteamKit2 is based on commit `94812dc3` (**4.0.0-Beta.1**); the post-Beta.1 fixe
 |---|---|
 | C# spec | SteamKit2 4.0.0-Beta.1 (`94812dc3`) + fixes through `3fd5b411` (`4.0.0-Beta.3` + 1) |
 | Protobufs | SteamDatabase/Protobufs `bdb3957d` — 155 staged `.proto` |
-| Crate | `steamkit-rs` **1.1.1** (unreleased; library name `steamkit`) |
+| Crate | `steamkit-rs` **1.2.0** (library name `steamkit`) |
 | MSRV / edition | 1.89 / 2021 |
-| Release | **v1.1.1** released 2026-12-17; post-1.1.1 hardening and weekly update on `main` are unreleased (`CottonIndustries/steamkit-rs`) |
-| crates.io | 0.1.4 — 0.1.5, 1.0.0, 1.0.1, 1.0.2, 1.0.3, 1.1.0 and 1.1.1 are not published |
+| Release | **v1.2.0** tagged and released 2026-12-23 (`CottonIndustries/steamkit-rs`) |
+| crates.io | 0.1.4 — 0.1.5, 1.0.0, 1.0.1, 1.0.2, 1.0.3, 1.1.0, 1.1.1 and 1.2.0 are not published |
 | Tests | `cargo test --workspace --no-fail-fast` → **575 passed, 0 failed, 4 ignored** (78 binaries) |
 | Crypto stack | `rsa` 0.10.0, `hmac` 0.13.0, `sha1` 0.11.0 since 2026-11-09, one `digest` 0.11.3 |
 | `CURRENT_PROTOCOL` | 65581 |
