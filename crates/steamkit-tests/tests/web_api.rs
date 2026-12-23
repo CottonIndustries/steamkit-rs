@@ -12,9 +12,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use steamkit::error::SteamError;
+use steamkit::networking::steam3::protocol_type::ProtocolTypes;
 use steamkit::steam::steam_client::configuration::i_steam_configuration_builder::ISteamConfigurationBuilder;
 use steamkit::steam::steam_client::configuration::steam_configuration::SteamConfiguration;
 use steamkit::steam::webapi::steam_configuration_web_api_extensions::get_async_web_api_interface;
+use steamkit::steam::webapi::steam_directory::SteamDirectory;
 use steamkit::steam::webapi::web_api::{web_api_args, AsyncInterface, WebApiValue, WebAPI};
 use steamkit_protos::steam::CMsgClientHello;
 
@@ -632,6 +634,42 @@ async fn does_not_produce_empty_query_parameter() {
 
         assert_eq!(Some("foo"), lookup(&values, "f"));
     }
+}
+
+#[tokio::test]
+async fn steam_directory_requests_netfilter_servers_when_websocket_is_disabled() {
+    let mut server = FakeWebApi::start("HTTP/1.1 200 OK").await;
+
+    let config = SteamConfiguration::create(|builder| {
+        builder
+            .with_web_api_base_address(parse(&server.base_address()))
+            .with_protocol_types(ProtocolTypes::TCP);
+    });
+
+    let _ = SteamDirectory::load(&config).await;
+
+    let request = server.next_request().await;
+    let query = parse_query(&request.query);
+
+    assert_eq!(Some("netfilter"), lookup(&query, "cmtype"));
+}
+
+#[tokio::test]
+async fn steam_directory_omits_cmtype_when_websocket_is_enabled() {
+    let mut server = FakeWebApi::start("HTTP/1.1 200 OK").await;
+
+    let config = SteamConfiguration::create(|builder| {
+        builder
+            .with_web_api_base_address(parse(&server.base_address()))
+            .with_protocol_types(ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET);
+    });
+
+    let _ = SteamDirectory::load(&config).await;
+
+    let request = server.next_request().await;
+    let query = parse_query(&request.query);
+
+    assert_eq!(None, lookup(&query, "cmtype"));
 }
 
 #[test]

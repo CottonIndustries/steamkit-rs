@@ -85,7 +85,7 @@ from the top.
 | 77 | `crates/steamkit-tests/tests/stream_helpers.rs` | 9040 | 159 |
 | 78 | `crates/steamkit-tests/tests/tcp_connection.rs` | 9246 | 330 |
 | 79 | `crates/steamkit-tests/tests/udp_packet.rs` | 9320 | 235 |
-| 80 | `crates/steamkit-tests/tests/web_api.rs` | 9059 | 649 |
+| 80 | `crates/steamkit-tests/tests/web_api.rs` | 9059 | 687 |
 | 81 | `crates/steamkit-tests/tests/websocket_uri.rs` | 9085 | 98 |
 | 82 | `crates/steamkit-tools/Cargo.toml` | 7574 | 53 |
 | 83 | `crates/steamkit-tools/build.rs` | 7610 | - |
@@ -182,7 +182,7 @@ from the top.
 | 174 | `crates/steamkit/src/steam/discovery/mod.rs` | 5884 | 9 |
 | 175 | `crates/steamkit/src/steam/discovery/null_server_list_provider.rs` | 6097 | 40 |
 | 176 | `crates/steamkit/src/steam/discovery/server_record.rs` | 5963 | 322 |
-| 177 | `crates/steamkit/src/steam/discovery/smart_cm_server_list.rs` | 5890 | 908 |
+| 177 | `crates/steamkit/src/steam/discovery/smart_cm_server_list.rs` | 5890 | 923 |
 | 178 | `crates/steamkit/src/steam/handlers/client_msg_handler.rs` | 4843 | 26 |
 | 179 | `crates/steamkit/src/steam/handlers/steam_apps/callbacks.rs` | 4864 | 1714 |
 | 180 | `crates/steamkit/src/steam/handlers/steam_apps/steam_apps.rs` | 4922 | 460 |
@@ -235,7 +235,7 @@ from the top.
 | 227 | `crates/steamkit/src/steam/webapi/content_server_directory_service.rs` | 6431 | 184 |
 | 228 | `crates/steamkit/src/steam/webapi/mod.rs` | 6284 | 5 |
 | 229 | `crates/steamkit/src/steam/webapi/steam_configuration_web_api_extensions.rs` | 6344 | 71 |
-| 230 | `crates/steamkit/src/steam/webapi/steam_directory.rs` | 6408 | 118 |
+| 230 | `crates/steamkit/src/steam/webapi/steam_directory.rs` | 6408 | 128 |
 | 231 | `crates/steamkit/src/steam/webapi/web_api.rs` | 6290 | 661 |
 | 232 | `crates/steamkit/src/steam/webapi/web_api_request_exception.rs` | 6388 | 54 |
 | 233 | `crates/steamkit/src/types/depot_manifest.rs` | 852 | 736 |

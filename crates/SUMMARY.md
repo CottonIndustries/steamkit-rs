@@ -4,17 +4,17 @@ A faithful Rust port of [SteamKit2](https://github.com/SteamRE/SteamKit), the .N
 
 ## 1. What this is / status
 
-SteamKit2 is based on commit `94812dc3` (**4.0.0-Beta.1**); the post-Beta.1 fixes through `a31c53d7` (`4.0.0-Beta.3`) are ported as well. The protobufs are pinned at `bdb3957d`. Every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, and the behaviour matches the ported commits.
+SteamKit2 is based on commit `94812dc3` (**4.0.0-Beta.1**); the post-Beta.1 fixes through `3fd5b411` (`4.0.0-Beta.3` + 1) are ported as well. The protobufs are pinned at `bdb3957d`. Every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, and the behaviour matches the ported commits.
 
 | Item | Value |
 |---|---|
-| C# spec | SteamKit2 4.0.0-Beta.1 (`94812dc3`) + fixes through `a31c53d7` (`4.0.0-Beta.3`) |
+| C# spec | SteamKit2 4.0.0-Beta.1 (`94812dc3`) + fixes through `3fd5b411` (`4.0.0-Beta.3` + 1) |
 | Protobufs | SteamDatabase/Protobufs `bdb3957d` — 155 staged `.proto` |
 | Crate | `steamkit-rs` **1.1.1** (unreleased; library name `steamkit`) |
 | MSRV / edition | 1.89 / 2021 |
-| Release | **v1.1.1** tagged 2026-12-17 (not pushed); **v1.1.0** released 2026-12-06 (`CottonIndustries/steamkit-rs`) |
+| Release | **v1.1.1** released 2026-12-17; post-1.1.1 hardening and weekly update on `main` are unreleased (`CottonIndustries/steamkit-rs`) |
 | crates.io | 0.1.4 — 0.1.5, 1.0.0, 1.0.1, 1.0.2, 1.0.3, 1.1.0 and 1.1.1 are not published |
-| Tests | `cargo test --workspace --no-fail-fast` → **573 passed, 0 failed, 4 ignored** (78 binaries) |
+| Tests | `cargo test --workspace --no-fail-fast` → **575 passed, 0 failed, 4 ignored** (78 binaries) |
 | Crypto stack | `rsa` 0.10.0, `hmac` 0.13.0, `sha1` 0.11.0 since 2026-11-09, one `digest` 0.11.3 |
 | `CURRENT_PROTOCOL` | 65581 |
 
@@ -163,11 +163,11 @@ Typical path: read §3 of the guide for the shape, find the module in `FILE_INDE
 
 Pins and the refresh procedure live in **`DEPENDENCIES.md`**; that file is the single maintenance reference. In brief:
 
-- Pins: SteamKit2 `94812dc3` + fixes through `a31c53d7`, protobufs `bdb3957d`, `CURRENT_PROTOCOL` 65581, bundled protoc 3.3.0.
+- Pins: SteamKit2 `94812dc3` + fixes through `3fd5b411`, protobufs `bdb3957d`, `CURRENT_PROTOCOL` 65581, bundled protoc 3.3.0.
 - 36 direct dependencies; only `dashmap` 7 (release candidate) is held back. All others are at their latest stable versions.
-- The 1.1.1 refresh updates tokio to 1.54.2, tracing 0.1.45, tracing-subscriber 0.3.24, rand 0.10.5, serde 1.0.230, serde_json 1.0.157 and chrono 0.4.46; `prost` 0.14.6, `windows` 0.101.0 and `zstd` 0.14.5 (zstd 1.6.0, CVE-2026-124851 fix) came in 1.1.0.
+- The 1.1.1 refresh updates tokio to 1.54.2, tracing 0.1.45, tracing-subscriber 0.3.24, rand 0.10.5, serde 1.0.230, serde_json 1.0.157 and chrono 0.4.46; `prost` 0.14.6, `windows` 0.101.0 and `zstd` 0.14.5 (zstd 1.6.0, CVE-2026-124851 fix) came in 1.1.0; a later refresh (2026-12-23) updated tokio 1.55.0, thiserror 2.0.24 and zstd 0.14.6.
 - A version bump touches the workspace `Cargo.toml`, the protos pin in `crates/steamkit/Cargo.toml`, `Cargo.lock`, the root `README.md` and the two crate READMEs, then tags and releases.
-- Gates: `cargo check --workspace --all-targets`, then `cargo test --workspace --no-fail-fast` (573 tests), then the live checks — QR logon, TCP and WebSocket, a soak, the proxy tunnel and the CDN sample.
+- Gates: `cargo check --workspace --all-targets`, then `cargo test --workspace --no-fail-fast` (575 tests), then the live checks — QR logon, TCP and WebSocket, a soak, the proxy tunnel and the CDN sample.
 - After any SteamKit2 or protobuf re-pin: regenerate, re-audit the changed handlers, update `CURRENT_PROTOCOL` if it moved, and refresh `SUMMARY.md`, `DEVELOPER_GUIDE.md` and `FILE_INDEX.md`.
 - Docs are local-only, committed in the repository; they are not published with the crates.
 

@@ -81,6 +81,7 @@ pub(crate) fn steam_directory_loader(
     cell_id: u32,
     api_key: Option<String>,
     http_client: Option<reqwest::Client>,
+    protocol_types: ProtocolTypes,
 ) -> ServerListDirectoryLoader {
     Arc::new(move || {
         let base_address = base_address.clone();
@@ -94,6 +95,7 @@ pub(crate) fn steam_directory_loader(
                 cell_id,
                 api_key.as_deref(),
                 http_client,
+                protocol_types,
             )
             .await
         })
@@ -108,6 +110,7 @@ pub(crate) fn steam_directory_loader_with_factory(
     cell_id: u32,
     api_key: Option<String>,
     factory: HttpClientFactory,
+    protocol_types: ProtocolTypes,
 ) -> ServerListDirectoryLoader {
     let client = Arc::new(OnceLock::new());
 
@@ -128,6 +131,7 @@ pub(crate) fn steam_directory_loader_with_factory(
                 cell_id,
                 api_key.as_deref(),
                 Some(http_client),
+                protocol_types,
             )
             .await
         })
@@ -142,6 +146,7 @@ pub async fn load_server_list_from_steam_directory(
     cell_id: u32,
     api_key: Option<&str>,
     http_client: Option<reqwest::Client>,
+    protocol_types: ProtocolTypes,
 ) -> Result<Vec<ServerRecord>, SteamError> {
     let client = match http_client {
         Some(client) => client,
@@ -158,7 +163,14 @@ pub async fn load_server_list_from_steam_directory(
         api_key.unwrap_or_default(),
     );
 
-    SteamDirectory::load_with_interface(&directory, cell_id, None, CancellationToken::new()).await
+    SteamDirectory::load_with_interface(
+        &directory,
+        cell_id,
+        None,
+        protocol_types,
+        CancellationToken::new(),
+    )
+    .await
 }
 
 /// Bookkeeping for one server / protocol combination.
@@ -248,6 +260,7 @@ impl SmartCMServerList {
                 state.cell_id,
                 Some(state.web_api_key.clone()),
                 state.http_client_factory.clone(),
+                state.protocol_types,
             ))
         } else {
             None
@@ -269,6 +282,7 @@ impl SmartCMServerList {
                 0,
                 None,
                 None,
+                ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET,
             ))
         } else {
             None
@@ -320,6 +334,7 @@ impl SmartCMServerList {
                 cell_id,
                 None,
                 None,
+                ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET,
             ),
         )
     }

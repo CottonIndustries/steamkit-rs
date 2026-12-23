@@ -3,6 +3,7 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::error::SteamError;
+use crate::networking::steam3::protocol_type::ProtocolTypes;
 use crate::steam::discovery::server_record::ServerRecord;
 use crate::steam::steam_client::configuration::steam_configuration::SteamConfiguration;
 
@@ -50,6 +51,7 @@ impl SteamDirectory {
             &directory,
             configuration.cell_id(),
             max_num_servers,
+            configuration.protocol_types(),
             cancellation,
         )
         .await
@@ -61,6 +63,7 @@ impl SteamDirectory {
         directory: &AsyncInterface,
         cell_id: u32,
         max_num_servers: Option<i32>,
+        protocol_types: ProtocolTypes,
         cancellation: CancellationToken,
     ) -> Result<Vec<ServerRecord>, SteamError> {
         let mut args = web_api_args([(
@@ -72,6 +75,13 @@ impl SteamDirectory {
             args.push(WebApiArgument::new(
                 "maxcount",
                 WebApiValue::Text(max_num_servers.to_string()),
+            ));
+        }
+
+        if !protocol_types.has(ProtocolTypes::WEB_SOCKET) {
+            args.push(WebApiArgument::new(
+                "cmtype",
+                WebApiValue::Text("netfilter".to_string()),
             ));
         }
 

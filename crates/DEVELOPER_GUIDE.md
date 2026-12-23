@@ -6,10 +6,10 @@
 >
 > | | |
 > |---|---|
-> | C# source | `SteamKit2` 4.0.0-Beta.1, commit `94812dc3` (2026-11-02), plus the post-Beta.1 fixes through `a31c53d7` (`4.0.0-Beta.3`); **still pre-`ProtoClient`** — it uses `CMClient` + `AsyncJobManager` + `CallbackMgr`, *not* `ProtoClient`/`ProtoHandler` |
+> | C# source | `SteamKit2` 4.0.0-Beta.1, commit `94812dc3` (2026-11-02), plus the post-Beta.1 fixes through `3fd5b411` (`4.0.0-Beta.3` + 1); **still pre-`ProtoClient`** — it uses `CMClient` + `AsyncJobManager` + `CallbackMgr`, *not* `ProtoClient`/`ProtoHandler` |
 > | Valve protobuf source | commit `bdb3957d`, vendored at `vendor/Protobufs/` |
 > | Crates | 6 · **219** library files · **67,096** hand-written lines (all crates, excluding the module manifests and the generated enums) |
-> | Tests | **573 passed, 0 failed**; 4 ignored entries |
+> | Tests | **575 passed, 0 failed**; 4 ignored entries |
 > | Unsafe | forbidden in the library (`#![forbid(unsafe_code)]`); only `steamkit-nethook` uses it |
 > | Status | over **TCP** the port completes the whole CM flow and the server answers the logon; **a credentialed login (QR flow) succeeded on 2026-10-22**, and a logged-on session passed 9 of 9 live checks on 2026-10-23 |
 
@@ -194,7 +194,7 @@
   - [5.11 crates/steamkit/src/steam/authentication/ — logging on](#511-cratessteamkitsrcsteamauthentication--logging-on)
     - [5.1 discovery/ — the CM server list](#51-discovery--the-cm-server-list)
     - [crates/steamkit/src/steam/discovery/mod.rs — 9 lines](#cratessteamkitsrcsteamdiscoverymodrs--9-lines)
-    - [crates/steamkit/src/steam/discovery/smart_cm_server_list.rs — 908 lines](#cratessteamkitsrcsteamdiscoverysmart_cm_server_listrs--908-lines)
+    - [crates/steamkit/src/steam/discovery/smart_cm_server_list.rs — 923 lines](#cratessteamkitsrcsteamdiscoverysmart_cm_server_listrs--923-lines)
     - [crates/steamkit/src/steam/discovery/server_record.rs — 322 lines](#cratessteamkitsrcsteamdiscoveryserver_recordrs--322-lines)
     - [crates/steamkit/src/steam/discovery/basic_server_list.rs — 78 lines](#cratessteamkitsrcsteamdiscoverybasic_server_listrs--78-lines)
     - [crates/steamkit/src/steam/discovery/basic_server_list_proto.rs — 290 lines](#cratessteamkitsrcsteamdiscoverybasic_server_list_protors--290-lines)
@@ -214,7 +214,7 @@
     - [crates/steamkit/src/steam/webapi/web_api.rs — 661 lines](#cratessteamkitsrcsteamwebapiweb_apirs--661-lines)
     - [crates/steamkit/src/steam/webapi/steam_configuration_web_api_extensions.rs — 71 lines](#cratessteamkitsrcsteamwebapisteam_configuration_web_api_extensionsrs--71-lines)
     - [crates/steamkit/src/steam/webapi/web_api_request_exception.rs — 54 lines](#cratessteamkitsrcsteamwebapiweb_api_request_exceptionrs--54-lines)
-    - [crates/steamkit/src/steam/webapi/steam_directory.rs — 118 lines](#cratessteamkitsrcsteamwebapisteam_directoryrs--118-lines)
+    - [crates/steamkit/src/steam/webapi/steam_directory.rs — 128 lines](#cratessteamkitsrcsteamwebapisteam_directoryrs--128-lines)
     - [crates/steamkit/src/steam/webapi/content_server_directory_service.rs — 184 lines](#cratessteamkitsrcsteamwebapicontent_server_directory_servicers--184-lines)
     - [5.4 authentication/ — QR and password login](#54-authentication--qr-and-password-login)
     - [The flow, end to end](#the-flow-end-to-end)
@@ -5887,7 +5887,7 @@ The flow is:
 **How it works:** `basic_server_list_proto`, `file_storage_server_list_provider`, `i_server_list_provider`, `isolated_storage_server_list_provider`, `memory_server_list_provider`, `null_server_list_provider`, `server_record`, `smart_cm_server_list`. Every module is public, so the whole subsystem is reachable as `steamkit::steam::discovery::*`.
 **Notes and gotchas:** The C# marks `BasicServerListProto` as `internal`; the Rust equivalent is `pub(crate)` inside its own module, so it is not re-exported.
 
-#### `crates/steamkit/src/steam/discovery/smart_cm_server_list.rs` — 908 lines
+#### `crates/steamkit/src/steam/discovery/smart_cm_server_list.rs` — 923 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Discovery/SmartCMServerList.cs`
 **Purpose:** Keeps the known CM servers together with the quality of each server/protocol combination, decides when the list has to be (re)fetched, and picks the next server candidate. It is the single place where the Steam Directory, the persisted provider list and the built-in fallback servers are reconciled.
 **How it works:**
@@ -5900,12 +5900,12 @@ The flow is:
 
 *The directory loader.* `ServerListDirectoryLoader` is `Arc<dyn Fn() -> BoxFuture<'static, Result<Vec<ServerRecord>, SteamError>> + Send + Sync>`. Two constructors exist:
 
-- `steam_directory_loader(base_address, cell_id, api_key, http_client)` — takes an already-built `reqwest::Client` (or `None`, in which case a default client with a 10 s timeout, `DIRECTORY_REQUEST_TIMEOUT`, is built per call).
-- `steam_directory_loader_with_factory(base_address, cell_id, api_key, factory)` — takes the configuration's `HttpClientFactory` and holds the client in an `Arc<OnceLock<reqwest::Client>>`. The factory is invoked through `client.get_or_init(|| factory(HttpClientPurpose::WebAPI))` **inside** the loader, so the user's HTTP client factory runs at most once and only when the server list is actually fetched for the first time.
+- `steam_directory_loader(base_address, cell_id, api_key, http_client, protocol_types)` — takes an already-built `reqwest::Client` (or `None`, in which case a default client with a 10 s timeout, `DIRECTORY_REQUEST_TIMEOUT`, is built per call).
+- `steam_directory_loader_with_factory(base_address, cell_id, api_key, factory, protocol_types)` — takes the configuration's `HttpClientFactory` and holds the client in an `Arc<OnceLock<reqwest::Client>>`. The factory is invoked through `client.get_or_init(|| factory(HttpClientPurpose::WebAPI))` **inside** the loader, so the user's HTTP client factory runs at most once and only when the server list is actually fetched for the first time.
 
 This laziness is deliberate and was a real defect before it was fixed. The C# reaches the directory through `SteamDirectory.LoadAsync(configuration)` → `configuration.GetAsyncWebAPIInterface("ISteamDirectory")` → `HttpClientFactory(HttpClientPurpose.WebAPI)`, and the factory call happens at the moment the directory is *queried*, not when the configuration is built. An earlier Rust version invoked the factory while the `SteamConfiguration` was being constructed; the test suite caught it (§12 of this guide, defect 6) and the fix was to move the construction into the `OnceLock`. The observable consequence: **building a `SteamConfiguration` never calls the user's HTTP client factory**; only the first server-list fetch does.
 
-`load_server_list_from_steam_directory(base_address, cell_id, api_key, http_client)` performs the actual query: it builds an `AsyncInterface` for the `ISteamDirectory` interface and calls `SteamDirectory::load_with_interface(&directory, cell_id, None, CancellationToken::new())`, which issues `ISteamDirectory/GetCMListForConnect` v1 in the `vdf` format.
+`load_server_list_from_steam_directory(base_address, cell_id, api_key, http_client, protocol_types)` performs the actual query: it builds an `AsyncInterface` for the `ISteamDirectory` interface and calls `SteamDirectory::load_with_interface(&directory, cell_id, None, protocol_types, CancellationToken::new())`, which issues `ISteamDirectory/GetCMListForConnect` v1 in the `vdf` format.
 
 *Resolution.* `resolve_server_list(force_refresh)` runs this sequence:
 
@@ -6405,14 +6405,14 @@ pub enum WebAPIRequestException {
 - **The Rust type is an enum, not a class with subclasses.** A C# caller that catches `WebAPIRequestException` and inspects `Response` cannot do the equivalent here: the Rust variant carries only the status code and the reason phrase, not the response.
 - **Only the status-code path is exercised by the library.** `Other` exists for completeness and is what a caller would build for a non-status failure.
 
-#### `crates/steamkit/src/steam/webapi/steam_directory.rs` — 118 lines
+#### `crates/steamkit/src/steam/webapi/steam_directory.rs` — 128 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/WebAPI/SteamDirectory.cs`
 **Purpose:** Queries the Steam Directory Web API (`ISteamDirectory/GetCMListForConnect`) and turns the response into `ServerRecord`s. It is the source of the CM server list that the discovery module installs.
-**How it works:** `SteamDirectory` is a unit struct with four entry points — `load(configuration)`, `load_with_cancellation(configuration, cancellation)`, `load_with_max_num_servers(configuration, max_num_servers, cancellation)` and `load_with_interface(directory, cell_id, max_num_servers, cancellation)`. The first three delegate to the private `load_core`, which obtains the `ISteamDirectory` interface with `get_async_web_api_interface(configuration, "ISteamDirectory")` and then calls `load_with_interface`.
+**How it works:** `SteamDirectory` is a unit struct with four entry points — `load(configuration)`, `load_with_cancellation(configuration, cancellation)`, `load_with_max_num_servers(configuration, max_num_servers, cancellation)` and `load_with_interface(directory, cell_id, max_num_servers, protocol_types, cancellation)`. The first three delegate to the private `load_core`, which obtains the `ISteamDirectory` interface with `get_async_web_api_interface(configuration, "ISteamDirectory")` and then calls `load_with_interface`.
 
 `load_with_interface` is the part that does not depend on the configuration, which is what lets the discovery module reuse it with a client of its own:
 
-1. The arguments are `cellid` (the cell id) and, when `max_num_servers` is given, `maxcount`.
+1. The arguments are `cellid` (the cell id), `maxcount` when `max_num_servers` is given, and `cmtype=netfilter` when `protocol_types` does not include `WEB_SOCKET` (upstream `3fd5b411`).
 2. The cancellation token is checked before the call.
 3. `directory.call_with_method(reqwest::Method::GET, "GetCMListForConnect", 1, &args)` performs the request.
 4. The cancellation token is checked again.
@@ -6426,7 +6426,7 @@ pub enum WebAPIRequestException {
 - **The response is requested in the `vdf` format**, because `call_with_method` uses the `vdf` expected format. The C# does the same.
 - **The cancellation token is a `tokio_util::sync::CancellationToken`**, the port's replacement for the C#'s `CancellationToken`. It is only checked at two points; it does not abort an in-flight HTTP request.
 - **`max_num_servers` is an `i32` here** and maps onto the `maxcount` argument; the C# uses an `int` as well.
-- **`load_with_interface` is public** precisely so that `discovery/smart_cm_server_list.rs` can query the directory with a client it manages itself.
+- **`load_with_interface` is public** precisely so that `discovery/smart_cm_server_list.rs` can query the directory with a client it manages itself. It takes `protocol_types` so the configured transports decide whether `cmtype=netfilter` is requested.
 
 #### `crates/steamkit/src/steam/webapi/content_server_directory_service.rs` — 184 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/WebAPI/ContentServerDirectoryService.cs`
@@ -8409,7 +8409,7 @@ test result: ok. 332 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out
 ```
 
 **332 passed, 0 failed, 5 ignored** when this section was written. The current
-suite is **573 passed, 0 failed, 4 ignored across 78 binaries** (measured
+suite is **575 passed, 0 failed, 4 ignored across 78 binaries** (measured
 2026-11-04); the breakdown below explains the composition, not the current total.
 At the time, the arithmetic reconciled exactly:
 
@@ -9056,7 +9056,7 @@ them so that nobody mistakes them for oversights. Together with the empty
 `debug_log.rs` and `websocket_uri.rs` facts, they are the only places in the
 suite where a C# assertion has no Rust counterpart.
 
-##### `crates/steamkit-tests/tests/web_api.rs` - 649 lines
+##### `crates/steamkit-tests/tests/web_api.rs` - 687 lines
 **C# counterpart:** `SteamKit2/Tests/WebAPIFacts.cs`
 **Purpose:** The Web API client - timeouts, the interface factory, the argument
 dictionary, the query string and the error mapping.
@@ -9397,7 +9397,7 @@ $env:CARGO_BUILD_JOBS = 2
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **573 passed, 0 failed, 4 ignored**. `--no-fail-fast` matters: it lets
+Expect **575 passed, 0 failed, 4 ignored**. `--no-fail-fast` matters: it lets
 every test binary report, so one failure does not hide the rest. §11.1 of this guide
 governs the build (one shared `target/`, `CARGO_BUILD_JOBS=2`, never two cargo
 runs at once).
@@ -10232,7 +10232,7 @@ $env:CARGO_BUILD_JOBS = 2
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **573 passed, 0 failed, 4 ignored**.
+Expect **575 passed, 0 failed, 4 ignored**.
 
 **Always use `--no-fail-fast`.** Without it, cargo stops at the first failing test binary
 and hides every failure after it. That is not a hypothetical: an earlier run of this project
@@ -10418,7 +10418,7 @@ git show 94812dc3:SteamKit2/SteamKit2/Types/SteamID.cs
 | `Resources/ProtobufDumper` | ported; **exercised** — `--protos` round-trips the 72 vendored `steam/` protos (72 in, 72 out, stable) |
 | `Resources/NetHookAnalyzer2` | ported to a CLI; **exercised** — it decodes a real capture produced by the port itself |
 | `Resources/NetHook2` | ported to a `cdylib`; the log format is proven consistent with the analyzer, but the DLL has **never been injected into a real `Steam.exe`** — see [§15.2](#152-what-still-needs-a-person) |
-| `SteamKit2/Tests` | 33 of 34 files ported; `Helpers/*` folded into `tests/common/mod.rs`; plus seven Rust-only files (§7.2.8). **573 pass, 0 fail, 4 ignored** |
+| `SteamKit2/Tests` | 33 of 34 files ported; `Helpers/*` folded into `tests/common/mod.rs`; plus seven Rust-only files (§7.2.8). **575 pass, 0 fail, 4 ignored** |
 | Live-network tests | 4 `#[ignore]`d (documented inline) |
 | The CM protocol over TCP | **exercised** — the server answers the logon with a `ClientLogOnResponse`; see [§15](#15-what-has-been-verified-against-live-steam) |
 | The CM protocol over the websocket | **not working** — the server does not answer the hello |

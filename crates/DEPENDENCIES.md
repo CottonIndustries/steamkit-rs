@@ -1,6 +1,6 @@
 # Dependencies and maintenance
 
-Last audited: **2026-12-17**. Crate **1.1.1**, MSRV **1.89**, edition 2021.
+Last audited: **2026-12-23**. Crate **1.1.1**, MSRV **1.89**, edition 2021.
 This file is the dependency inventory. Architecture is in `SUMMARY.md` and `DEVELOPER_GUIDE.md`;
 file locations are in `FILE_INDEX.md`.
 
@@ -12,11 +12,11 @@ file locations are in `FILE_INDEX.md`.
 | prost-types | `0.14` | 0.14.6 | 0.14.6 | current |
 | prost-build | `0.14` | 0.14.6 | 0.14.6 | current |
 | protoc-bin-vendored | `3` | 3.3.0 | 3.3.0 | current |
-| tokio | `1` | 1.54.2 | 1.54.2 | current |
+| tokio | `1` | 1.55.0 | 1.55.0 | current |
 | tokio-util | `0.7` | 0.7.20 | 0.7.20 | current |
 | async-trait | `0.1` | 0.1.92 | 0.1.92 | current |
 | futures | `0.3` | 0.3.34 | 0.3.34 | current |
-| thiserror | `2` | 2.0.21 | 2.0.21 | current |
+| thiserror | `2` | 2.0.24 | 2.0.24 | current |
 | anyhow | `1` | 1.0.105 | 1.0.105 | current |
 | tracing | `0.1` | 0.1.45 | 0.1.45 | current |
 | tracing-subscriber | `0.3` | 0.3.24 | 0.3.24 | current |
@@ -37,7 +37,7 @@ file locations are in `FILE_INDEX.md`.
 | md-5 | `0.11` | 0.11.0 | 0.11.0 | current |
 | rsa | `0.10` | 0.10.0 | 0.10.0 | current (as of 2026-11-09 19:31 UTC) |
 | crc32fast | `1` | 1.5.6 | 1.5.6 | current |
-| zstd | `0.14` | 0.14.5 | 0.14.5 | current |
+| zstd | `0.14` | 0.14.6 | 0.14.6 | current |
 | flate2 | `1` | 1.1.11 | 1.1.11 | current |
 | dashmap | `6` | 6.2.1 | 6.2.1 (7.0.0-rc2 only) | wait for 7.0.0 stable |
 | parking_lot | `0.13` | 0.13.0 | 0.13.0 | current (0.12.5 also via tokio) |
@@ -45,4 +45,4 @@ file locations are in `FILE_INDEX.md`.
 | tokio-tungstenite | `0.30` | 0.30.0 | 0.30.0 | current |
 | windows | `0.101` | 0.101.0 | 0.101.0 | current |
 
-The 2026-12-17 refresh applied 41 compatible updates (direct: tokio 1.54.2, tracing 0.1.45, tracing-subscriber 0.3.24, rand 0.10.5, serde 1.0.230, serde_json 1.0.157, chrono 0.4.46); 1.1.0 had applied 10 crate updates plus the `windows` 0.101.0 major (Microsoft's unified versioning; no `steamkit-nethook` source changes) and `zstd` 0.14.5 (zstd 1.6.0, CVE-2026-124851 fix).
+The 2026-12-23 refresh applied 15 compatible updates (direct: tokio 1.55.0, thiserror 2.0.24, zstd 0.14.6); the 2026-12-17 refresh updated tokio, tracing, tracing-subscriber, rand, serde, serde_json and chrono; 1.1.0 had applied 10 crate updates plus the `windows` 0.101.0 major (Microsoft's unified versioning; no `steamkit-nethook` source changes) and `zstd` 0.14.5 (zstd 1.6.0, CVE-2026-124851 fix).
