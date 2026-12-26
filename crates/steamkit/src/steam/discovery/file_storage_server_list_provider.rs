@@ -7,17 +7,12 @@ use async_trait::async_trait;
 
 use crate::error::SteamError;
 
-use super::basic_server_list::BasicServerList;
+use super::basic_server_list::{
+    read_server_list_file, BasicServerList, CacheFileError, MAX_SERVER_LIST_ENTRIES,
+    MAX_SERVER_LIST_FILE_SIZE,
+};
 use super::i_server_list_provider::IServerListProvider;
 use super::server_record::ServerRecord;
-
-/// The largest cache file that is decoded. A bigger file is ignored: no real
-/// server list comes anywhere near it.
-const MAX_SERVER_LIST_FILE_SIZE: usize = 4 * 1024 * 1024;
-
-/// The most server entries accepted from a cache file. Keep in sync with
-/// `SmartCMServerList`.
-const MAX_SERVER_LIST_ENTRIES: usize = 10_000;
 
 /// A server list provider that caches the server list in a file.
 #[derive(Clone, Debug)]
@@ -39,11 +34,27 @@ impl FileStorageServerListProvider {
     }
 
     /// Reads the cached server list. Returns an empty list if the file can't
-    /// be read.
+    /// be read, is over the size limit or is corrupt.
     pub async fn read_server_list(&self) -> Result<Vec<ServerRecord>, SteamError> {
-        let data = match tokio::fs::read(&self.filename).await {
+        let data = match read_server_list_file(&self.filename).await {
             Ok(data) => data,
-            Err(error) => {
+            Err(CacheFileError::TooLarge(size)) => {
+                tracing::warn!(
+                    "FileStorageServerListProvider: ignoring file {}: {} bytes is over the {} byte limit",
+                    self.filename.display(),
+                    size,
+                    MAX_SERVER_LIST_FILE_SIZE
+                );
+                return Ok(Vec::new());
+            }
+            Err(CacheFileError::NotAFile) => {
+                tracing::warn!(
+                    "FileStorageServerListProvider: ignoring {}: not a regular file",
+                    self.filename.display()
+                );
+                return Ok(Vec::new());
+            }
+            Err(CacheFileError::Io(error)) => {
                 tracing::warn!(
                     "FileStorageServerListProvider: failed to read file {}: {}",
                     self.filename.display(),
@@ -53,17 +64,17 @@ impl FileStorageServerListProvider {
             }
         };
 
-        if data.len() > MAX_SERVER_LIST_FILE_SIZE {
-            tracing::warn!(
-                "FileStorageServerListProvider: ignoring file {}: {} bytes is over the {} byte limit",
-                self.filename.display(),
-                data.len(),
-                MAX_SERVER_LIST_FILE_SIZE
-            );
-            return Ok(Vec::new());
-        }
-
-        let server_list = BasicServerList::decode(&data)?;
+        let server_list = match BasicServerList::decode(&data) {
+            Ok(server_list) => server_list,
+            Err(error) => {
+                tracing::warn!(
+                    "FileStorageServerListProvider: ignoring corrupt cache file {}: {}",
+                    self.filename.display(),
+                    error
+                );
+                return Ok(Vec::new());
+            }
+        };
         let entries = server_list.servers();
         let mut servers = Vec::with_capacity(entries.len().min(MAX_SERVER_LIST_ENTRIES));
 

@@ -1,5 +1,12 @@
 //! Steam network types.
 
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use windows::Win32::System::Memory::{
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
+};
+
 /// A handle to a Steam network connection.
 pub type HCONNECTION = u32;
 
@@ -52,6 +59,65 @@ pub fn e_web_socket_op_code_to_name(op_code: EWebSocketOpCode) -> &'static str {
     WEBSOCKET_OPCODE_NAMES[value as usize]
 }
 
+/// The largest payload NetHook2 will copy out of the host (the WebSocket CM
+/// message limit).
+pub(crate) const MAX_HOST_PACKET_LEN: u32 = 64 * 1024 * 1024;
+
+/// Returns the number of bytes at `data` that are readable, capped at `len`.
+///
+/// # Safety
+///
+/// `data` must be non-null.
+pub(crate) unsafe fn readable_len(data: *const u8, len: usize) -> usize {
+    if data.is_null() || len == 0 || len > MAX_HOST_PACKET_LEN as usize {
+        return 0;
+    }
+
+    let start = data as usize;
+    let end = match start.checked_add(len) {
+        Some(end) => end,
+        None => return 0,
+    };
+
+    let mut cursor = start;
+    while cursor < end {
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+
+        // SAFETY: `info` points at a buffer of exactly the size the API expects.
+        let written = VirtualQuery(
+            Some(cursor as *const c_void),
+            info.as_mut_ptr(),
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        if written == 0 {
+            break;
+        }
+
+        // SAFETY: the query succeeded, so the buffer was filled in.
+        let info = info.assume_init();
+        if info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)).0 != 0 {
+            break;
+        }
+
+        let region_start = info.BaseAddress as usize;
+        let region_end = match region_start.checked_add(info.RegionSize) {
+            Some(end) => end,
+            None => break,
+        };
+        if cursor < region_start || cursor >= region_end {
+            break;
+        }
+
+        let step = (end - cursor).min(region_end - cursor);
+        if step == 0 {
+            break;
+        }
+        cursor += step;
+    }
+
+    cursor - start
+}
+
 /// A network packet handed to `CCMInterface::RecvPkt`.
 ///
 /// The layout is load bearing: NetHook2 reads `m_pubData` and `m_cubData` straight
@@ -74,4 +140,50 @@ pub struct CNetPacket {
     pub m_cRef: i32,
     /// The network buffer the packet was read from.
     pub m_pubNetworkBuffer: *mut u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, VirtualProtect, MEM_RELEASE, MEM_RESERVE, PAGE_PROTECTION_FLAGS,
+        PAGE_READWRITE,
+    };
+
+    #[test]
+    fn readable_len_rejects_null_zero_oversized_and_overflowing_ranges() {
+        let data = [1u8, 2, 3, 4];
+
+        // SAFETY: the probe either does not dereference or uses the four byte array.
+        unsafe {
+            assert_eq!(0, readable_len(std::ptr::null(), 4));
+            assert_eq!(0, readable_len(data.as_ptr(), 0));
+            assert_eq!(
+                0,
+                readable_len(data.as_ptr(), MAX_HOST_PACKET_LEN as usize + 1)
+            );
+            assert_eq!(0, readable_len(usize::MAX as *const u8, 1));
+            assert_eq!(4, readable_len(data.as_ptr(), 4));
+        }
+    }
+
+    #[test]
+    fn readable_len_stops_at_unreadable_memory() {
+        let page = 4096usize;
+
+        // SAFETY: both pages are allocated and freed in this test, and the second
+        // page is only queried, never read.
+        unsafe {
+            let base = VirtualAlloc(None, page * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!base.is_null());
+
+            let mut old_protect = PAGE_PROTECTION_FLAGS(0);
+            assert!(VirtualProtect(base.add(page), page, PAGE_NOACCESS, &mut old_protect).is_ok());
+
+            assert_eq!(page, readable_len(base as *const u8, page * 2));
+            assert_eq!(0, readable_len(base.add(page) as *const u8, 1));
+
+            assert!(VirtualFree(base, 0, MEM_RELEASE).is_ok());
+        }
+    }
 }

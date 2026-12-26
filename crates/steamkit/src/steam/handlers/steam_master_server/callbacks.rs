@@ -14,6 +14,11 @@ use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
 use crate::types::job_id::JobID;
 use crate::util::net_helpers::NetHelpers;
 
+/// The most servers a query callback keeps from one response. Callers can ask
+/// for any `max_servers`; this is far above a normal query result while
+/// keeping the retained list bounded.
+const MAX_QUERY_SERVERS: usize = 4096;
+
 /// The response to
 /// [`SteamMasterServer::server_query`](crate::steam::handlers::steam_master_server::steam_master_server::SteamMasterServer::server_query).
 #[derive(Clone, Debug)]
@@ -69,6 +74,7 @@ impl QueryCallback {
             .body
             .servers
             .iter()
+            .take(MAX_QUERY_SERVERS)
             .map(Server::from_server)
             .collect();
 
@@ -99,5 +105,66 @@ impl CallbackMsg for QueryCallback {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::client_msg::IClientMsg;
+    use crate::base::generated::steam_language::EMsg;
+    use crate::base::packet_base::PacketClientMsgProtobuf;
+
+    fn proto_packet(
+        e_msg: EMsg,
+        body: CMsgGmsClientServerQueryResponse,
+    ) -> PacketClientMsgProtobuf {
+        let mut message = ClientMsgProtobuf::<CMsgGmsClientServerQueryResponse>::new(e_msg);
+        message.set_body(body);
+        PacketClientMsgProtobuf::new(e_msg, message.serialize())
+            .expect("the crafted message serializes to a valid packet")
+    }
+
+    fn server(authed_players: u32) -> c_msg_gms_client_server_query_response::Server {
+        c_msg_gms_client_server_query_response::Server {
+            query_port: Some(27015),
+            auth_players: Some(authed_players),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn server_query_list_is_truncated_to_the_cap() {
+        let body = CMsgGmsClientServerQueryResponse {
+            servers: (0..(MAX_QUERY_SERVERS as u32 + 3)).map(server).collect(),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::GMSClientServerQueryResponse, body);
+
+        let callback = QueryCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(MAX_QUERY_SERVERS, callback.servers().len());
+        assert_eq!(0, callback.servers()[0].authed_players());
+        assert_eq!(
+            MAX_QUERY_SERVERS as u32 - 1,
+            callback.servers()[MAX_QUERY_SERVERS - 1].authed_players()
+        );
+        assert_eq!(27015, callback.servers()[0].end_point().port());
+    }
+
+    #[test]
+    fn normal_server_query_list_is_unchanged() {
+        let body = CMsgGmsClientServerQueryResponse {
+            servers: vec![server(12), server(34)],
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::GMSClientServerQueryResponse, body);
+
+        let callback = QueryCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(2, callback.servers().len());
+        assert_eq!(12, callback.servers()[0].authed_players());
+        assert_eq!(34, callback.servers()[1].authed_players());
+        assert_eq!(27015, callback.servers()[0].end_point().port());
     }
 }

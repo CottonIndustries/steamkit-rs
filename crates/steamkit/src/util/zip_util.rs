@@ -21,6 +21,10 @@ const COMPRESSION_STORED: u16 = 0;
 /// Compression method: deflate.
 const COMPRESSION_DEFLATE: u16 = 8;
 
+/// The largest decompressed entry accepted, in bytes. Real depot chunks are a
+/// few MiB at most; this is a sanity ceiling against hostile archives.
+const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+
 /// The PKZIP format.
 #[derive(Debug)]
 pub(crate) struct ZipUtil;
@@ -43,6 +47,13 @@ impl ZipUtil {
             "ZipUtil",
             "Expected the zip to contain only one file",
         );
+
+        if entry.uncompressed_size > MAX_DECOMPRESSED_SIZE {
+            return Err(SteamError::Decompression(format!(
+                "The zip entry declares {} bytes, exceeding the maximum allowed size of {MAX_DECOMPRESSED_SIZE} bytes.",
+                entry.uncompressed_size
+            )));
+        }
 
         if destination.len() < entry.uncompressed_size as usize {
             return Err(SteamError::InvalidArgument(
@@ -182,15 +193,172 @@ fn decompress_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, SteamError
     match entry.compression_method {
         COMPRESSION_STORED => Ok(compressed.to_vec()),
         COMPRESSION_DEFLATE => {
-            let mut decoder = flate2::read::DeflateDecoder::new(compressed);
-            let mut decompressed = Vec::with_capacity(entry.uncompressed_size);
+            // Never reserve what the archive claims, and inflate at most one
+            // byte past the declared size so an over-long stream is detected.
+            let decoder = flate2::read::DeflateDecoder::new(compressed);
+            let mut decompressed = Vec::with_capacity(
+                entry
+                    .uncompressed_size
+                    .min(compressed.len().saturating_mul(4)),
+            );
 
-            decoder.read_to_end(&mut decompressed)?;
+            decoder
+                .take(entry.uncompressed_size as u64 + 1)
+                .read_to_end(&mut decompressed)?;
+
+            if decompressed.len() > entry.uncompressed_size {
+                return Err(SteamError::Decompression(
+                    "The zip entry inflates beyond its declared size.".to_string(),
+                ));
+            }
 
             Ok(decompressed)
         }
         method => Err(SteamError::Decompression(format!(
             "The zip entry uses the unsupported compression method {method}."
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn deflate(data: &[u8]) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(data)
+            .expect("in-memory deflate cannot fail");
+        encoder.finish().expect("in-memory deflate cannot fail")
+    }
+
+    /// Builds a single-entry ZIP archive around `entry_data`.
+    fn zip_with_entry(
+        method: u16,
+        uncompressed_size: u32,
+        crc: u32,
+        entry_data: &[u8],
+    ) -> Vec<u8> {
+        let name = b"entry";
+        let mut data = Vec::new();
+
+        data.extend_from_slice(&LOCAL_HEADER_SIGNATURE);
+        data.extend_from_slice(&20u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&method.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&crc.to_le_bytes());
+        data.extend_from_slice(&(entry_data.len() as u32).to_le_bytes());
+        data.extend_from_slice(&uncompressed_size.to_le_bytes());
+        data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(name);
+        data.extend_from_slice(entry_data);
+
+        let central_offset = data.len();
+
+        data.extend_from_slice(&CENTRAL_HEADER_SIGNATURE);
+        data.extend_from_slice(&20u16.to_le_bytes());
+        data.extend_from_slice(&20u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&method.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&crc.to_le_bytes());
+        data.extend_from_slice(&(entry_data.len() as u32).to_le_bytes());
+        data.extend_from_slice(&uncompressed_size.to_le_bytes());
+        data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(name);
+
+        let central_size = data.len() - central_offset;
+
+        data.extend_from_slice(&EOCD_SIGNATURE);
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&(central_size as u32).to_le_bytes());
+        data.extend_from_slice(&(central_offset as u32).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+
+        data
+    }
+
+    #[test]
+    fn decompresses_a_small_deflate_zip() {
+        let plaintext = b"zip helper payload".repeat(8);
+        let archive = zip_with_entry(
+            COMPRESSION_DEFLATE,
+            plaintext.len() as u32,
+            crc32fast::hash(&plaintext),
+            &deflate(&plaintext),
+        );
+        let mut destination = vec![0u8; plaintext.len()];
+
+        let written = ZipUtil::decompress(&mut Cursor::new(&archive), &mut destination, true)
+            .expect("a valid deflate zip decompresses");
+
+        assert_eq!(plaintext.len() as i32, written);
+        assert_eq!(plaintext, destination);
+    }
+
+    #[test]
+    fn decompresses_a_small_stored_zip() {
+        let plaintext = b"stored zip payload".repeat(8);
+        let archive = zip_with_entry(
+            COMPRESSION_STORED,
+            plaintext.len() as u32,
+            crc32fast::hash(&plaintext),
+            &plaintext,
+        );
+        let mut destination = vec![0u8; plaintext.len()];
+
+        let written = ZipUtil::decompress(&mut Cursor::new(&archive), &mut destination, true)
+            .expect("a valid stored zip decompresses");
+
+        assert_eq!(plaintext.len() as i32, written);
+        assert_eq!(plaintext, destination);
+    }
+
+    #[test]
+    fn rejects_a_zip_declaring_more_than_the_cap() {
+        let archive = zip_with_entry(
+            COMPRESSION_DEFLATE,
+            (MAX_DECOMPRESSED_SIZE as u32) + 1,
+            0,
+            &deflate(b"small"),
+        );
+        let mut destination = Vec::new();
+
+        match ZipUtil::decompress(&mut Cursor::new(&archive), &mut destination, false) {
+            Err(SteamError::Decompression(message)) => {
+                assert!(message.contains("maximum"), "got: {message}")
+            }
+            other => panic!("expected a decompression error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_a_zip_entry_inflating_past_its_declared_size() {
+        let expanded = vec![0u8; 2 * 1024 * 1024];
+        let declared = 64u32;
+        let archive = zip_with_entry(COMPRESSION_DEFLATE, declared, 0, &deflate(&expanded));
+        let mut destination = vec![0u8; declared as usize];
+
+        match ZipUtil::decompress(&mut Cursor::new(&archive), &mut destination, false) {
+            Err(SteamError::Decompression(message)) => {
+                assert!(message.contains("inflates beyond"), "got: {message}")
+            }
+            other => panic!("expected a decompression error, got: {other:?}"),
+        }
     }
 }

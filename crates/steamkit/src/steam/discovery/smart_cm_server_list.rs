@@ -35,27 +35,22 @@ use crate::steam::steam_client::configuration::steam_configuration_state::SteamC
 use crate::steam::webapi::steam_directory::SteamDirectory;
 use crate::steam::webapi::web_api::AsyncInterface;
 
+use super::basic_server_list::MAX_SERVER_LIST_ENTRIES;
 use super::i_server_list_provider::IServerListProvider;
 use super::server_record::ServerRecord;
 
 /// Fallback WebSocket server, used if the server list can't be fetched any
 /// other way.
-static DEFAULT_SERVER_WEBSOCKET: LazyLock<StdRwLock<String>> = LazyLock::new(|| {
-    StdRwLock::new(String::from("cmp1-sea1.steamserver.net:443"))
-});
+static DEFAULT_SERVER_WEBSOCKET: LazyLock<StdRwLock<String>> =
+    LazyLock::new(|| StdRwLock::new(String::from("cmp1-sea1.steamserver.net:443")));
 
 /// Fallback TCP/UDP server, used if the server list can't be fetched any other
 /// way.
-static DEFAULT_SERVER_NETFILTER: LazyLock<StdRwLock<String>> = LazyLock::new(|| {
-    StdRwLock::new(String::from("ext1-sea1.steamserver.net:27017"))
-});
+static DEFAULT_SERVER_NETFILTER: LazyLock<StdRwLock<String>> =
+    LazyLock::new(|| StdRwLock::new(String::from("ext1-sea1.steamserver.net:27017")));
 
 /// Timeout of the Steam Directory request.
 const DIRECTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The most server records accepted from a provider or directory response.
-/// Keep in sync with `FileStorageServerListProvider`.
-const MAX_SERVER_LIST_ENTRIES: usize = 10_000;
 
 /// The quality a server has been marked with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +196,9 @@ pub struct SmartCMServerList {
     provider: Arc<dyn IServerListProvider>,
     allow_directory_fetch: bool,
     directory_loader: Option<ServerListDirectoryLoader>,
+    /// The transports the configuration allows. List data cannot remove the
+    /// WebSocket (TLS) transport from a host-name record while this allows it.
+    protocol_types: ProtocolTypes,
     state: RwLock<ServerListState>,
     fetch_state: Mutex<FetchState>,
     fetch_generation: watch::Sender<u64>,
@@ -214,6 +212,7 @@ impl fmt::Debug for SmartCMServerList {
         f.debug_struct("SmartCMServerList")
             .field("allow_directory_fetch", &self.allow_directory_fetch)
             .field("has_directory_loader", &self.directory_loader.is_some())
+            .field("protocol_types", &self.protocol_types)
             .finish()
     }
 }
@@ -268,6 +267,7 @@ impl SmartCMServerList {
 
         let mut list = SmartCMServerList::with_provider(provider, allow_directory_fetch);
         list.directory_loader = directory_loader;
+        list.protocol_types = state.protocol_types;
         list
     }
 
@@ -276,13 +276,14 @@ impl SmartCMServerList {
         provider: Arc<dyn IServerListProvider>,
         allow_directory_fetch: bool,
     ) -> Self {
+        let default_protocol_types = ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET;
         let directory_loader = if allow_directory_fetch {
             Some(steam_directory_loader(
                 default_web_api_base_address(),
                 0,
                 None,
                 None,
-                ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET,
+                default_protocol_types,
             ))
         } else {
             None
@@ -294,6 +295,7 @@ impl SmartCMServerList {
             provider,
             allow_directory_fetch,
             directory_loader,
+            protocol_types: default_protocol_types,
             state: RwLock::new(ServerListState::default()),
             fetch_state: Mutex::new(FetchState::default()),
             fetch_generation,
@@ -376,7 +378,10 @@ impl SmartCMServerList {
     /// How long the cached server list is used before refreshing it from the
     /// Steam Directory.
     pub fn server_list_before_refresh_time_span(&self) -> Duration {
-        Duration::from_millis(self.server_list_before_refresh_time_span.load(Ordering::Relaxed))
+        Duration::from_millis(
+            self.server_list_before_refresh_time_span
+                .load(Ordering::Relaxed),
+        )
     }
 
     /// Sets how long the cached server list is used before refreshing it.
@@ -431,15 +436,23 @@ impl SmartCMServerList {
 
     async fn replace_list_internal(
         &self,
-        mut endpoint_list: Vec<ServerRecord>,
+        endpoint_list: Vec<ServerRecord>,
         write_provider: bool,
         servers_time: Option<SystemTime>,
     ) -> Result<(), SteamError> {
-        endpoint_list.truncate(MAX_SERVER_LIST_ENTRIES);
+        let max_entries = endpoint_list.len().min(MAX_SERVER_LIST_ENTRIES);
+        let mut seen: HashSet<ServerRecord> = HashSet::with_capacity(max_entries);
+        let mut distinct_end_points: Vec<ServerRecord> = Vec::with_capacity(max_entries);
 
-        let mut seen: HashSet<ServerRecord> = HashSet::with_capacity(endpoint_list.len());
-        let mut distinct_end_points: Vec<ServerRecord> = Vec::with_capacity(endpoint_list.len());
-        for record in endpoint_list {
+        for record in &endpoint_list {
+            if distinct_end_points.len() == MAX_SERVER_LIST_ENTRIES {
+                break;
+            }
+
+            let Some(record) = normalize_record_protocols(record, self.protocol_types) else {
+                continue;
+            };
+
             if seen.insert(record.clone()) {
                 distinct_end_points.push(record);
             }
@@ -456,7 +469,9 @@ impl SmartCMServerList {
         }
 
         if write_provider {
-            self.provider.update_server_list(distinct_end_points).await?;
+            self.provider
+                .update_server_list(distinct_end_points)
+                .await?;
         }
 
         Ok(())
@@ -865,13 +880,16 @@ fn best_candidate(
             continue;
         }
 
-        let key = server.last_bad_connection_time_utc.unwrap_or(SystemTime::UNIX_EPOCH);
+        let key = server
+            .last_bad_connection_time_utc
+            .unwrap_or(SystemTime::UNIX_EPOCH);
 
         match best {
             None => best = Some((index, server)),
             Some((_, current)) => {
-                let current_key =
-                    current.last_bad_connection_time_utc.unwrap_or(SystemTime::UNIX_EPOCH);
+                let current_key = current
+                    .last_bad_connection_time_utc
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
 
                 // Only strictly older entries win, so ties keep their order.
                 if key < current_key {
@@ -892,6 +910,35 @@ fn best_candidate(
     })
 }
 
+/// Normalizes a record's protocol mask before it enters the list.
+///
+/// Cache files, the Steam Directory and embedder-supplied lists are untrusted
+/// list data. Only the `TCP | UDP | WEB_SOCKET` bits are meaningful, and when
+/// the configuration allows the WebSocket transport, a host-name record may
+/// not drop it: the TLS WebSocket transport is the only one that authenticates
+/// the server, so a planted or hostile list must not be able to downgrade the
+/// client to the unauthenticated TCP envelope channel.
+fn normalize_record_protocols(
+    record: &ServerRecord,
+    configured: ProtocolTypes,
+) -> Option<ServerRecord> {
+    let mut protocols = ProtocolTypes(record.protocol_types().raw() & ProtocolTypes::ALL.raw());
+
+    if configured.has(ProtocolTypes::WEB_SOCKET) && record.is_dns() {
+        protocols |= ProtocolTypes::WEB_SOCKET;
+    }
+
+    if protocols == ProtocolTypes::NONE {
+        return None;
+    }
+
+    if protocols == record.protocol_types() {
+        Some(record.clone())
+    } else {
+        Some(ServerRecord::new(record.endpoint().clone(), protocols))
+    }
+}
+
 /// Adds a server record, once for each protocol it supports.
 fn add_core(servers: &mut Vec<ServerInfo>, record: &ServerRecord) {
     for protocol in protocol_flags(record.protocol_types()) {
@@ -903,9 +950,15 @@ fn add_core(servers: &mut Vec<ServerInfo>, record: &ServerRecord) {
     }
 }
 
-/// Splits a protocol set into its flags, in TCP, UDP, WebSocket order.
+/// Splits a protocol set into its flags, WebSocket first: when a record
+/// supports the TLS WebSocket transport it is preferred over the TCP/UDP
+/// envelope transports.
 fn protocol_flags(protocols: ProtocolTypes) -> Vec<ProtocolTypes> {
     let mut flags = Vec::new();
+
+    if protocols.has(ProtocolTypes::WEB_SOCKET) {
+        flags.push(ProtocolTypes::WEB_SOCKET);
+    }
 
     if protocols.has(ProtocolTypes::TCP) {
         flags.push(ProtocolTypes::TCP);
@@ -913,10 +966,6 @@ fn protocol_flags(protocols: ProtocolTypes) -> Vec<ProtocolTypes> {
 
     if protocols.has(ProtocolTypes::UDP) {
         flags.push(ProtocolTypes::UDP);
-    }
-
-    if protocols.has(ProtocolTypes::WEB_SOCKET) {
-        flags.push(ProtocolTypes::WEB_SOCKET);
     }
 
     flags

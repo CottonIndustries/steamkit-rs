@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::Error as WebSocketError;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::http::Request;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -64,6 +65,20 @@ pub struct WebSocketReceive {
 /// How often a keep-alive control frame is sent, matching the .NET
 /// `ClientWebSocket.KeepAliveInterval` default.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The same 16 MiB frame budget as the TCP transport, plus the envelope
+/// overhead (16-byte IV and up to one AES block of padding).
+pub(super) const WS_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024 + 32;
+
+/// The most bytes of a text frame that get written to the debug log.
+const MAX_LOGGED_TEXT_BYTES: usize = 256;
+
+/// The tungstenite configuration shared by every WebSocket opening path.
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(WS_MAX_MESSAGE_SIZE))
+        .max_frame_size(Some(WS_MAX_MESSAGE_SIZE))
+}
 
 /// A WebSocket socket.
 #[async_trait]
@@ -152,10 +167,11 @@ impl WebSocketContext {
     }
 
     /// Raises the `Disconnected` event exactly once.
-    pub fn notify_disconnected(&self, user_initiated: bool) {
+    pub async fn notify_disconnected(&self, user_initiated: bool) {
         if !self.disconnect_notified.swap(true, Ordering::SeqCst) {
             self.events
-                .emit_disconnected(DisconnectedEventArgs::new(user_initiated));
+                .emit_disconnected(DisconnectedEventArgs::new(user_initiated))
+                .await;
         }
     }
 
@@ -168,18 +184,18 @@ impl WebSocketContext {
 
     async fn run_loop(self: Arc<Self>, socket: Arc<dyn WebSocketSocket>) {
         if self.cancel.is_cancelled() {
-            self.notify_disconnected(false);
+            self.notify_disconnected(false).await;
             return;
         }
 
-        self.events.emit_connected();
+        self.events.emit_connected().await;
 
         let mut keep_alive = tokio::time::interval_at(
             tokio::time::Instant::now() + KEEP_ALIVE_INTERVAL,
             KEEP_ALIVE_INTERVAL,
         );
 
-        loop {
+        'read: loop {
             if self.cancel.is_cancelled() {
                 break;
             }
@@ -203,50 +219,80 @@ impl WebSocketContext {
 
             match received.message_type {
                 WebSocketMessageType::Binary => {
-                    let mut message = received.data.to_vec();
+                    if received.data.len() > WS_MAX_MESSAGE_SIZE {
+                        self.notify_disconnected(false).await;
+                        return;
+                    }
 
-                    while !received.end_of_message {
-                        let Ok(next) = socket.receive().await else {
-                            self.notify_disconnected(false);
+                    let WebSocketReceive {
+                        data,
+                        mut end_of_message,
+                        ..
+                    } = received;
+
+                    let mut message = data.to_vec();
+                    // Release the socket's buffer before the message is
+                    // reassembled and queued so it isn't held twice.
+                    drop(data);
+
+                    while !end_of_message {
+                        if self.cancel.is_cancelled() {
+                            break 'read;
+                        }
+
+                        let received = tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => break 'read,
+                            result = socket.receive() => result,
+                        };
+
+                        let Ok(next) = received else {
+                            self.notify_disconnected(false).await;
                             return;
                         };
 
                         if next.message_type != WebSocketMessageType::Binary {
-                            self.notify_disconnected(false);
+                            self.notify_disconnected(false).await;
+                            return;
+                        }
+
+                        if next.data.len() > WS_MAX_MESSAGE_SIZE - message.len() {
+                            self.notify_disconnected(false).await;
                             return;
                         }
 
                         message.extend_from_slice(&next.data);
-
-                        if next.end_of_message {
-                            break;
-                        }
+                        end_of_message = next.end_of_message;
                     }
 
                     if !message.is_empty() {
-                        self.events.emit_net_msg_received(NetMsgEventArgs {
-                            data: message,
-                            end_point: self.end_point,
-                        });
+                        self.events
+                            .emit_net_msg_received(NetMsgEventArgs {
+                                data: message,
+                                end_point: self.end_point,
+                            })
+                            .await;
                     }
                 }
                 WebSocketMessageType::Text => {
+                    let logged = &received.data[..received.data.len().min(MAX_LOGGED_TEXT_BYTES)];
                     tracing::debug!(
-                        "WebSocketContext: Received websocket text message: \"{}\"",
-                        String::from_utf8_lossy(&received.data)
+                        "WebSocketContext: Received websocket text message ({} bytes): \"{}\"",
+                        received.data.len(),
+                        String::from_utf8_lossy(logged)
                     );
-                    self.notify_disconnected(false);
+                    self.notify_disconnected(false).await;
                     return;
                 }
                 WebSocketMessageType::Close => {
-                    self.notify_disconnected(false);
+                    self.notify_disconnected(false).await;
                     return;
                 }
             }
         }
 
         let _ = socket.close().await;
-        self.notify_disconnected(false);
+        self.notify_disconnected(false).await;
     }
 }
 
@@ -456,7 +502,10 @@ impl WebSocketFactory for TungsteniteWebSocketFactory {
                 let stream = super::proxy::connect_through(&proxy, &host, port).await?;
 
                 return tokio_tungstenite::client_async_tls_with_config(
-                    request, stream, None, None,
+                    request,
+                    stream,
+                    Some(websocket_config()),
+                    None,
                 )
                 .await
                 .map_err(|error| {
@@ -464,7 +513,7 @@ impl WebSocketFactory for TungsteniteWebSocketFactory {
                 });
             }
 
-            tokio_tungstenite::connect_async(request)
+            tokio_tungstenite::connect_async_with_config(request, Some(websocket_config()), false)
                 .await
                 .map_err(|error| {
                     SteamError::Connection(format!("websocket handshake failed: {error}"))
@@ -549,8 +598,8 @@ impl WebSocketFactory for ReqwestWebSocketFactory {
 
         let socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
             upgraded,
-            tokio_tungstenite::tungstenite::protocol::Role::Client,
-            None,
+            Role::Client,
+            Some(websocket_config()),
         )
         .await;
 
@@ -580,4 +629,18 @@ fn websocket_accept_key(key: &str) -> String {
     hasher.update(GUID.as_bytes());
 
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_config_matches_the_cm_frame_budget() {
+        let config = websocket_config();
+
+        assert_eq!(Some(16 * 1024 * 1024 + 32), config.max_message_size);
+        assert_eq!(Some(16 * 1024 * 1024 + 32), config.max_frame_size);
+        assert_eq!(Some(WS_MAX_MESSAGE_SIZE), config.max_message_size);
+    }
 }

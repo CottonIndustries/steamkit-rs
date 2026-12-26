@@ -10,7 +10,7 @@
 
 use std::any::TypeId;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,17 @@ pub(crate) const JOB_HEARTBEAT_EXTENSION: Duration = Duration::from_secs(10);
 
 /// How often the manager checks for timed out jobs.
 pub(crate) const JOB_TIMEOUT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The most callbacks a multi-result job retains. Steam answers a PICS request
+/// with one response per requested product, so this matches the PICS product
+/// budget (16_384) so a legitimate library-wide request is not cut off here
+/// while a hostile CM's retained results stay bounded.
+pub(crate) const MAX_RESULTS_PER_JOB: usize = 16_384;
+
+/// The most times a peer may extend a job's deadline, each time by
+/// [`JOB_HEARTBEAT_EXTENSION`], so a 10 second job can be kept alive for at
+/// most 100 extra seconds.
+pub(crate) const MAX_HEARTBEAT_EXTENSIONS_PER_JOB: u32 = 10;
 
 /// The awaiting side of a multi-result job.
 pub type MultiJobHandle<T> = AsyncJobMultiple<T>;
@@ -123,6 +134,7 @@ struct JobEntry {
     started: Instant,
     finish_condition: Mutex<Option<Arc<dyn Fn(&dyn CallbackMsg) -> bool + Send + Sync>>>,
     results: Mutex<Vec<Box<dyn CallbackMsg>>>,
+    extensions: AtomicU32,
 }
 
 impl JobEntry {
@@ -140,10 +152,31 @@ impl JobEntry {
             started: Instant::now(),
             finish_condition: Mutex::new(None),
             results: Mutex::new(Vec::new()),
+            extensions: AtomicU32::new(0),
         }
     }
 
     fn heartbeat(&self) {
+        // A peer can extend a job's deadline only a bounded number of times,
+        // so a heartbeat storm cannot keep a job (and its results) alive
+        // forever.
+        let mut current = self.extensions.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_HEARTBEAT_EXTENSIONS_PER_JOB {
+                return;
+            }
+
+            match self.extensions.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+
         let mut timeout = self.timeout.lock();
         *timeout += JOB_HEARTBEAT_EXTENSION;
     }
@@ -198,7 +231,10 @@ impl fmt::Debug for AsyncJobManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncJobManager")
             .field("inner", &self.inner)
-            .field("timeouts_enabled", &self.timeouts_enabled.load(Ordering::SeqCst))
+            .field(
+                "timeouts_enabled",
+                &self.timeouts_enabled.load(Ordering::SeqCst),
+            )
             .finish()
     }
 }
@@ -292,8 +328,7 @@ impl AsyncJobManager {
                     complete,
                     failed,
                 } => {
-                    let typed: Vec<T> =
-                        results.into_iter().filter_map(downcast_box::<T>).collect();
+                    let typed: Vec<T> = results.into_iter().filter_map(downcast_box::<T>).collect();
 
                     Ok(ResultSet {
                         complete,
@@ -321,10 +356,24 @@ impl AsyncJobManager {
         job
     }
 
+    /// Whether a job with this id is currently tracked.
+    pub fn is_job_pending(&self, job_id: JobID) -> bool {
+        self.inner.jobs.contains_key(&job_id)
+    }
+
     /// Hands a callback to the job waiting for it. Ignored if no job with that
     /// id is tracked.
+    ///
+    /// A callback of the wrong type fails only its job with
+    /// [`SteamError::Malformed`]; the session stays up, so this always returns
+    /// `false` (the return type is kept for API compatibility).
     pub fn try_complete_job(&self, job_id: JobID, callback: &dyn CallbackMsg) -> bool {
-        let Some(entry) = self.inner.jobs.get(&job_id).map(|tracked| Arc::clone(tracked.value())) else {
+        let Some(entry) = self
+            .inner
+            .jobs
+            .get(&job_id)
+            .map(|tracked| Arc::clone(tracked.value()))
+        else {
             return false;
         };
 
@@ -333,6 +382,11 @@ impl AsyncJobManager {
         match finish_condition {
             None => {
                 if entry.type_id != callback.as_any().type_id() {
+                    tracing::debug!(
+                        job_id = job_id.value(),
+                        "callback type does not match the expected type of the job; failing only this job"
+                    );
+
                     entry.completer.fail(SteamError::Malformed(format!(
                         "callback type {:?} does not match the expected type of job {}",
                         callback.as_any().type_id(),
@@ -341,7 +395,9 @@ impl AsyncJobManager {
 
                     self.inner.jobs.remove(&job_id);
 
-                    return true;
+                    // The mismatched job is failed and removed; the session
+                    // itself stays up for the other pending jobs.
+                    return false;
                 }
 
                 if let Some(copy) = (entry.clone_callback)(callback) {
@@ -351,10 +407,34 @@ impl AsyncJobManager {
                 self.inner.jobs.remove(&job_id);
             }
             Some(condition) => {
+                // A callback of another type cannot answer this job and must
+                // neither be retained nor extend its deadline.
+                if entry.type_id != callback.as_any().type_id() {
+                    tracing::debug!(
+                        job_id = job_id.value(),
+                        "callback type does not match the expected type of the multi-result job; ignoring"
+                    );
+                    return false;
+                }
+
                 let finished = condition(callback);
 
                 if let Some(copy) = (entry.clone_callback)(callback) {
-                    entry.results.lock().push(copy);
+                    let mut results = entry.results.lock();
+
+                    if results.len() >= MAX_RESULTS_PER_JOB {
+                        drop(results);
+                        drop(copy);
+                        self.inner.jobs.remove(&job_id);
+                        entry.completer.fail(SteamError::Malformed(format!(
+                            "job {} exceeded {MAX_RESULTS_PER_JOB} results",
+                            job_id.value()
+                        )));
+
+                        return false;
+                    }
+
+                    results.push(copy);
                 }
 
                 if finished {
@@ -510,4 +590,245 @@ fn downcast_box<T: CallbackMsg + 'static>(callback: Box<dyn CallbackMsg>) -> Opt
     // `CallbackMsg: Any`, so upcast to `dyn Any` and downcast from there.
     let any: Box<dyn std::any::Any> = callback;
     any.downcast::<T>().ok().map(|typed| *typed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+
+    use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsgBase;
+
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct TestCallback {
+        base: CallbackMsgBase,
+    }
+
+    impl TestCallback {
+        fn new(job_id: JobID) -> Self {
+            Self {
+                base: CallbackMsgBase::with_job_id(job_id),
+            }
+        }
+    }
+
+    impl CallbackMsg for TestCallback {
+        fn job_id(&self) -> JobID {
+            self.base.job_id()
+        }
+
+        fn set_job_id(&mut self, id: JobID) {
+            self.base.set_job_id(id);
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct OtherCallback {
+        base: CallbackMsgBase,
+    }
+
+    impl OtherCallback {
+        fn new(job_id: JobID) -> Self {
+            Self {
+                base: CallbackMsgBase::with_job_id(job_id),
+            }
+        }
+    }
+
+    impl CallbackMsg for OtherCallback {
+        fn job_id(&self) -> JobID {
+            self.base.job_id()
+        }
+
+        fn set_job_id(&mut self, id: JobID) {
+            self.base.set_job_id(id);
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    fn entry_started_before(started: Instant, timeout: Duration) -> JobEntry {
+        let (sender, _receiver) = oneshot::channel();
+        let completer = Completer::Single(Mutex::new(Some(sender)));
+        let mut entry = JobEntry::new(
+            TypeId::of::<TestCallback>(),
+            clone_callback_of::<TestCallback>,
+            Arc::new(Mutex::new(timeout)),
+            completer,
+        );
+        entry.started = started;
+        entry
+    }
+
+    #[test]
+    fn is_job_pending_tracks_started_and_finished_jobs() {
+        let manager = AsyncJobManager::new();
+        let job_id = JobID::from_value(10);
+        assert!(!manager.is_job_pending(job_id));
+
+        let _job = manager.start_job::<TestCallback>(job_id);
+        assert!(manager.is_job_pending(job_id));
+
+        let callback = TestCallback::new(job_id);
+        assert!(!manager.try_complete_job(job_id, &callback));
+        assert!(!manager.is_job_pending(job_id));
+    }
+
+    #[tokio::test]
+    async fn single_result_type_mismatch_fails_only_its_job() {
+        let manager = AsyncJobManager::new();
+        let job_id = JobID::from_value(11);
+        let job = manager.start_job::<TestCallback>(job_id);
+        let task = job.to_task();
+
+        let callback = OtherCallback::new(job_id);
+        assert!(!manager.try_complete_job(job_id, &callback));
+        assert!(!manager.is_job_pending(job_id));
+
+        match task.wait().await {
+            Err(SteamError::Malformed(_)) => {}
+            other => panic!("the job must fail with Malformed, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_result_job_fails_once_the_result_cap_is_exceeded() {
+        let manager = AsyncJobManager::new();
+        let job_id = JobID::from_value(12);
+        let job = manager.start_job_multiple::<TestCallback>(job_id, |_| false);
+        let task = job.to_task();
+
+        for _ in 0..MAX_RESULTS_PER_JOB {
+            let callback = TestCallback::new(job_id);
+            assert!(!manager.try_complete_job(job_id, &callback));
+        }
+
+        assert!(
+            manager.is_job_pending(job_id),
+            "the job is still tracked at the result cap"
+        );
+
+        let callback = TestCallback::new(job_id);
+        assert!(!manager.try_complete_job(job_id, &callback));
+        assert!(
+            !manager.is_job_pending(job_id),
+            "the job is removed once the result cap is exceeded"
+        );
+
+        match task.wait().await {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("exceeded"), "unexpected error: {message}");
+            }
+            other => panic!("the job must fail with Malformed at the result cap, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_result_job_accepts_more_than_1024_results() {
+        let manager = AsyncJobManager::new();
+        let job_id = JobID::from_value(15);
+        let mut remaining = 2048usize;
+        let job = manager.start_job_multiple::<TestCallback>(job_id, move |_| {
+            remaining -= 1;
+            remaining == 0
+        });
+        let task = job.to_task();
+
+        for _ in 0..2048 {
+            let callback = TestCallback::new(job_id);
+            assert!(!manager.try_complete_job(job_id, &callback));
+        }
+
+        assert!(!manager.is_job_pending(job_id));
+        let result = task.wait().await.expect("the job completes");
+        assert!(result.complete);
+        assert_eq!(2048, result.results.expect("results are present").len());
+    }
+
+    #[test]
+    fn heartbeats_stop_extending_the_deadline_after_the_budget() {
+        let timeout = Duration::from_secs(10);
+        let max_extended = timeout + JOB_HEARTBEAT_EXTENSION * MAX_HEARTBEAT_EXTENSIONS_PER_JOB;
+        let started = Instant::now()
+            .checked_sub(max_extended + Duration::from_secs(1))
+            .expect("the system clock has been running for more than two minutes");
+        let entry = entry_started_before(started, timeout);
+
+        for _ in 0..(MAX_HEARTBEAT_EXTENSIONS_PER_JOB * 3) {
+            entry.heartbeat();
+        }
+
+        assert_eq!(max_extended, entry.timeout());
+        assert!(
+            entry.is_timedout(),
+            "heartbeats past the budget must not keep the job alive"
+        );
+    }
+
+    #[test]
+    fn heartbeat_job_respects_the_extension_budget() {
+        let manager = AsyncJobManager::new();
+        let job_id = JobID::from_value(13);
+        let mut job = manager.start_job::<TestCallback>(job_id);
+        job.set_timeout(Duration::from_secs(10));
+
+        for _ in 0..(MAX_HEARTBEAT_EXTENSIONS_PER_JOB * 5) {
+            manager.heartbeat_job(job_id);
+        }
+
+        let entry = manager
+            .inner
+            .jobs
+            .get(&job_id)
+            .map(|tracked| Arc::clone(tracked.value()))
+            .expect("the job is tracked");
+        assert_eq!(
+            Duration::from_secs(10) + JOB_HEARTBEAT_EXTENSION * MAX_HEARTBEAT_EXTENSIONS_PER_JOB,
+            entry.timeout()
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_result_wrong_type_callback_neither_completes_nor_extends_the_job() {
+        let manager = AsyncJobManager::new();
+        let job_id = JobID::from_value(14);
+        let job = manager.start_job_multiple::<TestCallback>(job_id, |_| true);
+        let task = job.to_task();
+
+        let wrong = OtherCallback::new(job_id);
+        assert!(!manager.try_complete_job(job_id, &wrong));
+        assert!(manager.is_job_pending(job_id));
+
+        let entry = manager
+            .inner
+            .jobs
+            .get(&job_id)
+            .map(|tracked| Arc::clone(tracked.value()))
+            .expect("the job is tracked");
+        assert_eq!(DEFAULT_JOB_TIMEOUT, entry.timeout());
+        drop(entry);
+
+        let callback = TestCallback::new(job_id);
+        assert!(!manager.try_complete_job(job_id, &callback));
+        let result = task
+            .wait()
+            .await
+            .expect("the job still completes with the right callback");
+        assert!(result.complete);
+    }
 }

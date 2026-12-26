@@ -144,19 +144,15 @@ where
         let mut reader = Reader::new(data);
         let header = MsgGCHdrProtoBuf::read(&mut reader)?;
 
-        let remaining = reader.remaining();
-        let body_bytes = reader.read_up_to(remaining);
-        let body = TBody::decode(body_bytes.as_slice())?;
+        let body_bytes = reader.read_remaining();
+        let body = TBody::decode(body_bytes)?;
 
-        let mut payload = MsgBase::new(0);
-        if !body_bytes.is_empty() {
-            payload.write_bytes(&body_bytes);
-            payload.seek(0);
-        }
-
+        // The protobuf body extends to the end of the message and prost
+        // consumes all of it, so there are no trailing payload bytes to keep
+        // and the raw body is not duplicated into `payload`.
         self.header = header;
         self.body = body;
-        self.payload = payload;
+        self.payload = MsgBase::new(0);
         Ok(())
     }
 }
@@ -283,17 +279,58 @@ where
         let header = MsgGCHdr::read(&mut reader)?;
         let body = TBody::read(&mut reader)?;
 
-        let remaining = reader.remaining();
-        let rest = reader.read_up_to(remaining);
-        let mut payload = MsgBase::new(0);
-        if !rest.is_empty() {
-            payload.write_bytes(&rest);
-            payload.seek(0);
-        }
+        let payload = MsgBase::from_bytes(reader.read_remaining());
 
         self.header = header;
         self.body = body;
         self.payload = payload;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steamkit_protos::steam::CMsgClientHello;
+
+    #[test]
+    fn deserialize_clears_a_previous_payload_and_keeps_the_header_parity() {
+        let mut msg = ClientGCMsgProtobuf::<CMsgClientHello>::new(1);
+        msg.payload.write_bytes(&[1, 2, 3]);
+
+        let mut incoming = ClientGCMsgProtobuf::<CMsgClientHello>::new(2);
+        incoming.proto_header_mut().job_id_target = Some(17);
+        incoming.body.protocol_version = Some(65_580);
+        let bytes = incoming.serialize();
+
+        msg.deserialize(&bytes)
+            .expect("the crafted GC message decodes");
+
+        assert_eq!(2, msg.msg_type());
+        assert_eq!(Some(65_580), msg.body().protocol_version);
+        assert_eq!(JobID::from_value(17), msg.target_job_id());
+        assert!(
+            msg.payload().is_empty(),
+            "the decoded body must not be kept as a raw payload copy"
+        );
+        assert_eq!(0, msg.payload().position);
+    }
+
+    #[test]
+    fn deserialize_rejects_a_truncated_header_or_body() {
+        let mut msg = ClientGCMsgProtobuf::<CMsgClientHello>::new(1);
+        msg.body.protocol_version = Some(7);
+
+        assert!(msg.deserialize(&[]).is_err());
+        assert!(msg.deserialize(&[0x00; 7]).is_err());
+
+        // A valid header followed by a truncated protobuf body.
+        let mut header = MsgGCHdrProtoBuf::default();
+        header.set_gc_emsg(3);
+        let mut bytes = Vec::new();
+        header.write(&mut bytes);
+        bytes.push(0xFF);
+        assert!(msg.deserialize(&bytes).is_err());
+        assert_eq!(Some(7), msg.body().protocol_version);
     }
 }

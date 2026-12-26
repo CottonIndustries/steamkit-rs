@@ -42,6 +42,15 @@ const MAX_PACKETS_IN_MSG: u32 = (16 * 1024 * 1024 / MAX_PAYLOAD) as u32;
 /// 16 MiB frame.
 const MAX_INBOUND_BUFFERED_PACKETS: usize = MAX_PACKETS_IN_MSG as usize;
 
+/// Aggregate payload bytes buffered for reassembly across every incomplete
+/// message; mirrors the 16 MiB frame cap of the TCP transport.
+const MAX_INBOUND_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Most separate incomplete messages buffered at once. The sender keeps only
+/// `AHEAD_COUNT` packets in flight, so legitimate traffic never has more than
+/// a couple of messages buffered; anything past this is refused.
+const MAX_INBOUND_INCOMPLETE_MESSAGES: usize = 16;
+
 /// How long the net loop waits for the first datagram of an iteration.
 const OUTER_POLL: Duration = Duration::from_millis(150);
 
@@ -76,6 +85,10 @@ struct UdpStateData {
     in_seq_handled: u32,
     out_packets: Vec<UdpPacket>,
     in_packets: HashMap<u32, UdpPacket>,
+    /// Payload bytes currently held in `in_packets`.
+    in_packets_bytes: usize,
+    /// Buffered packet count per incomplete message, keyed by `msg_start_seq`.
+    in_messages: HashMap<u32, u32>,
     time_out: Instant,
     next_resend: Instant,
 }
@@ -94,6 +107,8 @@ impl UdpStateData {
             in_seq_handled: 0,
             out_packets: Vec::new(),
             in_packets: HashMap::new(),
+            in_packets_bytes: 0,
+            in_messages: HashMap::new(),
             time_out: now + TIMEOUT_DELAY,
             next_resend: now + RESEND_DELAY,
         }
@@ -185,7 +200,9 @@ impl IConnection for UdpConnection {
         *lock(&self.shared.socket) = Some(socket);
 
         self.shared.running.store(true, Ordering::SeqCst);
-        self.shared.disconnect_notified.store(false, Ordering::SeqCst);
+        self.shared
+            .disconnect_notified
+            .store(false, Ordering::SeqCst);
 
         let shared = self.shared.clone();
         let events = self.events.clone();
@@ -223,7 +240,8 @@ impl IConnection for UdpConnection {
 
         if !self.shared.disconnect_notified.swap(true, Ordering::SeqCst) {
             self.events
-                .emit_disconnected(DisconnectedEventArgs::new(user_initiated));
+                .emit_disconnected(DisconnectedEventArgs::new(user_initiated))
+                .await;
         }
     }
 
@@ -262,7 +280,7 @@ impl IConnection for UdpConnection {
 }
 
 impl ConnectionEvents for UdpConnection {
-    fn events(&self) -> mpsc::UnboundedReceiver<ConnectionEvent> {
+    fn events(&self) -> mpsc::Receiver<ConnectionEvent> {
         self.events.subscribe_events()
     }
 
@@ -279,7 +297,11 @@ impl ConnectionEvents for UdpConnection {
     }
 }
 
-async fn udp_net_loop(shared: Arc<UdpShared>, events: ConnectionEventSenders, end_point: SocketAddr) {
+async fn udp_net_loop(
+    shared: Arc<UdpShared>,
+    events: ConnectionEventSenders,
+    end_point: SocketAddr,
+) {
     {
         let mut data = shared.state.lock().await;
         data.state = UdpState::ChallengeReqSent;
@@ -334,7 +356,8 @@ async fn udp_net_loop(shared: Arc<UdpShared>, events: ConnectionEventSenders, en
                         break;
                     }
                     RecvOutcome::Packet(length, from) => {
-                        handle_received(&shared, &events, &buffer[..length], from, &end_point).await;
+                        handle_received(&shared, &events, &buffer[..length], from, &end_point)
+                            .await;
                     }
                 }
             }
@@ -390,7 +413,9 @@ async fn udp_net_loop(shared: Arc<UdpShared>, events: ConnectionEventSenders, en
 
     tracing::debug!("UdpConnection: Calling OnDisconnected");
     if !shared.disconnect_notified.swap(true, Ordering::SeqCst) {
-        events.emit_disconnected(DisconnectedEventArgs::new(user_requested_disconnect));
+        events
+            .emit_disconnected(DisconnectedEventArgs::new(user_requested_disconnect))
+            .await;
     }
 }
 
@@ -488,7 +513,10 @@ async fn receive_packet(
                     break;
                 };
                 state.in_seq = next;
-                if !state.in_packets.contains_key(&state.in_seq.saturating_add(1)) {
+                if !state
+                    .in_packets
+                    .contains_key(&state.in_seq.saturating_add(1))
+                {
                     break;
                 }
             }
@@ -555,7 +583,7 @@ async fn receive_accept(
     }
 
     tracing::debug!("UdpConnection: Connection established");
-    events.emit_connected();
+    events.emit_connected().await;
 }
 
 /// What buffering an inbound Data packet did.
@@ -576,33 +604,62 @@ fn apply_data_packet(state: &mut UdpStateData, packet: UdpPacket) -> DataPacketO
     }
 
     let seq_this = packet.header.seq_this;
+    let packets_in_msg = packet.header.packets_in_msg;
+    let msg_start_seq = packet.header.msg_start_seq;
 
-    // The fragment count is peer-supplied: one message can never need more
-    // fragments than the frame cap allows.
-    if packet.header.packets_in_msg == 0 || packet.header.packets_in_msg > MAX_PACKETS_IN_MSG {
+    // The fragment count and message span are peer-supplied: one message can
+    // never need more fragments than the frame cap allows, and a fragment
+    // must lie inside the message it claims to belong to.
+    if packets_in_msg == 0 || packets_in_msg > MAX_PACKETS_IN_MSG {
         state.state = UdpState::Disconnected;
         return DataPacketOutcome::ProtocolViolation;
     }
 
-    // Never buffer further ahead of the gap than one full message could span.
-    if seq_this > state.in_seq_handled.saturating_add(MAX_PACKETS_IN_MSG) {
-        state.state = UdpState::Disconnected;
-        return DataPacketOutcome::ProtocolViolation;
-    }
-
+    // Stale duplicates are harmless; ignore them before the span checks.
     if seq_this <= state.in_seq_handled {
         return DataPacketOutcome::Ignored;
+    }
+
+    let Some(msg_end_seq) = msg_start_seq.checked_add(packets_in_msg - 1) else {
+        state.state = UdpState::Disconnected;
+        return DataPacketOutcome::ProtocolViolation;
+    };
+
+    // Never buffer further ahead of the gap than one full message could span.
+    if msg_start_seq <= state.in_seq_handled
+        || msg_end_seq > state.in_seq_handled.saturating_add(MAX_PACKETS_IN_MSG)
+        || seq_this < msg_start_seq
+        || seq_this > msg_end_seq
+    {
+        state.state = UdpState::Disconnected;
+        return DataPacketOutcome::ProtocolViolation;
     }
 
     if state.in_packets.contains_key(&seq_this) {
         return DataPacketOutcome::Ignored;
     }
 
-    if state.in_packets.len() >= MAX_INBOUND_BUFFERED_PACKETS {
+    // Refuse new fragments once any aggregate budget is spent. The connection
+    // is unusable after a violation, so the buffer is released on reconnect.
+    let new_message = !state.in_messages.contains_key(&msg_start_seq);
+    if new_message && state.in_messages.len() >= MAX_INBOUND_INCOMPLETE_MESSAGES {
         state.state = UdpState::Disconnected;
         return DataPacketOutcome::ProtocolViolation;
     }
 
+    let payload_len = packet.payload().len();
+    if state.in_packets.len() >= MAX_INBOUND_BUFFERED_PACKETS
+        || state
+            .in_packets_bytes
+            .checked_add(payload_len)
+            .is_none_or(|total| total > MAX_INBOUND_BUFFERED_BYTES)
+    {
+        state.state = UdpState::Disconnected;
+        return DataPacketOutcome::ProtocolViolation;
+    }
+
+    state.in_packets_bytes += payload_len;
+    *state.in_messages.entry(msg_start_seq).or_insert(0) += 1;
     state.in_packets.insert(seq_this, packet);
     DataPacketOutcome::Buffered
 }
@@ -628,41 +685,66 @@ async fn dispatch_message(
     events: &ConnectionEventSenders,
     end_point: &SocketAddr,
 ) -> bool {
-    let num_packets = {
-        let state = shared.state.lock().await;
-        ready_message_parts(&state)
-    };
-
-    if num_packets == 0 {
-        return false;
-    }
-
     let payload = {
         let mut state = shared.state.lock().await;
-        let capacity = state
-            .in_packets
-            .values()
-            .map(|packet| packet.payload().len())
-            .sum();
-        let mut payload = Vec::with_capacity(capacity);
-
-        for _ in 0..num_packets {
-            state.in_seq_handled = state.in_seq_handled.saturating_add(1);
-            let seq = state.in_seq_handled;
-            if let Some(packet) = state.in_packets.remove(&seq) {
-                payload.extend_from_slice(packet.payload());
-            }
-        }
-
-        payload
+        take_ready_message(&mut state)
     };
 
-    events.emit_net_msg_received(NetMsgEventArgs {
-        data: payload,
-        end_point: *end_point,
-    });
+    let Some(payload) = payload else {
+        return false;
+    };
+
+    events
+        .emit_net_msg_received(NetMsgEventArgs {
+            data: payload,
+            end_point: *end_point,
+        })
+        .await;
 
     true
+}
+
+/// Removes the next complete message from the reassembly buffer and returns
+/// its payload, releasing its bytes and message entry from the budget.
+fn take_ready_message(state: &mut UdpStateData) -> Option<Vec<u8>> {
+    let num_packets = ready_message_parts(state);
+    if num_packets == 0 {
+        return None;
+    }
+
+    // Size the output for this message only, not for everything buffered.
+    let start = state.in_seq_handled.saturating_add(1);
+    let mut capacity = 0usize;
+    for index in 0..num_packets {
+        if let Some(seq) = start.checked_add(index) {
+            if let Some(packet) = state.in_packets.get(&seq) {
+                capacity = capacity.saturating_add(packet.payload().len());
+            }
+        }
+    }
+    capacity = capacity.min(MAX_INBOUND_BUFFERED_BYTES);
+
+    let mut payload = Vec::with_capacity(capacity);
+    for _ in 0..num_packets {
+        state.in_seq_handled = state.in_seq_handled.saturating_add(1);
+        let seq = state.in_seq_handled;
+        if let Some(packet) = state.in_packets.remove(&seq) {
+            let payload_len = packet.payload().len();
+            state.in_packets_bytes = state.in_packets_bytes.saturating_sub(payload_len);
+
+            let msg_start_seq = packet.header.msg_start_seq;
+            if let Some(count) = state.in_messages.get_mut(&msg_start_seq) {
+                *count = count.saturating_sub(1);
+            }
+            if state.in_messages.get(&msg_start_seq) == Some(&0) {
+                state.in_messages.remove(&msg_start_seq);
+            }
+
+            payload.extend_from_slice(packet.payload());
+        }
+    }
+
+    Some(payload)
 }
 
 fn ready_message_parts(state: &UdpStateData) -> u32 {
@@ -790,9 +872,14 @@ mod tests {
     use super::*;
 
     fn data_packet(seq_this: u32, packets_in_msg: u32) -> UdpPacket {
+        data_packet_from(seq_this, seq_this, packets_in_msg)
+    }
+
+    fn data_packet_from(msg_start_seq: u32, seq_this: u32, packets_in_msg: u32) -> UdpPacket {
         let mut packet = UdpPacket::new(EUdpPacketType::Data);
         packet.header.seq_this = seq_this;
         packet.header.packets_in_msg = packets_in_msg;
+        packet.header.msg_start_seq = msg_start_seq;
         packet
     }
 
@@ -846,7 +933,7 @@ mod tests {
         for seq in 1..=MAX_PACKETS_IN_MSG {
             assert_eq!(
                 DataPacketOutcome::Buffered,
-                apply_data_packet(&mut state, data_packet(seq, MAX_PACKETS_IN_MSG))
+                apply_data_packet(&mut state, data_packet_from(1, seq, MAX_PACKETS_IN_MSG))
             );
         }
 
@@ -859,7 +946,7 @@ mod tests {
         for seq in 1..=3 {
             assert_eq!(
                 DataPacketOutcome::Buffered,
-                apply_data_packet(&mut state, data_packet(seq, 3))
+                apply_data_packet(&mut state, data_packet_from(1, seq, 3))
             );
         }
 
@@ -883,5 +970,149 @@ mod tests {
         state.in_packets.insert(u32::MAX, data_packet(u32::MAX, 2));
 
         assert_eq!(0, ready_message_parts(&state));
+    }
+
+    #[test]
+    fn a_flood_of_incomplete_messages_is_bounded() {
+        let mut state = connected_state();
+
+        // Each message claims two fragments but only its first arrives, so
+        // none can be dispatched and all of them stay buffered.
+        let mut start = 1u32;
+        for _ in 0..1_000 {
+            let outcome = apply_data_packet(&mut state, data_packet_from(start, start, 2));
+            if outcome == DataPacketOutcome::ProtocolViolation {
+                break;
+            }
+            assert_eq!(DataPacketOutcome::Buffered, outcome);
+            assert!(state.in_messages.len() <= MAX_INBOUND_INCOMPLETE_MESSAGES);
+            assert!(state.in_packets.len() <= MAX_INBOUND_BUFFERED_PACKETS);
+            assert!(state.in_packets_bytes <= MAX_INBOUND_BUFFERED_BYTES);
+            start += 2;
+        }
+
+        assert_eq!(UdpState::Disconnected, state.state);
+        assert_eq!(MAX_INBOUND_INCOMPLETE_MESSAGES, state.in_messages.len());
+    }
+
+    #[test]
+    fn a_full_size_message_stays_within_the_byte_budget_and_releases_it() {
+        let mut state = connected_state();
+
+        for seq in 1..=MAX_PACKETS_IN_MSG {
+            let mut packet = UdpPacket::with_payload_slice(
+                EUdpPacketType::Data,
+                &[0xABu8; MAX_PAYLOAD],
+                0,
+                MAX_PAYLOAD,
+            )
+            .unwrap();
+            packet.header.seq_this = seq;
+            packet.header.packets_in_msg = MAX_PACKETS_IN_MSG;
+            packet.header.msg_start_seq = 1;
+            assert_eq!(
+                DataPacketOutcome::Buffered,
+                apply_data_packet(&mut state, packet)
+            );
+            assert!(state.in_packets_bytes <= MAX_INBOUND_BUFFERED_BYTES);
+        }
+
+        let total = MAX_PACKETS_IN_MSG as usize * MAX_PAYLOAD;
+        assert_eq!(total, state.in_packets_bytes);
+        assert_eq!(1, state.in_messages.len());
+
+        let payload = take_ready_message(&mut state).expect("the message is complete");
+        assert_eq!(total, payload.len());
+
+        assert!(state.in_packets.is_empty());
+        assert_eq!(0, state.in_packets_bytes);
+        assert!(state.in_messages.is_empty());
+        assert!(take_ready_message(&mut state).is_none());
+    }
+
+    #[test]
+    fn completing_a_message_releases_its_budget() {
+        let mut state = connected_state();
+
+        let mut first = data_packet_from(1, 1, 2);
+        first.set_payload(vec![1u8; 100]).unwrap();
+        let mut second = data_packet_from(1, 2, 2);
+        second.set_payload(vec![2u8; 200]).unwrap();
+
+        assert_eq!(
+            DataPacketOutcome::Buffered,
+            apply_data_packet(&mut state, first)
+        );
+        assert_eq!(100, state.in_packets_bytes);
+        assert_eq!(Some(&1), state.in_messages.get(&1));
+
+        assert_eq!(
+            DataPacketOutcome::Buffered,
+            apply_data_packet(&mut state, second)
+        );
+        assert_eq!(300, state.in_packets_bytes);
+        assert_eq!(Some(&2), state.in_messages.get(&1));
+
+        let payload = take_ready_message(&mut state).expect("the message is complete");
+        assert_eq!(300, payload.len());
+        assert_eq!(&vec![1u8; 100][..], &payload[..100]);
+        assert_eq!(&vec![2u8; 200][..], &payload[100..]);
+
+        assert!(state.in_packets.is_empty());
+        assert_eq!(0, state.in_packets_bytes);
+        assert!(state.in_messages.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_packet_does_not_consume_budget() {
+        let mut state = connected_state();
+
+        // Seq 3 does not lie inside the message 1..=2 that it claims to be part of.
+        let mut bad = data_packet_from(1, 3, 2);
+        bad.set_payload(vec![0u8; 500]).unwrap();
+
+        assert_eq!(
+            DataPacketOutcome::ProtocolViolation,
+            apply_data_packet(&mut state, bad)
+        );
+        assert_eq!(UdpState::Disconnected, state.state);
+        assert!(state.in_packets.is_empty());
+        assert_eq!(0, state.in_packets_bytes);
+        assert!(state.in_messages.is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_of_an_already_handled_fragment_is_ignored() {
+        let mut state = connected_state();
+        state.in_seq_handled = 7;
+
+        // The last fragment of the previous message arrives again.
+        assert_eq!(
+            DataPacketOutcome::Ignored,
+            apply_data_packet(&mut state, data_packet_from(5, 7, 3))
+        );
+        assert_eq!(UdpState::Connected, state.state);
+        assert!(state.in_packets.is_empty());
+        assert_eq!(0, state.in_packets_bytes);
+    }
+
+    #[test]
+    fn a_packet_outside_its_declared_message_span_is_rejected() {
+        for (start, seq, count) in [
+            (5, 4, 2),
+            (5, 7, 2),
+            (0, 1, 1),
+            (u32::MAX, u32::MAX, 2),
+            (MAX_PACKETS_IN_MSG + 1, MAX_PACKETS_IN_MSG + 1, 1),
+        ] {
+            let mut state = connected_state();
+            assert_eq!(
+                DataPacketOutcome::ProtocolViolation,
+                apply_data_packet(&mut state, data_packet_from(start, seq, count)),
+                "start {start}, seq {seq}, count {count}"
+            );
+            assert!(state.in_packets.is_empty());
+            assert_eq!(UdpState::Disconnected, state.state);
+        }
     }
 }

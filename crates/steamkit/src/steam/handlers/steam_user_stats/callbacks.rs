@@ -18,6 +18,16 @@ use crate::types::global_id::UGCHandle;
 use crate::types::job_id::JobID;
 use crate::types::steam_id::SteamID;
 
+/// The most leaderboard entries a callback copies from one response. A single
+/// leaderboard request covers a bounded rank window, so this is far above any
+/// legitimate reply while keeping the callback copy bounded.
+const MAX_LEADERBOARD_ENTRIES: usize = 1024;
+
+/// The most `i32` detail values kept for one entry and across the whole
+/// callback. Legitimate details are a handful of game-defined integers.
+const MAX_LEADERBOARD_DETAILS_PER_ENTRY: usize = 128;
+const MAX_LEADERBOARD_DETAILS_TOTAL: usize = 16_384;
+
 /// The response to
 /// [`SteamUserStats::get_number_of_current_players`](crate::steam::handlers::steam_user_stats::steam_user_stats::SteamUserStats::get_number_of_current_players).
 #[derive(Clone, Debug)]
@@ -174,14 +184,19 @@ pub struct LeaderboardEntry {
 }
 
 impl LeaderboardEntry {
-    /// Builds the entry from its protobuf form.
-    fn from_entry(entry: &c_msg_client_lbs_get_lb_entries_response::Entry) -> Self {
+    /// Builds the entry from its protobuf form, keeping at most
+    /// `max_details` detail values.
+    fn from_entry(
+        entry: &c_msg_client_lbs_get_lb_entries_response::Entry,
+        max_details: usize,
+    ) -> Self {
         let details = entry
             .details
             .as_deref()
             .map(|bytes| {
                 bytes
                     .chunks_exact(4)
+                    .take(max_details)
                     .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                     .collect()
             })
@@ -227,11 +242,18 @@ impl LeaderboardEntriesCallback {
     pub(crate) fn from_packet(packet_msg: &dyn IPacketMsg) -> SteamResult<Self> {
         let msg = ClientMsgProtobuf::<CMsgClientLbsGetLbEntriesResponse>::from_packet(packet_msg)?;
 
+        let mut remaining_details = MAX_LEADERBOARD_DETAILS_TOTAL;
         let entries = msg
             .body
             .entries
             .iter()
-            .map(LeaderboardEntry::from_entry)
+            .take(MAX_LEADERBOARD_ENTRIES)
+            .map(|entry| {
+                let max_details = MAX_LEADERBOARD_DETAILS_PER_ENTRY.min(remaining_details);
+                let bounded = LeaderboardEntry::from_entry(entry, max_details);
+                remaining_details -= bounded.details.len();
+                bounded
+            })
             .collect();
 
         Ok(Self {
@@ -274,5 +296,104 @@ impl CallbackMsg for LeaderboardEntriesCallback {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::client_msg::IClientMsg;
+    use crate::base::generated::steam_language::EMsg;
+    use crate::base::packet_base::PacketClientMsgProtobuf;
+
+    fn proto_packet(
+        e_msg: EMsg,
+        body: CMsgClientLbsGetLbEntriesResponse,
+    ) -> PacketClientMsgProtobuf {
+        let mut message = ClientMsgProtobuf::<CMsgClientLbsGetLbEntriesResponse>::new(e_msg);
+        message.set_body(body);
+        PacketClientMsgProtobuf::new(e_msg, message.serialize())
+            .expect("the crafted message serializes to a valid packet")
+    }
+
+    fn entry(
+        steam_id: u64,
+        rank: i32,
+        score: i32,
+        details: Option<Vec<u8>>,
+    ) -> c_msg_client_lbs_get_lb_entries_response::Entry {
+        c_msg_client_lbs_get_lb_entries_response::Entry {
+            steam_id_user: Some(steam_id),
+            global_rank: Some(rank),
+            score: Some(score),
+            details,
+            ugc_id: Some(0),
+        }
+    }
+
+    #[test]
+    fn leaderboard_entries_are_truncated_with_bounded_details() {
+        let oversized_details = vec![0x7F; (MAX_LEADERBOARD_DETAILS_PER_ENTRY + 10) * 4];
+        let entries = (0..(MAX_LEADERBOARD_ENTRIES as u64 + 5))
+            .map(|index| entry(index, index as i32, 1, Some(oversized_details.clone())))
+            .collect();
+        let body = CMsgClientLbsGetLbEntriesResponse {
+            eresult: Some(1),
+            leaderboard_entry_count: Some(5000),
+            entries,
+        };
+        let packet = proto_packet(EMsg::ClientLBSGetLBEntriesResponse, body);
+
+        let callback =
+            LeaderboardEntriesCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert_eq!(5000, callback.entry_count());
+        assert_eq!(MAX_LEADERBOARD_ENTRIES, callback.entries().len());
+        assert_eq!(
+            MAX_LEADERBOARD_DETAILS_PER_ENTRY,
+            callback.entries()[0].details().len()
+        );
+        let total: usize = callback
+            .entries()
+            .iter()
+            .map(|entry| entry.details().len())
+            .sum();
+        assert_eq!(MAX_LEADERBOARD_DETAILS_TOTAL, total);
+        assert!(callback
+            .entries()
+            .iter()
+            .all(|entry| entry.details().len() <= MAX_LEADERBOARD_DETAILS_PER_ENTRY));
+        assert!(callback.entries()
+            [MAX_LEADERBOARD_DETAILS_TOTAL / MAX_LEADERBOARD_DETAILS_PER_ENTRY]
+            .details()
+            .is_empty());
+        assert!(callback.entries()[MAX_LEADERBOARD_ENTRIES - 1]
+            .details()
+            .is_empty());
+    }
+
+    #[test]
+    fn normal_leaderboard_entries_are_unchanged() {
+        let details: Vec<u8> = [7i32, -3]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let body = CMsgClientLbsGetLbEntriesResponse {
+            eresult: Some(1),
+            leaderboard_entry_count: Some(1),
+            entries: vec![entry(76561198000000000, 5, 100, Some(details))],
+        };
+        let packet = proto_packet(EMsg::ClientLBSGetLBEntriesResponse, body);
+
+        let callback =
+            LeaderboardEntriesCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(1, callback.entries().len());
+        let first = &callback.entries()[0];
+        assert_eq!(76561198000000000, first.steam_id().convert_to_u64());
+        assert_eq!(5, first.global_rank());
+        assert_eq!(100, first.score());
+        assert_eq!([7, -3].as_slice(), first.details());
     }
 }

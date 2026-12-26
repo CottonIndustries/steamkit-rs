@@ -296,7 +296,7 @@ pub(crate) fn tcp_udp_protocol_types() -> ProtocolTypes {
 }
 
 /// The longest host name a DNS name can have.
-const MAX_HOST_LENGTH: usize = 255;
+pub(crate) const MAX_HOST_LENGTH: usize = 255;
 
 /// Whether `host` is a bare host name or IP literal that can be safely placed
 /// in the authority of a URI.

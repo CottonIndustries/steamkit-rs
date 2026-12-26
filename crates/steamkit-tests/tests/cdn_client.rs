@@ -104,6 +104,75 @@ async fn throws_when_no_chunk_id_is_set() {
     }
 }
 
+#[test]
+fn build_command_keeps_the_token_on_the_validated_host() {
+    let server = Server::from_dns_end_point("cdn.example.com", 443);
+
+    let url = Client::build_command(
+        &server,
+        "depot/440/chunk/abcd",
+        Some("cdn_authtoken=secret"),
+        None,
+    )
+    .expect("a valid host is accepted");
+
+    assert_eq!(url.scheme(), "https");
+    assert_eq!(url.host_str(), Some("cdn.example.com"));
+    assert_eq!(url.path(), "/depot/440/chunk/abcd");
+    assert_eq!(url.query(), Some("cdn_authtoken=secret"));
+    assert_eq!(url.username(), "");
+    assert_eq!(url.password(), None);
+}
+
+#[test]
+fn build_command_accepts_an_ipv6_literal_host() {
+    let server = Server::from_dns_end_point("[::1]", 80);
+
+    let url = Client::build_command(&server, "depot/1/chunk/ab", None, None)
+        .expect("an IPv6 literal is valid");
+
+    assert_eq!(url.host_str(), Some("[::1]"));
+    assert_eq!(url.path(), "/depot/1/chunk/ab");
+}
+
+#[test]
+fn build_command_rejects_hostile_hosts() {
+    for host in [
+        "evil.example/path",
+        "user@evil.example",
+        "cdn.steamcontent.com@evil.example",
+        "http://evil.example",
+        "https://evil.example",
+        "evil.example\\@attacker.example",
+        "evil.example\\path",
+        "evil.example:443",
+        "evil.example?x=1",
+        "evil.example#frag",
+        "evil.example ",
+        " evil.example",
+        "evil.example\r\nX-Injected: 1",
+        "",
+        "[::1]x",
+    ] {
+        let server = Server::from_dns_end_point(host, 80);
+
+        let result = Client::build_command(
+            &server,
+            "depot/1/chunk/ab",
+            Some("cdn_authtoken=secret"),
+            None,
+        );
+
+        match result {
+            Err(SteamError::InvalidArgument(_)) => {}
+            other => panic!(
+                "expected host {host:?} to be rejected, got: {:?}",
+                other.map(|url| url.to_string())
+            ),
+        }
+    }
+}
+
 #[tokio::test]
 async fn throws_when_destination_buffer_smaller() {
     let steam_client = common::connected_steam_client();

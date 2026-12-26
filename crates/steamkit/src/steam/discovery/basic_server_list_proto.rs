@@ -18,7 +18,7 @@
 use crate::error::SteamError;
 use crate::networking::steam3::protocol_type::ProtocolTypes;
 
-use super::server_record::{is_valid_host, tcp_udp_protocol_types, ServerRecord};
+use super::server_record::{is_valid_host, tcp_udp_protocol_types, ServerRecord, MAX_HOST_LENGTH};
 
 /// One cached server list entry.
 #[derive(Clone, Debug, Default)]
@@ -68,8 +68,10 @@ impl BasicServerListProto {
 
     /// Converts back to a server record, resolving a DNS address.
     ///
-    /// The address comes from an untrusted cache file, so it is validated
-    /// before it can reach the WebSocket URI builder.
+    /// The address and protocol mask come from an untrusted cache file, so
+    /// both are validated before they can reach the connection code: the host
+    /// before it can reach the WebSocket URI builder, and the mask against the
+    /// transports this client actually understands.
     pub(crate) async fn to_server_record(&self) -> Result<ServerRecord, SteamError> {
         if !is_valid_host(&self.address) {
             return Err(SteamError::InvalidArgument(format!(
@@ -78,10 +80,25 @@ impl BasicServerListProto {
             )));
         }
 
+        let protocols = self.protocols();
+
+        if protocols.raw() & !ProtocolTypes::ALL.raw() != 0 {
+            return Err(SteamError::InvalidArgument(format!(
+                "Server list entry has unsupported protocol bits: {:#x}",
+                protocols.raw()
+            )));
+        }
+
+        if protocols == ProtocolTypes::NONE {
+            return Err(SteamError::InvalidArgument(
+                "Server list entry has no protocol types set".to_string(),
+            ));
+        }
+
         Ok(ServerRecord::create_server(
             &self.address,
             self.port,
-            self.protocols(),
+            protocols,
         ))
     }
 
@@ -122,8 +139,13 @@ impl BasicServerListProto {
 
             match (field, wire_type) {
                 (1, WireType::LengthDelimited) => {
-                    let length = cursor.read_varint()? as usize;
-                    let bytes = cursor.read_bytes(length)?;
+                    let length = cursor.read_varint()?;
+                    if length > MAX_HOST_LENGTH as u64 {
+                        return Err(SteamError::Malformed(format!(
+                            "Server address is too long: {length} bytes"
+                        )));
+                    }
+                    let bytes = cursor.read_bytes(length as usize)?;
                     result.address = String::from_utf8(bytes.to_vec()).map_err(|error| {
                         SteamError::Malformed(format!("Invalid UTF-8 in server address: {error}"))
                     })?;
@@ -251,9 +273,10 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn read_bytes(&mut self, length: usize) -> Result<&'a [u8], SteamError> {
-        let end = self.position.checked_add(length).ok_or_else(|| {
-            SteamError::Malformed("Protobuf length overflow".to_string())
-        })?;
+        let end = self
+            .position
+            .checked_add(length)
+            .ok_or_else(|| SteamError::Malformed("Protobuf length overflow".to_string()))?;
 
         if end > self.data.len() {
             return Err(SteamError::Malformed(

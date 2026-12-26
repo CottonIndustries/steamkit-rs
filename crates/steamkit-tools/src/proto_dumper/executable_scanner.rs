@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use crate::proto_dumper::util::is_safe_output_name;
 use crate::proto_error::{ProtoError, ProtoResult};
 
 /// The byte that marks the start of a length delimited protobuf field.
@@ -52,7 +53,8 @@ where
             continue;
         }
 
-        let proto_name = decode_ascii(&data[index + marker_length..index + marker_length + expected_length]);
+        let proto_name =
+            decode_ascii(&data[index + marker_length..index + marker_length + expected_length]);
 
         if !proto_name.to_ascii_lowercase().ends_with(".proto") {
             index += 1;
@@ -89,17 +91,13 @@ where
 fn decode_ascii(bytes: &[u8]) -> String {
     bytes
         .iter()
-        .map(|byte| {
-            if *byte < 0x80 {
-                *byte as char
-            } else {
-                '?'
-            }
-        })
+        .map(|byte| if *byte < 0x80 { *byte as char } else { '?' })
         .collect()
 }
 
-/// True when the name matches the `^[a-zA-Z_0-9\\/.-]+\.proto$` pattern.
+/// True when the name is a safe relative path with a non-empty `.proto` file
+/// name. Absolute paths, drive prefixes, `.`/`..` components, control
+/// characters and Windows device names are rejected.
 fn is_valid_proto_name(name: &str) -> bool {
     let Some(prefix) = name.strip_suffix(".proto") else {
         return false;
@@ -109,12 +107,54 @@ fn is_valid_proto_name(name: &str) -> bool {
         return false;
     }
 
-    prefix.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric()
-            || byte == b'_'
-            || byte == b'/'
-            || byte == b'\\'
-            || byte == b'.'
-            || byte == b'-'
-    })
+    is_safe_output_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(name: &str) -> Vec<u8> {
+        let mut data = vec![MARKER_START, name.len() as u8];
+        data.extend_from_slice(name.as_bytes());
+        data.extend_from_slice(&[0x08, 0x01]);
+        data
+    }
+
+    fn scan_names(name: &str) -> Vec<String> {
+        let mut seen = Vec::new();
+        scan_file(&candidate(name), |found, buffer| {
+            seen.push(found.to_owned());
+            Some(buffer.len())
+        })
+        .expect("scan");
+        seen
+    }
+
+    #[test]
+    fn scan_file_rejects_traversal_names() {
+        for name in [
+            "../../evil.proto",
+            "a/../../evil.proto",
+            "a/../b.proto",
+            "/etc/evil.proto",
+            "\\evil.proto",
+            "C:\\evil.proto",
+            "CON.proto",
+            "evil.proto.",
+            "evil\0.proto",
+        ] {
+            assert!(scan_names(name).is_empty(), "{name:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn scan_file_accepts_normal_names() {
+        for name in [
+            "steammessages_base.proto",
+            "steamclient/steammessages_clientserver.proto",
+        ] {
+            assert_eq!(scan_names(name), vec![name.to_owned()]);
+        }
+    }
 }

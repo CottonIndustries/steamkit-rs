@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use crate::csimpledetour::{FnSlot, SimpleDetour};
 use crate::csimplescan::SimpleScan;
 use crate::logger::{logger, NetDirection};
-use crate::steam::net::{e_web_socket_op_code_to_name, CNetPacket, EWebSocketOpCode};
+use crate::steam::net::{e_web_socket_op_code_to_name, readable_len, CNetPacket, EWebSocketOpCode};
 use crate::steamclient::STEAMCLIENT_DLL;
 
 /// The signature of `CWebSocketConnection::BBuildAndAsyncSendFrame`.
@@ -110,6 +110,11 @@ impl Net {
         RECV_PKT_ORIG.store(recv_address, Ordering::Release);
 
         logger().log_console(&format!("CCMInterface::RecvPkt = {:p}\n", recv_address));
+        logger().log_console(&format!(
+            "CNetPacket offsets: m_pubData={:#x} m_cubData={:#x}\n",
+            std::mem::offset_of!(CNetPacket, m_pubData),
+            std::mem::offset_of!(CNetPacket, m_cubData)
+        ));
 
         if build.is_some() {
             let replacement = b_build_and_async_send_frame as *mut c_void;
@@ -169,6 +174,37 @@ pub fn shutdown_net() {
     *guard = None;
 }
 
+/// Validates a host pointer/length pair and records the message if the whole
+/// range is readable.
+///
+/// # Safety
+///
+/// `data` must be null or point at the range described by `len`.
+unsafe fn log_host_payload(direction: NetDirection, data: *const u8, len: u32, hook: &str) {
+    if len == 0 {
+        return;
+    }
+
+    let requested = len as usize;
+    let readable = if data.is_null() {
+        0
+    } else {
+        readable_len(data, requested)
+    };
+
+    if readable != requested {
+        logger().log_console(&format!(
+            "{hook}: refusing to read {len} bytes at {data:p} ({readable} readable)\n"
+        ));
+        return;
+    }
+
+    // SAFETY: `readable_len` verified that the whole range is committed and
+    // readable, and `requested` is at most the host packet cap.
+    let payload = std::slice::from_raw_parts(data, requested);
+    logger().log_net_message(direction, payload);
+}
+
 /// The hooked `CWebSocketConnection::BBuildAndAsyncSendFrame`.
 pub unsafe extern "system" fn b_build_and_async_send_frame(
     web_socket_connection: *mut c_void,
@@ -177,13 +213,7 @@ pub unsafe extern "system" fn b_build_and_async_send_frame(
     len: u32,
 ) -> bool {
     if op_code == EWebSocketOpCode::k_eWebSocketOpCode_Binary {
-        let payload = if data.is_null() {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(data, len as usize)
-        };
-
-        logger().log_net_message(NetDirection::Outgoing, payload);
+        log_host_payload(NetDirection::Outgoing, data, len, "BBuildAndAsyncSendFrame");
     } else {
         logger().log_console(&format!(
             "Sending websocket frame with opcode {} ({}), ignoring\n",
@@ -210,13 +240,7 @@ pub unsafe extern "system" fn recv_pkt(cm_connection: *mut c_void, packet: *mut 
         let data = (*packet).m_pubData;
         let len = (*packet).m_cubData;
 
-        let payload = if data.is_null() {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(data, len as usize)
-        };
-
-        logger().log_net_message(NetDirection::Incoming, payload);
+        log_host_payload(NetDirection::Incoming, data, len, "RecvPkt");
     }
 
     let address = RECV_PKT_ORIG.load(Ordering::Acquire);

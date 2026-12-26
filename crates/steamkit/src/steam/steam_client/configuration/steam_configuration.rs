@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::base::generated::steam_language::{EClientPersonaStateFlag, EUniverse};
 use crate::networking::steam3::protocol_type::ProtocolTypes;
+use crate::steam::cdn::client::cdn_redirect_policy;
 use crate::steam::discovery::smart_cm_server_list::SmartCMServerList;
 
 use super::i_machine_info_provider::IMachineInfoProvider;
@@ -41,11 +42,19 @@ pub fn default_user_agent() -> String {
 
 /// The default HTTP client factory.
 pub fn default_http_client_factory() -> HttpClientFactory {
-    Arc::new(|_purpose: HttpClientPurpose| {
-        reqwest::Client::builder()
-            .user_agent(default_user_agent())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+    Arc::new(|purpose: HttpClientPurpose| {
+        let builder = reqwest::Client::builder().user_agent(default_user_agent());
+
+        let builder = match purpose {
+            // CDN requests carry the CDN auth token in their URL query, so
+            // never echo it in a Referer header and never follow a redirect
+            // off-origin.
+            HttpClientPurpose::CDN => builder.redirect(cdn_redirect_policy()).referer(false),
+            // Every other purpose keeps reqwest's defaults.
+            _ => builder,
+        };
+
+        builder.build().unwrap_or_else(|_| reqwest::Client::new())
     })
 }
 
@@ -136,7 +145,9 @@ impl SteamConfiguration {
     }
 
     /// The server list provider to use.
-    pub fn server_list_provider(&self) -> &Arc<dyn crate::steam::discovery::i_server_list_provider::IServerListProvider> {
+    pub fn server_list_provider(
+        &self,
+    ) -> &Arc<dyn crate::steam::discovery::i_server_list_provider::IServerListProvider> {
         &self.state.server_list_provider
     }
 

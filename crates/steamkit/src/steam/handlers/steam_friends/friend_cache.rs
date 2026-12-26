@@ -8,6 +8,8 @@ use crate::base::generated::steam_language::{
 };
 use crate::types::steam_id::SteamID;
 
+use super::steam_friends::{truncate_str, MAX_PERSONA_NAME_LEN};
+
 /// Cached information about a user account.
 #[derive(Clone, Debug)]
 pub(crate) struct User {
@@ -120,7 +122,13 @@ impl AccountCache {
 
     /// Sets the persona name of the local user.
     pub(crate) fn set_local_user_name(&self, name: String) {
+        let name = truncate_str(&name, MAX_PERSONA_NAME_LEN);
         self.local_user.write().name = Some(name);
+    }
+
+    /// Resets the cached local user.
+    pub(crate) fn clear_local_user(&self) {
+        *self.local_user.write() = User::new(SteamID::new());
     }
 
     /// Sets the SteamID of the local user.

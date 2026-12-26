@@ -36,6 +36,13 @@ const MAGIC: u32 = 0x31305456;
 const MAX_PACKET_SIZE: usize = 16 * 1024 * 1024;
 
 /// A Steam TCP connection.
+///
+/// The ordered event stream from
+/// [`ConnectionEvents::events`](super::i_connection::ConnectionEvents::events)
+/// applies back-pressure: a subscriber that stays subscribed must keep
+/// draining or drop its receiver. A receiver kept alive with a full queue
+/// keeps a producer waiting, including `connect` on a reused connection, which
+/// waits for the stream to have room for `Connected`.
 #[derive(Debug)]
 pub struct TcpConnection {
     events: ConnectionEventSenders,
@@ -100,6 +107,12 @@ impl IConnection for TcpConnection {
         ProtocolTypes::TCP
     }
 
+    /// Connects to the specified endpoint.
+    ///
+    /// Raises `Connected` on the ordered event stream before starting the read
+    /// loop. That waits for the stream to have room, so on a reused connection
+    /// a subscriber left alive with a full queue blocks this call (outside
+    /// `timeout`): keep draining it or drop it before reconnecting.
     async fn connect(&self, end_point: SocketAddr, timeout: Duration) -> Result<(), SteamError> {
         tracing::debug!("Connecting to {end_point}...");
 
@@ -135,7 +148,7 @@ impl IConnection for TcpConnection {
         // read loop on another worker could report that message, or a
         // disconnect, before `Connected`.
         tracing::debug!("Connected to {end_point}");
-        self.events.emit_connected();
+        self.events.emit_connected().await;
 
         let inner = self.inner.clone();
         let events = self.events.clone();
@@ -160,7 +173,8 @@ impl IConnection for TcpConnection {
 
         if !self.inner.disconnect_notified.swap(true, Ordering::SeqCst) {
             self.events
-                .emit_disconnected(DisconnectedEventArgs::new(user_initiated));
+                .emit_disconnected(DisconnectedEventArgs::new(user_initiated))
+                .await;
         }
     }
 
@@ -206,7 +220,7 @@ impl IConnection for TcpConnection {
 }
 
 impl ConnectionEvents for TcpConnection {
-    fn events(&self) -> mpsc::UnboundedReceiver<ConnectionEvent> {
+    fn events(&self) -> mpsc::Receiver<ConnectionEvent> {
         self.events.subscribe_events()
     }
 
@@ -261,14 +275,18 @@ async fn tcp_net_loop(
             break;
         }
 
-        events.emit_net_msg_received(NetMsgEventArgs {
-            data: payload,
-            end_point,
-        });
+        events
+            .emit_net_msg_received(NetMsgEventArgs {
+                data: payload,
+                end_point,
+            })
+            .await;
     }
 
     if !inner.disconnect_notified.swap(true, Ordering::SeqCst) {
-        events.emit_disconnected(DisconnectedEventArgs::new(false));
+        events
+            .emit_disconnected(DisconnectedEventArgs::new(false))
+            .await;
     }
 }
 

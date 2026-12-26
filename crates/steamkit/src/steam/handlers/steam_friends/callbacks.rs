@@ -34,6 +34,11 @@ use crate::types::key_value::KeyValue;
 use crate::types::message_object::MessageObject;
 use crate::types::steam_id::SteamID;
 
+use super::steam_friends::{
+    truncate_str, MAX_AVATAR_HASH_LEN, MAX_FRIENDS_LIST_ENTRIES, MAX_GAME_DATA_BLOB_LEN,
+    MAX_GAME_NAME_LEN, MAX_PERSONA_NAME_LEN,
+};
+
 /// Converts a Unix timestamp to a UTC date time.
 fn date_time_from_unix_time(seconds: u64) -> DateTime<Utc> {
     let secs = i64::try_from(seconds).unwrap_or(i64::MAX);
@@ -273,6 +278,20 @@ impl PersonaStateCallback {
         friend: &c_msg_client_persona_state::Friend,
         status_flags: u32,
     ) -> Self {
+        // The peer controls these strings; the cache copy is truncated in
+        // handle_persona_state, so the announced copy must be bounded too.
+        let bounded = |value: &Option<Vec<u8>>, max: usize| {
+            value
+                .as_ref()
+                .map(|bytes| bytes.iter().take(max).copied().collect::<Vec<u8>>())
+        };
+        let bounded_str = |value: &Option<String>, max: usize| {
+            value
+                .as_deref()
+                .map(|text| truncate_str(text, max))
+                .unwrap_or_default()
+        };
+
         Self {
             job_id: JobID::new(),
             status_flags: client_persona_state_flag_from_bits(status_flags),
@@ -286,7 +305,7 @@ impl PersonaStateCallback {
             state_flags_raw: friend.persona_state_flags.unwrap_or_default(),
             game_app_id: friend.game_played_app_id.unwrap_or_default(),
             game_id: GameID::from_value(friend.gameid.unwrap_or_default()),
-            game_name: friend.game_name.clone().unwrap_or_default(),
+            game_name: bounded_str(&friend.game_name, MAX_GAME_NAME_LEN),
             game_server_ip: ip_address_from_msg(&CMsgIpAddress {
                 ip: Some(c_msg_ip_address::Ip::V4(
                     friend.game_server_ip.unwrap_or_default(),
@@ -296,15 +315,15 @@ impl PersonaStateCallback {
             game_server_port: friend.game_server_port.unwrap_or_default(),
             query_port: friend.query_port.unwrap_or_default(),
             source_steam_id: SteamID::from_id(friend.steamid_source.unwrap_or_default()),
-            game_data_blob: friend.game_data_blob.clone(),
-            name: friend.player_name.clone().unwrap_or_default(),
-            avatar_hash: friend.avatar_hash.clone(),
+            game_data_blob: bounded(&friend.game_data_blob, MAX_GAME_DATA_BLOB_LEN),
+            name: bounded_str(&friend.player_name, MAX_PERSONA_NAME_LEN),
+            avatar_hash: bounded(&friend.avatar_hash, MAX_AVATAR_HASH_LEN),
             last_log_off: date_time_from_unix_time(u64::from(
                 friend.last_logoff.unwrap_or_default(),
             )),
             last_log_on: date_time_from_unix_time(u64::from(friend.last_logon.unwrap_or_default())),
             clan_rank: friend.clan_rank.unwrap_or_default(),
-            clan_tag: friend.clan_tag.clone().unwrap_or_default(),
+            clan_tag: bounded_str(&friend.clan_tag, MAX_PERSONA_NAME_LEN),
             online_session_instances: friend.online_session_instances.unwrap_or_default(),
         }
     }
@@ -663,7 +682,12 @@ impl FriendsListCallback {
         Self {
             job_id: JobID::new(),
             incremental: msg.bincremental.unwrap_or_default(),
-            friend_list: msg.friends.iter().map(Friend::new).collect(),
+            friend_list: msg
+                .friends
+                .iter()
+                .take(MAX_FRIENDS_LIST_ENTRIES)
+                .map(Friend::new)
+                .collect(),
         }
     }
 
@@ -1718,7 +1742,10 @@ impl PersonaChangeCallback {
             job_id,
             result: EResult::from_value(msg.result.unwrap_or_default() as i32)
                 .unwrap_or(EResult::Invalid),
-            name: msg.player_name.clone().unwrap_or_default(),
+            name: truncate_str(
+                msg.player_name.as_deref().unwrap_or_default(),
+                MAX_PERSONA_NAME_LEN,
+            ),
         }
     }
 

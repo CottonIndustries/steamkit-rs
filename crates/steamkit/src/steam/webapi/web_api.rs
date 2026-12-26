@@ -29,6 +29,11 @@ pub const DEFAULT_BASE_ADDRESS: &str = "https://api.steampowered.com/";
 /// The default timeout used for Web API requests.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(100);
 
+/// The largest Web API response body accepted, in bytes. Steam Web API
+/// responses are small; this leaves generous headroom for large directory
+/// responses while keeping a hostile server from exhausting memory.
+const MAX_WEB_API_RESPONSE_SIZE: u64 = 64 * 1024 * 1024;
+
 /// The characters `Uri.EscapeDataString` leaves alone: `A-Z`, `a-z`, `0-9`,
 /// `-`, `_`, `.` and `~`. `percent_encoding` has no constant for exactly this
 /// set.
@@ -193,12 +198,7 @@ impl WebAPI {
         iface: &str,
         api_key: &str,
     ) -> Interface {
-        Interface::new(
-            create_default_http_client(),
-            base_address,
-            iface,
-            api_key,
-        )
+        Interface::new(create_default_http_client(), base_address, iface, api_key)
     }
 
     /// An async interface for calling the given Web API interface.
@@ -217,12 +217,7 @@ impl WebAPI {
         iface: &str,
         api_key: &str,
     ) -> AsyncInterface {
-        AsyncInterface::new(
-            create_default_http_client(),
-            base_address,
-            iface,
-            api_key,
-        )
+        AsyncInterface::new(create_default_http_client(), base_address, iface, api_key)
     }
 }
 
@@ -248,7 +243,12 @@ impl Interface {
         api_key: impl Into<String>,
     ) -> Self {
         Interface {
-            inner: Arc::new(AsyncInterface::new(http_client, base_address, iface, api_key)),
+            inner: Arc::new(AsyncInterface::new(
+                http_client,
+                base_address,
+                iface,
+                api_key,
+            )),
         }
     }
 
@@ -371,14 +371,13 @@ impl AsyncInterface {
     ) -> Result<KeyValue, SteamError> {
         throw_if_unexpected_format(args, "vdf", "args", "call_with_method")?;
 
-        let response = self.call_internal(method, func, version, args, "vdf").await?;
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| map_reqwest_error(error, self.timeout()))?;
+        let response = self
+            .call_internal(method, func, version, args, "vdf")
+            .await?;
+        let body = self.read_response_body(response).await?;
 
         let mut key_value = KeyValue::new();
-        let mut cursor = Cursor::new(body.as_ref());
+        let mut cursor = Cursor::new(body.as_slice());
 
         key_value
             .read_as_text(&mut cursor)
@@ -407,12 +406,9 @@ impl AsyncInterface {
         let response = self
             .call_internal(method, func, version, args, "protobuf_raw")
             .await?;
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| map_reqwest_error(error, self.timeout()))?;
+        let body = self.read_response_body(response).await?;
 
-        T::decode(body.as_ref()).map_err(SteamError::Protobuf)
+        T::decode(body.as_slice()).map_err(SteamError::Protobuf)
     }
 
     /// Calls a Web API function with a protobuf request and parses the protobuf
@@ -463,11 +459,8 @@ impl AsyncInterface {
             .and_then(EResult::from_value)
             .unwrap_or(EResult::Invalid);
 
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| map_reqwest_error(error, self.timeout()))?;
-        let body = TResponse::decode(body.as_ref()).map_err(SteamError::Protobuf)?;
+        let body = self.read_response_body(response).await?;
+        let body = TResponse::decode(body.as_slice()).map_err(SteamError::Protobuf)?;
 
         Ok(WebAPIResponse::new(result, body))
     }
@@ -512,10 +505,9 @@ impl AsyncInterface {
 
         let relative = format!("{}/{func}/v{version}/", self.iface);
 
-        let mut url = self
-            .base_address
-            .join(&relative)
-            .map_err(|error| SteamError::InvalidArgument(format!("Invalid Web API url: {error}")))?;
+        let mut url = self.base_address.join(&relative).map_err(|error| {
+            SteamError::InvalidArgument(format!("Invalid Web API url: {error}"))
+        })?;
 
         let request = if params_go_in_query_string {
             url.set_query(Some(&params));
@@ -550,6 +542,94 @@ impl AsyncInterface {
         }
 
         Ok(response)
+    }
+
+    /// Reads the body of a Web API response, refusing to buffer more than
+    /// `MAX_WEB_API_RESPONSE_SIZE` bytes and enforcing the per-call timeout
+    /// around the body read.
+    async fn read_response_body(&self, response: reqwest::Response) -> Result<Vec<u8>, SteamError> {
+        read_capped_response_body(response, MAX_WEB_API_RESPONSE_SIZE, self.timeout()).await
+    }
+}
+
+/// Rejects a declared response length above `cap` before the body is read.
+fn check_response_length(declared: Option<u64>, cap: u64) -> Result<(), SteamError> {
+    if let Some(length) = declared {
+        if length > cap {
+            return Err(SteamError::Malformed(format!(
+                "Web API response Content-Length {length} exceeds the maximum allowed size of {cap} bytes."
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// A response body buffer that refuses to grow past `cap` bytes.
+struct CappedBody {
+    buffer: Vec<u8>,
+    cap: u64,
+}
+
+impl CappedBody {
+    /// Creates a buffer that holds at most `cap` bytes, reserving at most
+    /// `capacity_hint` bytes (clamped to `cap`).
+    fn new(cap: u64, capacity_hint: Option<u64>) -> Self {
+        let capacity = capacity_hint.unwrap_or(0).min(cap).min(usize::MAX as u64) as usize;
+
+        CappedBody {
+            buffer: Vec::with_capacity(capacity),
+            cap,
+        }
+    }
+
+    /// Appends `chunk`, failing with [`SteamError::Malformed`] if it would
+    /// push the body past the cap.
+    fn push(&mut self, chunk: &[u8]) -> Result<(), SteamError> {
+        let new_len = self.buffer.len().saturating_add(chunk.len());
+
+        if new_len as u64 > self.cap {
+            return Err(SteamError::Malformed(format!(
+                "Web API response body exceeds the maximum allowed size of {} bytes.",
+                self.cap
+            )));
+        }
+
+        self.buffer.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buffer
+    }
+}
+
+/// Reads the whole response body, refusing to buffer more than `cap` bytes
+/// and enforcing `timeout` around the read.
+async fn read_capped_response_body(
+    mut response: reqwest::Response,
+    cap: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, SteamError> {
+    check_response_length(response.content_length(), cap)?;
+
+    let mut body = CappedBody::new(cap, response.content_length());
+
+    match tokio::time::timeout(timeout, async {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| map_reqwest_error(error, timeout))?
+        {
+            body.push(&chunk)?;
+        }
+
+        Ok::<(), SteamError>(())
+    })
+    .await
+    {
+        Ok(result) => result.map(|()| body.into_bytes()),
+        Err(_) => Err(SteamError::Timeout(timeout)),
     }
 }
 
@@ -657,5 +737,136 @@ fn map_reqwest_error(error: reqwest::Error, timeout: Duration) -> SteamError {
         SteamError::Connection(error.to_string())
     } else {
         SteamError::Other(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[test]
+    fn capped_body_accepts_a_body_at_the_cap() {
+        let mut body = CappedBody::new(4, Some(4));
+        body.push(b"ab").expect("within the cap");
+        body.push(b"cd").expect("at the cap");
+        assert_eq!(&body.into_bytes()[..], b"abcd");
+    }
+
+    #[test]
+    fn capped_body_rejects_a_body_past_the_cap() {
+        let mut body = CappedBody::new(4, None);
+        body.push(b"abc").expect("within the cap");
+        let error = body.push(b"de").expect_err("over the cap must fail");
+        assert!(matches!(
+            error,
+            SteamError::Malformed(message) if message.contains("maximum allowed size")
+        ));
+    }
+
+    #[test]
+    fn capped_body_clamps_an_oversized_capacity_hint() {
+        let body = CappedBody::new(4, Some(u64::MAX));
+        assert!(body.into_bytes().is_empty());
+    }
+
+    #[test]
+    fn check_response_length_rejects_a_declared_length_above_the_cap() {
+        assert!(check_response_length(None, 8).is_ok());
+        assert!(check_response_length(Some(8), 8).is_ok());
+        let error = check_response_length(Some(9), 8).expect_err("over the cap must fail");
+        assert!(matches!(
+            error,
+            SteamError::Malformed(message) if message.contains("Content-Length")
+        ));
+    }
+
+    /// Sends one raw HTTP response to a single request and returns the
+    /// response body read through the capped reader with the given `cap`.
+    async fn fetch_with_cap(server_response: String, cap: u64) -> Result<Vec<u8>, SteamError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the test server binds");
+        let address = listener
+            .local_addr()
+            .expect("the test server has an address");
+
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(server_response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("the test client builds");
+        let response = client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .expect("the test server responds");
+
+        let result = read_capped_response_body(response, cap, Duration::from_secs(5)).await;
+        let _ = server.await;
+
+        result
+    }
+
+    #[tokio::test]
+    async fn reads_a_body_within_the_cap() {
+        let body = fetch_with_cap(
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_string(),
+            8,
+        )
+        .await
+        .expect("a body within the cap is read");
+
+        assert_eq!(b"abc", body.as_slice());
+    }
+
+    #[tokio::test]
+    async fn rejects_a_declared_length_above_the_cap_before_reading() {
+        let error = fetch_with_cap(
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n012345678"
+                .to_string(),
+            8,
+        )
+        .await
+        .expect_err("an oversized Content-Length is refused");
+
+        assert!(matches!(
+            error,
+            SteamError::Malformed(message) if message.contains("Content-Length")
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounds_a_chunked_body_without_content_length() {
+        let oversized =
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                         5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
+        let error = fetch_with_cap(oversized.to_string(), 8)
+            .await
+            .expect_err("a chunked body over the cap is refused");
+
+        assert!(matches!(
+            error,
+            SteamError::Malformed(message) if message.contains("maximum allowed size")
+        ));
+
+        let within = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                      3\r\nabc\r\n0\r\n\r\n";
+        let body = fetch_with_cap(within.to_string(), 8)
+            .await
+            .expect("a chunked body within the cap is read");
+
+        assert_eq!(b"abc", body.as_slice());
     }
 }

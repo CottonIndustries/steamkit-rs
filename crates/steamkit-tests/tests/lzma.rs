@@ -226,6 +226,74 @@ fn v_zip_delta_throws_with_wrong_source_chunk() {
     }
 }
 
+/// Writes `declared_size` into the footer of a VZip delta frame.
+fn with_delta_decompressed_size(delta: &[u8], declared_size: i32) -> Vec<u8> {
+    let mut modified = delta.to_vec();
+    let size_offset = modified.len() - 6;
+    modified[size_offset..size_offset + 4].copy_from_slice(&declared_size.to_le_bytes());
+    modified
+}
+
+#[test]
+fn v_zip_delta_rejects_declared_size_above_cap() {
+    const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+
+    let source = create_delta_source(&read_depot_chunk_contents());
+    let target = create_delta_target(&source);
+    let delta = create_v_zip_delta(&source, &target, DEFAULT_DICTIONARY_SIZE);
+
+    for declared in [(MAX_DECOMPRESSED_SIZE as i32) + 1, i32::MAX] {
+        let oversized = with_delta_decompressed_size(&delta, declared);
+
+        match VZipDeltaUtil::decompress(&oversized, &source) {
+            Ok(_) => panic!("a declared size of {declared} must be rejected"),
+            Err(SteamError::Decompression(message)) => {
+                assert!(message.contains("too large"), "got: {message}")
+            }
+            Err(error) => panic!("expected a decompression error, got: {error}"),
+        }
+    }
+}
+
+#[test]
+fn v_zip_delta_rejects_tiny_frame_with_huge_declared_size() {
+    let source = create_delta_source(&read_depot_chunk_contents());
+    let target = create_delta_target(&source);
+    let valid = create_v_zip_delta(&source, &target, DEFAULT_DICTIONARY_SIZE);
+
+    // Header, version, CRC and the five property bytes, but no compressed
+    // stream and a footer declaring ~2 GiB of output: a 22 byte frame.
+    let mut tiny = valid[..12].to_vec();
+    tiny.extend_from_slice(&crc32(&target).to_le_bytes());
+    tiny.extend_from_slice(&i32::MAX.to_le_bytes());
+    tiny.extend_from_slice(&0x767Au16.to_le_bytes());
+    assert_eq!(22, tiny.len());
+
+    match VZipDeltaUtil::decompress(&tiny, &source) {
+        Ok(_) => panic!("a ~2 GiB declared size must be rejected"),
+        Err(SteamError::Decompression(message)) => {
+            assert!(message.contains("too large"), "got: {message}")
+        }
+        Err(error) => panic!("expected a decompression error, got: {error}"),
+    }
+}
+
+#[test]
+fn v_zip_delta_rejects_zero_declared_size() {
+    let source = create_delta_source(&read_depot_chunk_contents());
+    let target = create_delta_target(&source);
+    let delta = create_v_zip_delta(&source, &target, DEFAULT_DICTIONARY_SIZE);
+    let zero = with_delta_decompressed_size(&delta, 0);
+
+    match VZipDeltaUtil::decompress(&zero, &source) {
+        Ok(_) => panic!("a zero declared size must be rejected"),
+        Err(SteamError::Decompression(message)) => {
+            assert!(message.contains("positive"), "got: {message}")
+        }
+        Err(error) => panic!("expected a decompression error, got: {error}"),
+    }
+}
+
 #[test]
 fn lzma_util_decompresses_blob() {
     let contents = read_depot_chunk_contents();
@@ -259,5 +327,88 @@ fn lzma_util_decompresses_blob() {
     let output = output.expect("the blob carries the LZMA header");
 
     // The output is a fresh buffer, so there's no stream position to check.
+    assert_eq!(contents, output);
+}
+
+/// Builds the 12-byte LZMA blob header: magic and the declared lengths.
+fn lzma_blob_header(uncompressed_length: i32, compressed_length: i32) -> Vec<u8> {
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&0x4C5A_4D41u32.to_be_bytes());
+    blob.extend_from_slice(&uncompressed_length.to_le_bytes());
+    blob.extend_from_slice(&compressed_length.to_le_bytes());
+    blob
+}
+
+#[test]
+fn lzma_util_rejects_tiny_blob_with_huge_declared_size() {
+    const MAX_DECOMPRESSED_SIZE: i32 = 64 * 1024 * 1024;
+
+    for (uncompressed, compressed) in [
+        (i32::MAX, 16),
+        (16, i32::MAX),
+        (MAX_DECOMPRESSED_SIZE + 1, 16),
+        (16, MAX_DECOMPRESSED_SIZE + 1),
+    ] {
+        let blob = lzma_blob_header(uncompressed, compressed);
+        assert_eq!(12, blob.len());
+
+        let mut cursor = std::io::Cursor::new(blob);
+        let mut factory = |_capacity: usize| -> Vec<u8> {
+            panic!("an over-cap declared size must be rejected before allocating")
+        };
+
+        match LzmaUtil::try_decompress(&mut cursor, &mut factory) {
+            Ok(_) => panic!("a declared size of {uncompressed}/{compressed} must be rejected"),
+            Err(SteamError::Decompression(message)) => {
+                assert!(message.contains("too large"), "got: {message}")
+            }
+            Err(error) => panic!("expected a decompression error, got: {error}"),
+        }
+    }
+}
+
+#[test]
+fn lzma_util_rejects_non_positive_declared_sizes() {
+    for (uncompressed, compressed, expected) in [
+        (0, 16, "positive"),
+        (-1, 16, "negative"),
+        (16, 0, "positive"),
+        (16, -1, "negative"),
+    ] {
+        let blob = lzma_blob_header(uncompressed, compressed);
+        let mut cursor = std::io::Cursor::new(blob);
+        let mut factory = |_capacity: usize| -> Vec<u8> {
+            panic!("a non-positive declared size must be rejected before allocating")
+        };
+
+        match LzmaUtil::try_decompress(&mut cursor, &mut factory) {
+            Ok(_) => panic!("a declared size of {uncompressed}/{compressed} must be rejected"),
+            Err(SteamError::Decompression(message)) => {
+                assert!(message.contains(expected), "got: {message}")
+            }
+            Err(error) => panic!("expected a decompression error, got: {error}"),
+        }
+    }
+}
+
+#[test]
+fn lzma_util_decompress_decodes_a_valid_stream() {
+    let contents = b"hello lzma hello lzma hello lzma".repeat(64);
+    let mut compressed = Vec::new();
+    let mut encoder = create_encoder(DEFAULT_DICTIONARY_SIZE);
+    encoder
+        .code(contents.clone(), &mut compressed, -1, -1, None)
+        .expect("the contents must be compressed");
+
+    let mut stream = Vec::new();
+    let mut encoder = create_encoder(DEFAULT_DICTIONARY_SIZE);
+    encoder.write_coder_properties(&mut stream);
+    stream.extend_from_slice(&compressed);
+
+    let mut cursor = std::io::Cursor::new(stream);
+    let mut output = Vec::new();
+    LzmaUtil::decompress(&mut cursor, &mut output, compressed.len(), contents.len())
+        .expect("the stream must be decompressed");
+
     assert_eq!(contents, output);
 }

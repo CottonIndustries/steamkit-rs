@@ -17,7 +17,10 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use steamkit::error::SteamError;
 use steamkit::networking::steam3::protocol_type::ProtocolTypes;
+use steamkit::steam::discovery::basic_server_list::BasicServerList;
+use steamkit::steam::discovery::file_storage_server_list_provider::FileStorageServerListProvider;
 use steamkit::steam::discovery::i_server_list_provider::IServerListProvider;
+use steamkit::steam::discovery::memory_server_list_provider::MemoryServerListProvider;
 use steamkit::steam::discovery::server_record::ServerRecord;
 use steamkit::steam::discovery::smart_cm_server_list::{ServerQuality, SmartCMServerList};
 use steamkit::steam::steam_client::configuration::i_steam_configuration_builder::ISteamConfigurationBuilder;
@@ -134,10 +137,9 @@ async fn get_next_server_candidate_only_returns_matching_server_of_type() {
 
     assert!(list.get_next_server_candidate(ProtocolTypes::TCP).is_none());
     assert!(list.get_next_server_candidate(ProtocolTypes::UDP).is_none());
-    assert!(
-        list.get_next_server_candidate(ProtocolTypes::TCP | ProtocolTypes::UDP)
-            .is_none()
-    );
+    assert!(list
+        .get_next_server_candidate(ProtocolTypes::TCP | ProtocolTypes::UDP)
+        .is_none());
 
     let end_point = next_candidate(&list, ProtocolTypes::WEB_SOCKET);
     assert_eq!(record.end_point(), end_point.end_point());
@@ -150,7 +152,9 @@ async fn get_next_server_candidate_only_returns_matching_server_of_type() {
     let record = socket_server([127, 0, 0, 1], 27015);
     replace_list(&list, vec![record.clone()]).await;
 
-    assert!(list.get_next_server_candidate(ProtocolTypes::WEB_SOCKET).is_none());
+    assert!(list
+        .get_next_server_candidate(ProtocolTypes::WEB_SOCKET)
+        .is_none());
 
     let end_point = next_candidate(&list, ProtocolTypes::TCP);
     assert_eq!(record.end_point(), end_point.end_point());
@@ -324,11 +328,7 @@ async fn get_next_server_candidate_mark_iterate_all_candidates() {
 
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        assert!(list.try_mark(
-            &candidate,
-            ProtocolTypes::WEB_SOCKET,
-            ServerQuality::Bad
-        ));
+        assert!(list.try_mark(&candidate, ProtocolTypes::WEB_SOCKET, ServerQuality::Bad));
     }
 
     // We must dequeue all servers as they all get marked bad
@@ -350,10 +350,29 @@ async fn get_next_server_candidate_mark_iterate_all_bad_candidates() {
     let record_c = websocket_server("10.0.0.3", 27030).await;
 
     // Add all candidates and mark them bad
-    replace_list(&list, vec![record_a.clone(), record_b.clone(), record_c.clone()]).await;
-    assert!(try_mark(&list, &record_a, ProtocolTypes::WEB_SOCKET, ServerQuality::Bad));
-    assert!(try_mark(&list, &record_b, ProtocolTypes::WEB_SOCKET, ServerQuality::Bad));
-    assert!(try_mark(&list, &record_c, ProtocolTypes::WEB_SOCKET, ServerQuality::Bad));
+    replace_list(
+        &list,
+        vec![record_a.clone(), record_b.clone(), record_c.clone()],
+    )
+    .await;
+    assert!(try_mark(
+        &list,
+        &record_a,
+        ProtocolTypes::WEB_SOCKET,
+        ServerQuality::Bad
+    ));
+    assert!(try_mark(
+        &list,
+        &record_b,
+        ProtocolTypes::WEB_SOCKET,
+        ServerQuality::Bad
+    ));
+    assert!(try_mark(
+        &list,
+        &record_c,
+        ProtocolTypes::WEB_SOCKET,
+        ServerQuality::Bad
+    ));
 
     let mut candidates_returned: Vec<ServerRecord> = Vec::new();
 
@@ -372,11 +391,7 @@ async fn get_next_server_candidate_mark_iterate_all_bad_candidates() {
 
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        assert!(list.try_mark(
-            &candidate,
-            ProtocolTypes::WEB_SOCKET,
-            ServerQuality::Bad
-        ));
+        assert!(list.try_mark(&candidate, ProtocolTypes::WEB_SOCKET, ServerQuality::Bad));
     }
 
     // We must dequeue all candidates from a bad list
@@ -405,7 +420,12 @@ async fn try_mark_returns_false_if_server_not_in_list() {
     replace_list(&list, vec![record.clone()]).await;
 
     let not_in_list = socket_server([127, 0, 0, 1], 27016);
-    let marked = try_mark(&list, &not_in_list, record.protocol_types(), ServerQuality::Good);
+    let marked = try_mark(
+        &list,
+        &not_in_list,
+        record.protocol_types(),
+        ServerQuality::Good,
+    );
     assert!(!marked);
 }
 
@@ -506,4 +526,96 @@ async fn replace_list_caps_the_number_of_records() {
     replace_list(&list, records).await;
 
     assert_eq!(10_000, list.get_all_end_points().len());
+}
+
+/// A configuration whose provider is fixed and whose directory fetch is off.
+fn configuration_with_provider(
+    provider: Arc<dyn IServerListProvider>,
+    protocol_types: ProtocolTypes,
+) -> SteamConfiguration {
+    SteamConfiguration::create(|builder| {
+        builder
+            .with_directory_fetch(false)
+            .with_protocol_types(protocol_types)
+            .with_server_list_provider(provider);
+    })
+}
+
+#[tokio::test]
+async fn tcp_only_host_name_list_entry_cannot_drop_websocket_when_configured() {
+    let provider: Arc<dyn IServerListProvider> = Arc::new(MemoryServerListProvider::new());
+    let tcp_only = ServerRecord::create_dns_socket_server("ext1-sea1.steamserver.net:27017")
+        .expect("a valid server address");
+    provider
+        .update_server_list(vec![tcp_only.clone()])
+        .await
+        .expect("the provider accepts the list");
+
+    let configuration = configuration_with_provider(
+        Arc::clone(&provider),
+        ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET,
+    );
+    let list = SmartCMServerList::new(configuration.state().clone());
+
+    let candidate = next_candidate(&list, ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET);
+    assert_eq!(tcp_only.end_point(), candidate.end_point());
+    assert_eq!(ProtocolTypes::WEB_SOCKET, candidate.protocol_types());
+
+    let records = list.get_all_end_points();
+    assert_eq!(1, records.len());
+    assert!(
+        records[0].protocol_types().has(ProtocolTypes::WEB_SOCKET),
+        "the stored record must keep the WebSocket bit, got: {:?}",
+        records[0]
+    );
+}
+
+#[tokio::test]
+async fn tcp_only_host_name_list_entry_stays_tcp_when_websocket_is_disabled() {
+    let provider: Arc<dyn IServerListProvider> = Arc::new(MemoryServerListProvider::new());
+    let tcp_only = ServerRecord::create_dns_socket_server("ext1-sea1.steamserver.net:27017")
+        .expect("a valid server address");
+    provider
+        .update_server_list(vec![tcp_only.clone()])
+        .await
+        .expect("the provider accepts the list");
+
+    let configuration = configuration_with_provider(Arc::clone(&provider), ProtocolTypes::TCP);
+    let list = SmartCMServerList::new(configuration.state().clone());
+
+    let candidate = next_candidate(&list, ProtocolTypes::TCP);
+    assert_eq!(tcp_only.end_point(), candidate.end_point());
+    assert_eq!(ProtocolTypes::TCP, candidate.protocol_types());
+    assert!(!candidate.protocol_types().has(ProtocolTypes::WEB_SOCKET));
+
+    let records = list.get_all_end_points();
+    assert_eq!(1, records.len());
+    assert!(!records[0].protocol_types().has(ProtocolTypes::WEB_SOCKET));
+}
+
+#[tokio::test]
+async fn a_planted_cache_file_cannot_downgrade_websocket() {
+    let filename = std::env::temp_dir().join(format!(
+        "steamkit-rs-smartlist-{:016x}.bin",
+        rand::random::<u64>()
+    ));
+    let tcp_only =
+        ServerRecord::create_server("ext1-sea1.steamserver.net", 27017, ProtocolTypes::TCP);
+    std::fs::write(
+        &filename,
+        BasicServerList::from_server_records(&[tcp_only.clone()]).encode(),
+    )
+    .expect("the cache file can be written");
+
+    let provider: Arc<dyn IServerListProvider> =
+        Arc::new(FileStorageServerListProvider::new(&filename));
+    let configuration =
+        configuration_with_provider(provider, ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET);
+    let list = SmartCMServerList::new(configuration.state().clone());
+
+    let candidate = next_candidate(&list, ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET);
+    assert_eq!(tcp_only.end_point(), candidate.end_point());
+    assert_eq!(ProtocolTypes::WEB_SOCKET, candidate.protocol_types());
+
+    let _ = std::fs::remove_file(&filename);
 }

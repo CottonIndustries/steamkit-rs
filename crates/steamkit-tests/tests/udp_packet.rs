@@ -1,11 +1,19 @@
 //! Tests for `networking/steam3/udp_packet.rs`: the 36 byte header of a Steam
 //! UDP datagram, the handshake payloads, and the packet around them.
 
+use std::net::SocketAddr;
+use std::time::Duration;
+
 use steamkit::base::generated::steam_language::EUdpPacketType;
+use steamkit::networking::steam3::i_connection::{
+    ConnectionEvent, ConnectionEvents, IConnection, CONNECTION_EVENT_QUEUE_CAPACITY,
+};
+use steamkit::networking::steam3::udp_connection::UdpConnection;
 use steamkit::networking::steam3::udp_packet::{
     ChallengeData, ConnectData, UdpHeader, UdpPacket, MAX_PAYLOAD,
 };
 use steamkit::SteamError;
+use tokio::net::UdpSocket;
 
 fn sample_header() -> UdpHeader {
     UdpHeader {
@@ -232,4 +240,144 @@ fn connect_data_round_trips() {
     assert_eq!(ChallengeData::CHALLENGE_MASK, ConnectData::CHALLENGE_MASK);
 
     assert!(ConnectData::deserialize(&[1, 2, 3]).is_err());
+}
+
+const SERVER_CONN_ID: u32 = 0x00C0_FFEE;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn server_packet(packet_type: EUdpPacketType, seq_this: u32, payload: Vec<u8>) -> UdpPacket {
+    let mut packet =
+        UdpPacket::with_payload(packet_type, payload).expect("the payload fits one datagram");
+    packet.header.source_conn_id = SERVER_CONN_ID;
+    packet.header.seq_this = seq_this;
+    packet
+}
+
+async fn recv_from_client(socket: &UdpSocket, buffer: &mut [u8]) -> (UdpPacket, SocketAddr) {
+    let (length, from) = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.recv_from(buffer))
+        .await
+        .expect("the client should send a datagram")
+        .expect("receive on the test server socket");
+    (UdpPacket::from_bytes(&buffer[..length]), from)
+}
+
+/// Runs the Steam UDP handshake against a fake server and returns the
+/// connected client, its ordered event stream and the client's address.
+async fn connect_udp_client(
+    server: &UdpSocket,
+) -> (
+    UdpConnection,
+    tokio::sync::mpsc::Receiver<ConnectionEvent>,
+    SocketAddr,
+) {
+    let server_addr = server.local_addr().expect("the fake server address");
+    let client = UdpConnection::new();
+    let mut events = client.events();
+    client
+        .connect(server_addr, HANDSHAKE_TIMEOUT)
+        .await
+        .expect("the UDP client binds a socket");
+
+    let mut buffer = [0u8; 2048];
+
+    // Challenge request -> challenge.
+    let (challenge_req, client_addr) = recv_from_client(server, &mut buffer).await;
+    assert_eq!(
+        EUdpPacketType::ChallengeReq,
+        challenge_req.header.packet_type
+    );
+
+    let challenge = ChallengeData {
+        challenge_value: 0x1234_5678,
+        server_load: 0,
+    };
+    let challenge = server_packet(EUdpPacketType::Challenge, 1, challenge.serialize());
+    server
+        .send_to(&challenge.get_data(), client_addr)
+        .await
+        .expect("send the challenge");
+
+    // Connect -> accept, skipping any datagram acks the client sends.
+    loop {
+        let (packet, _) = recv_from_client(server, &mut buffer).await;
+        if packet.header.packet_type == EUdpPacketType::Connect {
+            break;
+        }
+    }
+
+    let accept = server_packet(EUdpPacketType::Accept, 2, Vec::new());
+    server
+        .send_to(&accept.get_data(), client_addr)
+        .await
+        .expect("send the accept");
+
+    let connected = tokio::time::timeout(HANDSHAKE_TIMEOUT, events.recv())
+        .await
+        .expect("the handshake should finish")
+        .expect("the event stream should stay open");
+    assert_eq!(ConnectionEvent::Connected, connected);
+
+    (client, events, client_addr)
+}
+
+/// A hostile CM that floods complete UDP messages must not grow the ordered
+/// stream without bound: the receive loop stops dispatching once the stream is
+/// full, and resumes delivering every message in order as the consumer drains.
+#[tokio::test]
+async fn a_flood_of_complete_messages_waits_at_the_stream_capacity() {
+    let server = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind the fake server");
+    let (client, mut events, client_addr) = connect_udp_client(&server).await;
+
+    const MESSAGES: u32 = 200;
+    for index in 0..MESSAGES {
+        let seq = 3 + index;
+        let mut packet = server_packet(EUdpPacketType::Data, seq, index.to_le_bytes().to_vec());
+        packet.header.msg_start_seq = seq;
+        packet.header.packets_in_msg = 1;
+        server
+            .send_to(&packet.get_data(), client_addr)
+            .await
+            .expect("send a data datagram");
+    }
+
+    // While the consumer reads nothing, the receive loop must fill the ordered
+    // stream to its capacity and then stop. Waiting for it to reach capacity
+    // (instead of sampling `len()`) keeps the test from passing vacuously on a
+    // slow runner.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while events.len() < CONNECTION_EVENT_QUEUE_CAPACITY {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the flood should fill the ordered stream to its capacity, only {} queued",
+            events.len()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Give the receive loop more time to run; it must stay at capacity and not
+    // dispatch past it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        CONNECTION_EVENT_QUEUE_CAPACITY,
+        events.len(),
+        "the receive loop dispatched past the stream capacity"
+    );
+
+    // Draining releases the receive loop; every message arrives, in order.
+    for expected in 0..MESSAGES {
+        let event = tokio::time::timeout(HANDSHAKE_TIMEOUT, events.recv())
+            .await
+            .expect("back-pressure should release while the stream drains")
+            .expect("the event stream ended early");
+        match event {
+            ConnectionEvent::NetMsgReceived(args) => {
+                assert_eq!(expected.to_le_bytes().to_vec(), args.data);
+            }
+            other => panic!("expected a message, got {other:?}"),
+        }
+    }
+
+    client.disconnect(true).await;
 }

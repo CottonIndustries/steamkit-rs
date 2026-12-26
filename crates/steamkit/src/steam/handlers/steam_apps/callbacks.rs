@@ -36,6 +36,48 @@ use crate::types::key_value::KeyValue;
 /// What an absent `eresult` field defaults to in the Steam protocol.
 const ERESULT_DEFAULT: i32 = 2;
 
+/// The most entries a callback copies from one peer-supplied list. Steam may
+/// send a whole catalog in one response, so this matches the PICS product
+/// budget (and the job manager's result cap); longer lists are truncated, and
+/// the PICS callbacks flag the truncation.
+pub(crate) const MAX_PICS_ENTRIES_PER_RESPONSE: usize =
+    super::steam_apps::MAX_PICS_PRODUCTS_PER_REQUEST;
+
+/// Whether a peer-supplied PICS list is longer than
+/// `MAX_PICS_ENTRIES_PER_RESPONSE` and gets truncated.
+fn pics_list_truncated(len: usize) -> bool {
+    len > MAX_PICS_ENTRIES_PER_RESPONSE
+}
+
+/// Per-product fixed bookkeeping charged by the byte estimate, covering the
+/// `BTreeMap` node and allocator slack around the inline product info.
+const PICS_PRODUCT_ENTRY_OVERHEAD: usize = 64;
+const MAX_LICENSE_LIST_ENTRIES: usize = 4096;
+const MAX_FREE_LICENSE_ENTRIES: usize = 1024;
+
+/// The most game connect tokens a callback carries, and the largest token it
+/// keeps: the same bounds the auth ticket handler applies to its own cache.
+const MAX_GAME_CONNECT_TOKENS: usize = 64;
+const MAX_GAME_CONNECT_TOKEN_LEN: usize = 1024;
+
+/// Protocol-sized limits for fixed binary fields: a depot decryption key is
+/// 32 bytes, an app ownership ticket is a small signed blob and a PICS sha
+/// hash is 20 or 40 bytes.
+const MAX_DEPOT_KEY_LEN: usize = 32;
+const MAX_APP_OWNERSHIP_TICKET_LEN: usize = 1024;
+const MAX_PICS_SHA_LEN: usize = 64;
+
+/// The longest bare `host[:port]` a PICS response may name.
+const MAX_HTTP_HOST_LEN: usize = 256;
+
+/// The longest country code kept on a license.
+const MAX_COUNTRY_CODE_LEN: usize = 32;
+
+/// Copies at most `max` bytes of a peer-supplied field.
+fn copy_bounded(bytes: &[u8], max: usize) -> Vec<u8> {
+    bytes.get(..max).unwrap_or(bytes).to_vec()
+}
+
 /// Converts an optional `eresult` into an [`EResult`].
 fn eresult_from_i32(value: Option<i32>) -> EResult {
     EResult::from_value(value.unwrap_or(ERESULT_DEFAULT)).unwrap_or(EResult::Invalid)
@@ -95,7 +137,12 @@ impl LicenseListCallback {
         let license_list = ClientMsgProtobuf::<CMsgClientLicenseList>::from_packet(packet_msg)?;
         let body = license_list.body();
 
-        let licenses = body.licenses.iter().map(License::from_proto).collect();
+        let licenses = body
+            .licenses
+            .iter()
+            .take(MAX_LICENSE_LIST_ENTRIES)
+            .map(License::from_proto)
+            .collect();
 
         Ok(Self {
             base: CallbackMsgBase::new(),
@@ -177,7 +224,11 @@ impl License {
             license_flags: ELicenseFlags::from_value(license_flags_value as i32)
                 .unwrap_or(ELicenseFlags::None),
             license_flags_value,
-            purchase_country_code: license.purchase_country_code.clone().unwrap_or_default(),
+            purchase_country_code: license
+                .purchase_country_code
+                .as_deref()
+                .map(|code| code.chars().take(MAX_COUNTRY_CODE_LEN).collect())
+                .unwrap_or_default(),
             license_type: ELicenseType::from_value(license.license_type.unwrap_or_default() as i32)
                 .unwrap_or(ELicenseType::NoLicense),
             territory_code: license.territory_code.unwrap_or_default(),
@@ -287,8 +338,18 @@ impl FreeLicenseCallback {
         Ok(Self {
             base: CallbackMsgBase::with_job_id(granted.target_job_id()),
             result: eresult_from_u32(body.eresult),
-            granted_apps: body.granted_appids.clone(),
-            granted_packages: body.granted_packageids.clone(),
+            granted_apps: body
+                .granted_appids
+                .iter()
+                .take(MAX_FREE_LICENSE_ENTRIES)
+                .copied()
+                .collect(),
+            granted_packages: body
+                .granted_packageids
+                .iter()
+                .take(MAX_FREE_LICENSE_ENTRIES)
+                .copied()
+                .collect(),
         })
     }
 
@@ -345,7 +406,10 @@ impl AppOwnershipTicketCallback {
             base: CallbackMsgBase::with_job_id(response.target_job_id()),
             result: eresult_from_u32(body.eresult),
             app_id: body.app_id.unwrap_or_default(),
-            ticket: body.ticket.clone().unwrap_or_default(),
+            ticket: copy_bounded(
+                body.ticket.as_deref().unwrap_or_default(),
+                MAX_APP_OWNERSHIP_TICKET_LEN,
+            ),
         })
     }
 
@@ -403,7 +467,10 @@ impl DepotKeyCallback {
             base: CallbackMsgBase::with_job_id(response.target_job_id()),
             result: eresult_from_i32(body.eresult),
             depot_id: body.depot_id.unwrap_or_default(),
-            depot_key: body.depot_encryption_key.clone().unwrap_or_default(),
+            depot_key: copy_bounded(
+                body.depot_encryption_key.as_deref().unwrap_or_default(),
+                MAX_DEPOT_KEY_LEN,
+            ),
         })
     }
 
@@ -531,7 +598,7 @@ impl GameConnectTokensCallback {
         Ok(Self {
             base: CallbackMsgBase::new(),
             tokens_to_keep: body.max_tokens_to_keep.unwrap_or_default(),
-            tokens: body.tokens.clone(),
+            tokens: bounded_game_connect_tokens(&body.tokens),
         })
     }
 
@@ -544,6 +611,20 @@ impl GameConnectTokensCallback {
     pub fn tokens(&self) -> &[Vec<u8>] {
         &self.tokens
     }
+}
+
+/// Keeps the newest at most [`MAX_GAME_CONNECT_TOKENS`] tokens that are no
+/// larger than [`MAX_GAME_CONNECT_TOKEN_LEN`], dropping oversized ones.
+fn bounded_game_connect_tokens(tokens: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut kept: Vec<Vec<u8>> = tokens
+        .iter()
+        .rev()
+        .filter(|token| token.len() <= MAX_GAME_CONNECT_TOKEN_LEN)
+        .take(MAX_GAME_CONNECT_TOKENS)
+        .cloned()
+        .collect();
+    kept.reverse();
+    kept
 }
 
 impl CallbackMsg for GameConnectTokensCallback {
@@ -627,6 +708,7 @@ pub struct PICSTokensCallback {
     app_tokens_denied: Vec<u32>,
     package_tokens: BTreeMap<u32, u64>,
     app_tokens: BTreeMap<u32, u64>,
+    truncated: bool,
 }
 
 impl PICSTokensCallback {
@@ -635,9 +717,17 @@ impl PICSTokensCallback {
         let response =
             ClientMsgProtobuf::<CMsgClientPicsAccessTokenResponse>::from_packet(packet_msg)?;
         let body = response.body();
+        let truncated = pics_list_truncated(body.package_access_tokens.len())
+            || pics_list_truncated(body.app_access_tokens.len())
+            || pics_list_truncated(body.package_denied_tokens.len())
+            || pics_list_truncated(body.app_denied_tokens.len());
 
         let mut package_tokens = BTreeMap::new();
-        for token in &body.package_access_tokens {
+        for token in body
+            .package_access_tokens
+            .iter()
+            .take(MAX_PICS_ENTRIES_PER_RESPONSE)
+        {
             package_tokens.insert(
                 token.packageid.unwrap_or_default(),
                 token.access_token.unwrap_or_default(),
@@ -645,7 +735,11 @@ impl PICSTokensCallback {
         }
 
         let mut app_tokens = BTreeMap::new();
-        for token in &body.app_access_tokens {
+        for token in body
+            .app_access_tokens
+            .iter()
+            .take(MAX_PICS_ENTRIES_PER_RESPONSE)
+        {
             app_tokens.insert(
                 token.appid.unwrap_or_default(),
                 token.access_token.unwrap_or_default(),
@@ -654,11 +748,28 @@ impl PICSTokensCallback {
 
         Ok(Self {
             base: CallbackMsgBase::with_job_id(response.target_job_id()),
-            package_tokens_denied: body.package_denied_tokens.clone(),
-            app_tokens_denied: body.app_denied_tokens.clone(),
+            package_tokens_denied: body
+                .package_denied_tokens
+                .iter()
+                .take(MAX_PICS_ENTRIES_PER_RESPONSE)
+                .copied()
+                .collect(),
+            app_tokens_denied: body
+                .app_denied_tokens
+                .iter()
+                .take(MAX_PICS_ENTRIES_PER_RESPONSE)
+                .copied()
+                .collect(),
             package_tokens,
             app_tokens,
+            truncated,
         })
+    }
+
+    /// Whether the peer sent more entries than the callback retains; each
+    /// list and map keeps at most `MAX_PICS_ENTRIES_PER_RESPONSE` entries.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
     }
 
     /// The list of denied package tokens.
@@ -710,6 +821,7 @@ pub struct PICSChangesCallback {
     requires_full_package_update: bool,
     package_changes: BTreeMap<u32, PICSChangeData>,
     app_changes: BTreeMap<u32, PICSChangeData>,
+    truncated: bool,
 }
 
 impl PICSChangesCallback {
@@ -718,9 +830,15 @@ impl PICSChangesCallback {
         let response =
             ClientMsgProtobuf::<CMsgClientPicsChangesSinceResponse>::from_packet(packet_msg)?;
         let body = response.body();
+        let truncated = pics_list_truncated(body.package_changes.len())
+            || pics_list_truncated(body.app_changes.len());
 
         let mut package_changes = BTreeMap::new();
-        for change in &body.package_changes {
+        for change in body
+            .package_changes
+            .iter()
+            .take(MAX_PICS_ENTRIES_PER_RESPONSE)
+        {
             package_changes.insert(
                 change.packageid.unwrap_or_default(),
                 PICSChangeData::new(
@@ -732,7 +850,7 @@ impl PICSChangesCallback {
         }
 
         let mut app_changes = BTreeMap::new();
-        for change in &body.app_changes {
+        for change in body.app_changes.iter().take(MAX_PICS_ENTRIES_PER_RESPONSE) {
             app_changes.insert(
                 change.appid.unwrap_or_default(),
                 PICSChangeData::new(
@@ -752,7 +870,14 @@ impl PICSChangesCallback {
             requires_full_package_update: body.force_full_package_update.unwrap_or_default(),
             package_changes,
             app_changes,
+            truncated,
         })
+    }
+
+    /// Whether the peer sent more entries than the callback retains; each map
+    /// keeps at most `MAX_PICS_ENTRIES_PER_RESPONSE` entries.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
     }
 
     /// The change number that was supplied with the request.
@@ -853,6 +978,8 @@ pub struct PICSProductInfoCallback {
     unknown_apps: Vec<u32>,
     apps: BTreeMap<u32, PICSProductInfo>,
     packages: BTreeMap<u32, PICSProductInfo>,
+    retained_bytes: usize,
+    truncated: bool,
 }
 
 impl PICSProductInfoCallback {
@@ -861,13 +988,22 @@ impl PICSProductInfoCallback {
         let response =
             ClientMsgProtobuf::<CMsgClientPicsProductInfoResponse>::from_packet(packet_msg)?;
         let body = response.body();
+        let truncated = pics_list_truncated(body.packages.len())
+            || pics_list_truncated(body.apps.len())
+            || pics_list_truncated(body.unknown_packageids.len())
+            || pics_list_truncated(body.unknown_appids.len());
 
-        let http_host = body.http_host.clone().unwrap_or_default();
+        let http_host = body
+            .http_host
+            .as_deref()
+            .filter(|host| host.len() <= MAX_HTTP_HOST_LEN)
+            .unwrap_or_default()
+            .to_string();
         let http_min_size = body.http_min_size.unwrap_or_default();
         let meta_data_only = body.meta_data_only.unwrap_or_default();
 
         let mut packages = BTreeMap::new();
-        for package in &body.packages {
+        for package in body.packages.iter().take(MAX_PICS_ENTRIES_PER_RESPONSE) {
             packages.insert(
                 package.packageid.unwrap_or_default(),
                 PICSProductInfo::from_package(package, meta_data_only),
@@ -875,22 +1011,61 @@ impl PICSProductInfoCallback {
         }
 
         let mut apps = BTreeMap::new();
-        for app in &body.apps {
+        for app in body.apps.iter().take(MAX_PICS_ENTRIES_PER_RESPONSE) {
             apps.insert(
                 app.appid.unwrap_or_default(),
                 PICSProductInfo::from_app(app, &http_host, http_min_size, meta_data_only),
             );
         }
 
+        let unknown_packages: Vec<u32> = body
+            .unknown_packageids
+            .iter()
+            .take(MAX_PICS_ENTRIES_PER_RESPONSE)
+            .copied()
+            .collect();
+        let unknown_apps: Vec<u32> = body
+            .unknown_appids
+            .iter()
+            .take(MAX_PICS_ENTRIES_PER_RESPONSE)
+            .copied()
+            .collect();
+        let unknown_bytes = unknown_packages
+            .len()
+            .saturating_add(unknown_apps.len())
+            .saturating_mul(std::mem::size_of::<u32>());
+        let retained_bytes = packages
+            .values()
+            .chain(apps.values())
+            .map(PICSProductInfo::retained_bytes)
+            .fold(unknown_bytes, |total, bytes| total.saturating_add(bytes));
+
         Ok(Self {
             base: CallbackMsgBase::with_job_id(response.target_job_id()),
             meta_data_only,
             response_pending: body.response_pending.unwrap_or_default(),
-            unknown_packages: body.unknown_packageids.clone(),
-            unknown_apps: body.unknown_appids.clone(),
+            unknown_packages,
+            unknown_apps,
             apps,
             packages,
+            retained_bytes,
+            truncated,
         })
+    }
+
+    /// Whether the peer sent more entries than the callback retains; each list
+    /// and map keeps at most `MAX_PICS_ENTRIES_PER_RESPONSE` entries. A
+    /// truncated product info response fails the request with
+    /// `SteamError::Malformed`.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// The estimated bytes of decoded product data this callback retains, used
+    /// by the PICS handler to bound what a request accumulates across all of
+    /// its responses.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.retained_bytes
     }
 
     /// Whether this response contains only product metadata.
@@ -963,7 +1138,15 @@ impl PICSProductInfo {
         http_min_size: u32,
         meta_data_only: bool,
     ) -> Self {
-        let sha_hash = app_info.sha.clone();
+        let http_host = if http_host.len() <= MAX_HTTP_HOST_LEN {
+            http_host
+        } else {
+            ""
+        };
+        let sha_hash = app_info
+            .sha
+            .as_deref()
+            .map(|sha| copy_bounded(sha, MAX_PICS_SHA_LEN));
         let buffer = app_info.buffer.as_deref();
 
         if buffer.map_or(true, |bytes| bytes.is_empty())
@@ -1018,12 +1201,27 @@ impl PICSProductInfo {
             id: package_info.packageid.unwrap_or_default(),
             change_number: package_info.change_number.unwrap_or_default(),
             missing_token: package_info.missing_token.unwrap_or_default(),
-            sha_hash: package_info.sha.clone(),
+            sha_hash: package_info
+                .sha
+                .as_deref()
+                .map(|sha| copy_bounded(sha, MAX_PICS_SHA_LEN)),
             key_values,
             only_public: false,
             use_http: false,
             http_host: String::new(),
         }
+    }
+
+    /// Estimates the bytes this product info retains: its inline size, the
+    /// `BTreeMap`/allocator overhead, its heap strings and the decoded
+    /// key-value tree. Counting decoded nodes (not just the wire buffer) keeps
+    /// many tiny entries from undercounting what they actually retain.
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(PICS_PRODUCT_ENTRY_OVERHEAD)
+            .saturating_add(self.sha_hash.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.http_host.len())
+            .saturating_add(key_value_retained_bytes(&self.key_values))
     }
 
     /// The id of the app or package.
@@ -1081,10 +1279,34 @@ impl PICSProductInfo {
     }
 }
 
+/// Estimates the heap bytes the decoded children of `node` retain: each child
+/// slot in a parent's `Vec` (including the inline node header) plus every
+/// node's name and value strings. The root node lives inline in the product
+/// info and is covered by `size_of::<PICSProductInfo>()`. The key-value
+/// readers bound nesting depth, so this recursion is bounded too.
+fn key_value_retained_bytes(node: &KeyValue) -> usize {
+    let mut total = node
+        .name()
+        .map_or(0, str::len)
+        .saturating_add(node.value().map_or(0, str::len))
+        .saturating_add(
+            node.children()
+                .len()
+                .saturating_mul(std::mem::size_of::<KeyValue>()),
+        );
+
+    for child in node.children() {
+        total = total.saturating_add(key_value_retained_bytes(child));
+    }
+
+    total
+}
+
 /// Whether `host` is a bare `host[:port]` (IPv6 literals included): no scheme,
 /// path, user info, query, fragment, whitespace or control characters.
 fn is_valid_http_host(host: &str) -> bool {
     !host.is_empty()
+        && host.len() <= MAX_HTTP_HOST_LEN
         && host.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
         })
@@ -1442,7 +1664,11 @@ impl CheckAppBetaPasswordCallback {
         let body = response.body();
 
         let mut beta_passwords = BTreeMap::new();
-        for password in &body.betapasswords {
+        for password in body
+            .betapasswords
+            .iter()
+            .take(MAX_PICS_ENTRIES_PER_RESPONSE)
+        {
             let Some(name) = password.betaname.as_deref() else {
                 continue;
             };
@@ -1565,6 +1791,13 @@ impl CallbackMsg for PrivateBetaCallback {
 
 #[cfg(test)]
 mod tests {
+    use steamkit_protos::steam::{
+        c_msg_client_pics_access_token_response, c_msg_client_pics_changes_since_response,
+    };
+
+    use crate::base::generated::steam_language::EMsg;
+    use crate::base::packet_base::PacketClientMsgProtobuf;
+
     use super::*;
 
     fn app_info(
@@ -1710,5 +1943,339 @@ mod tests {
             assert!(info.use_http, "host {host:?} must be accepted");
             assert!(info.http_uri().is_some(), "host {host:?} must yield a uri");
         }
+    }
+
+    fn proto_packet<TBody>(e_msg: EMsg, body: TBody) -> PacketClientMsgProtobuf
+    where
+        TBody: prost::Message + Default,
+    {
+        let mut message = ClientMsgProtobuf::<TBody>::new(e_msg);
+        message.set_body(body);
+        PacketClientMsgProtobuf::new(e_msg, message.serialize())
+            .expect("the crafted message serializes to a valid packet")
+    }
+
+    #[test]
+    fn pics_product_info_response_truncates_oversized_lists() {
+        let apps = (0..(MAX_PICS_ENTRIES_PER_RESPONSE as u32 + 5))
+            .map(|id| c_msg_client_pics_product_info_response::AppInfo {
+                appid: Some(id),
+                sha: Some(vec![1]),
+                buffer: Some(vec![0]),
+                size: Some(1),
+                missing_token: Some(false),
+                ..Default::default()
+            })
+            .collect();
+        let packages = (0..(MAX_PICS_ENTRIES_PER_RESPONSE as u32 + 5))
+            .map(|id| c_msg_client_pics_product_info_response::PackageInfo {
+                packageid: Some(id),
+                buffer: Some(vec![2, 0, 0, 0]),
+                missing_token: Some(false),
+                ..Default::default()
+            })
+            .collect();
+        let body = CMsgClientPicsProductInfoResponse {
+            apps,
+            packages,
+            unknown_appids: (0..(MAX_PICS_ENTRIES_PER_RESPONSE as u32 + 5)).collect(),
+            unknown_packageids: (0..(MAX_PICS_ENTRIES_PER_RESPONSE as u32 + 5)).collect(),
+            response_pending: Some(true),
+            meta_data_only: Some(true),
+            http_min_size: Some(1),
+            http_host: Some("h".repeat(MAX_HTTP_HOST_LEN + 1)),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(MAX_PICS_ENTRIES_PER_RESPONSE, callback.apps().len());
+        assert_eq!(MAX_PICS_ENTRIES_PER_RESPONSE, callback.packages().len());
+        assert_eq!(MAX_PICS_ENTRIES_PER_RESPONSE, callback.unknown_apps().len());
+        assert_eq!(
+            MAX_PICS_ENTRIES_PER_RESPONSE,
+            callback.unknown_packages().len()
+        );
+        assert!(callback.response_pending());
+        assert!(callback.is_truncated());
+        assert!(callback
+            .apps()
+            .values()
+            .all(|info| !info.use_http() && info.http_uri().is_none()));
+    }
+
+    #[test]
+    fn pics_product_info_response_keeps_more_than_1024_entries() {
+        let apps = (0..1025u32)
+            .map(|id| c_msg_client_pics_product_info_response::AppInfo {
+                appid: Some(id),
+                sha: Some(vec![1]),
+                buffer: Some(vec![0]),
+                size: Some(1),
+                missing_token: Some(false),
+                ..Default::default()
+            })
+            .collect();
+        let body = CMsgClientPicsProductInfoResponse {
+            apps,
+            response_pending: Some(false),
+            meta_data_only: Some(true),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(1025, callback.apps().len());
+        assert!(!callback.is_truncated());
+    }
+
+    #[test]
+    fn pics_changes_callback_flags_a_truncated_changelist() {
+        let app_changes = (0..=(MAX_PICS_ENTRIES_PER_RESPONSE as u32))
+            .map(
+                |appid| c_msg_client_pics_changes_since_response::AppChange {
+                    appid: Some(appid),
+                    change_number: Some(appid),
+                    needs_token: Some(false),
+                },
+            )
+            .collect();
+        let body = CMsgClientPicsChangesSinceResponse {
+            app_changes,
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSChangesSinceResponse, body);
+
+        let callback = PICSChangesCallback::from_packet(&packet).expect("the changes decode");
+
+        assert!(callback.is_truncated());
+        assert_eq!(MAX_PICS_ENTRIES_PER_RESPONSE, callback.app_changes().len());
+    }
+
+    #[test]
+    fn pics_tokens_callback_flags_truncated_lists() {
+        let app_tokens = (0..=(MAX_PICS_ENTRIES_PER_RESPONSE as u32))
+            .map(|appid| c_msg_client_pics_access_token_response::AppToken {
+                appid: Some(appid),
+                access_token: Some(u64::from(appid)),
+            })
+            .collect();
+        let body = CMsgClientPicsAccessTokenResponse {
+            app_access_tokens: app_tokens,
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSAccessTokenResponse, body);
+
+        let callback = PICSTokensCallback::from_packet(&packet).expect("the tokens decode");
+
+        assert!(callback.is_truncated());
+        assert_eq!(MAX_PICS_ENTRIES_PER_RESPONSE, callback.app_tokens().len());
+    }
+
+    #[test]
+    fn game_connect_tokens_callback_caps_tokens_and_drops_oversized_ones() {
+        let mut tokens: Vec<Vec<u8>> = (0..(MAX_GAME_CONNECT_TOKENS + 10))
+            .map(|index| vec![index as u8; 8])
+            .collect();
+        tokens.insert(0, vec![0xAA; MAX_GAME_CONNECT_TOKEN_LEN + 1]);
+        tokens.push(vec![0xBB; MAX_GAME_CONNECT_TOKEN_LEN + 1]);
+        let body = CMsgClientGameConnectTokens {
+            max_tokens_to_keep: Some(MAX_GAME_CONNECT_TOKENS as u32),
+            tokens,
+        };
+        let packet = proto_packet(EMsg::ClientGameConnectTokens, body);
+
+        let callback =
+            GameConnectTokensCallback::from_packet(&packet).expect("the message decodes");
+
+        assert_eq!(MAX_GAME_CONNECT_TOKENS, callback.tokens().len());
+        assert!(callback
+            .tokens()
+            .iter()
+            .all(|token| token.len() <= MAX_GAME_CONNECT_TOKEN_LEN));
+        assert_eq!(10, callback.tokens()[0][0], "the newest tokens are kept");
+        assert_eq!(
+            (MAX_GAME_CONNECT_TOKENS + 9) as u8,
+            callback.tokens()[MAX_GAME_CONNECT_TOKENS - 1][0]
+        );
+    }
+
+    #[test]
+    fn license_list_callback_truncates_oversized_list_and_country_codes() {
+        let licenses = (0..(MAX_LICENSE_LIST_ENTRIES as u32 + 5))
+            .map(|id| c_msg_client_license_list::License {
+                package_id: Some(id),
+                purchase_country_code: Some("x".repeat(100)),
+                ..Default::default()
+            })
+            .collect();
+        let body = CMsgClientLicenseList {
+            eresult: Some(1),
+            licenses,
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientLicenseList, body);
+
+        let callback = LicenseListCallback::from_packet(&packet).expect("the license list decodes");
+
+        assert_eq!(MAX_LICENSE_LIST_ENTRIES, callback.license_list().len());
+        assert!(callback
+            .license_list()
+            .iter()
+            .all(|license| license.purchase_country_code().len() <= MAX_COUNTRY_CODE_LEN));
+    }
+
+    #[test]
+    fn depot_key_and_ownership_ticket_callbacks_truncate_oversized_blobs() {
+        let depot_body = CMsgClientGetDepotDecryptionKeyResponse {
+            eresult: Some(1),
+            depot_id: Some(7),
+            depot_encryption_key: Some(vec![0x11; 100]),
+        };
+        let depot_packet = proto_packet(EMsg::ClientGetDepotDecryptionKeyResponse, depot_body);
+        let depot = DepotKeyCallback::from_packet(&depot_packet).expect("the depot key decodes");
+        assert_eq!(MAX_DEPOT_KEY_LEN, depot.depot_key().len());
+
+        let ticket_body = CMsgClientGetAppOwnershipTicketResponse {
+            eresult: Some(1),
+            app_id: Some(7),
+            ticket: Some(vec![0x22; MAX_APP_OWNERSHIP_TICKET_LEN + 100]),
+        };
+        let ticket_packet = proto_packet(EMsg::ClientGetAppOwnershipTicketResponse, ticket_body);
+        let ticket =
+            AppOwnershipTicketCallback::from_packet(&ticket_packet).expect("the ticket decodes");
+        assert_eq!(MAX_APP_OWNERSHIP_TICKET_LEN, ticket.ticket().len());
+    }
+
+    #[test]
+    fn pics_product_info_callback_accounts_large_product_buffers() {
+        let small_body = CMsgClientPicsProductInfoResponse {
+            apps: vec![app_info(Some(br#""root" { "key" "value" }"#.to_vec()), 1)],
+            response_pending: Some(false),
+            ..Default::default()
+        };
+        let small_packet = proto_packet(EMsg::ClientPICSProductInfoResponse, small_body);
+        let small =
+            PICSProductInfoCallback::from_packet(&small_packet).expect("the response decodes");
+
+        let large_value = "x".repeat(4096);
+        let large_buffer = format!("\"root\" {{ \"changelist\" \"{large_value}\" }}").into_bytes();
+        let large_body = CMsgClientPicsProductInfoResponse {
+            apps: vec![app_info(Some(large_buffer), 1)],
+            response_pending: Some(false),
+            ..Default::default()
+        };
+        let large_packet = proto_packet(EMsg::ClientPICSProductInfoResponse, large_body);
+        let large =
+            PICSProductInfoCallback::from_packet(&large_packet).expect("the response decodes");
+
+        assert!(small.retained_bytes() >= std::mem::size_of::<PICSProductInfo>());
+        assert!(
+            large.retained_bytes() >= small.retained_bytes() + large_value.len(),
+            "the large changelist must be charged: small={} large={}",
+            small.retained_bytes(),
+            large.retained_bytes()
+        );
+    }
+
+    #[test]
+    fn pics_product_info_callback_accounts_binary_package_buffers() {
+        let mut buffer = vec![1, 0, 0, 0];
+        buffer.extend_from_slice(
+            &hex::decode("00546573744F626A65637400016B65790076616C7565000808")
+                .expect("the fixture is valid hex"),
+        );
+        let body = CMsgClientPicsProductInfoResponse {
+            packages: vec![c_msg_client_pics_product_info_response::PackageInfo {
+                packageid: Some(2),
+                buffer: Some(buffer),
+                missing_token: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+
+        let info = callback
+            .packages()
+            .get(&2)
+            .expect("the package is retained");
+        assert!(!callback.is_truncated());
+        assert!(callback.retained_bytes() >= info.retained_bytes());
+        assert!(info.retained_bytes() > std::mem::size_of::<PICSProductInfo>());
+        assert_eq!(Some("value"), info.key_values().get("key").as_string());
+    }
+
+    #[test]
+    fn pics_product_info_callback_byte_accounting_is_bounded_by_truncation() {
+        let apps = (0..(MAX_PICS_ENTRIES_PER_RESPONSE as u32 + 5))
+            .map(|id| c_msg_client_pics_product_info_response::AppInfo {
+                appid: Some(id),
+                sha: Some(vec![1]),
+                buffer: Some(br#""root" { "key" "value" }"#.to_vec()),
+                size: Some(1),
+                missing_token: Some(false),
+                ..Default::default()
+            })
+            .collect();
+        let body = CMsgClientPicsProductInfoResponse {
+            apps,
+            response_pending: Some(true),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+
+        assert!(callback.is_truncated());
+        let sample = callback
+            .apps()
+            .values()
+            .next()
+            .expect("an entry is retained");
+        let expected = sample
+            .retained_bytes()
+            .saturating_mul(MAX_PICS_ENTRIES_PER_RESPONSE);
+        assert_eq!(
+            expected,
+            callback.retained_bytes(),
+            "only entries the callback retains are charged"
+        );
+    }
+
+    #[test]
+    fn pics_product_info_callback_accounts_unknown_ids() {
+        let body = CMsgClientPicsProductInfoResponse {
+            unknown_appids: vec![1, 2, 3],
+            unknown_packageids: vec![4, 5],
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(5 * std::mem::size_of::<u32>(), callback.retained_bytes());
+    }
+
+    #[test]
+    fn key_value_byte_accounting_charges_nodes_and_strings() {
+        let mut large = KeyValue::new();
+        large.set(
+            "blob",
+            KeyValue::with_name_and_value("blob", "x".repeat(10_000)),
+        );
+
+        let mut many = KeyValue::new();
+        for index in 0..100 {
+            let name = format!("k{index}");
+            many.set(&name, KeyValue::with_name_and_value(name.clone(), "v"));
+        }
+
+        assert!(key_value_retained_bytes(&large) >= 10_000);
+        assert!(
+            key_value_retained_bytes(&many) >= 100 * std::mem::size_of::<KeyValue>(),
+            "every tiny entry must be charged for its node"
+        );
     }
 }

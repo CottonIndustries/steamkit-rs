@@ -17,7 +17,7 @@ use steamkit::steam::steam_client::configuration::i_steam_configuration_builder:
 use steamkit::steam::steam_client::configuration::steam_configuration::SteamConfiguration;
 use steamkit::steam::webapi::steam_configuration_web_api_extensions::get_async_web_api_interface;
 use steamkit::steam::webapi::steam_directory::SteamDirectory;
-use steamkit::steam::webapi::web_api::{web_api_args, AsyncInterface, WebApiValue, WebAPI};
+use steamkit::steam::webapi::web_api::{web_api_args, AsyncInterface, WebAPI, WebApiValue};
 use steamkit_protos::steam::CMsgClientHello;
 
 /// Parses a value from its textual form.
@@ -91,6 +91,12 @@ impl FakeWebApi {
     /// Starts the server, which answers every request with the given status
     /// line and an empty body.
     async fn start(status_line: &'static str) -> FakeWebApi {
+        FakeWebApi::start_with_body(status_line, "").await
+    }
+
+    /// Starts the server, which answers every request with the given status
+    /// line and body.
+    async fn start_with_body(status_line: &'static str, body: &'static str) -> FakeWebApi {
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
             Err(error) => panic!("the fake Web API server must bind, got: {error}"),
@@ -117,8 +123,10 @@ impl FakeWebApi {
                     let request = read_request(&mut socket).await;
                     let _ = sender.send(request);
 
-                    let response =
-                        format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let response = format!(
+                        "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
 
                     let _ = socket.write_all(response.as_bytes()).await;
                     let _ = socket.shutdown().await;
@@ -230,8 +238,6 @@ fn interface_for(server: &FakeWebApi) -> AsyncInterface {
     get_async_web_api_interface(&config, "IFooService")
 }
 
-
-
 #[tokio::test]
 async fn steam_config_web_api_interface() {
     let mut server = FakeWebApi::start("HTTP/1.1 200 OK").await;
@@ -250,7 +256,9 @@ async fn steam_config_web_api_interface() {
 
     let request = server.next_request().await;
 
-    assert!(request.path.starts_with("/TestInterface/PerformFooOperation/v1/"));
+    assert!(request
+        .path
+        .starts_with("/TestInterface/PerformFooOperation/v1/"));
     assert!(
         request.query.contains("key=hello%20world"),
         "the configured API key must be sent, got: {}",
@@ -264,11 +272,11 @@ async fn throws_web_api_request_exception_if_request_unsuccessful() {
     let iface = interface_for(&server);
 
     // A failed request comes back as an error.
-        match iface.call("PerformFooOperation", 1, &[]).await {
-            Ok(_) => panic!("the request must not succeed"),
-            Err(SteamError::WebApi { status: 503, .. }) => {}
-            Err(error) => panic!("the request must fail with a Web API error, got: {error}"),
-        }
+    match iface.call("PerformFooOperation", 1, &[]).await {
+        Ok(_) => panic!("the request must not succeed"),
+        Err(SteamError::WebApi { status: 503, .. }) => {}
+        Err(error) => panic!("the request must fail with a Web API error, got: {error}"),
+    }
 
     let _ = server.next_request().await;
 }
@@ -499,10 +507,7 @@ async fn flattens_list_args_into_indexed_params() {
     let iface = interface_for(&server);
 
     let args = web_api_args([
-        (
-            "ids",
-            WebApiValue::List(vec!["10".into(), "20".into()]),
-        ),
+        ("ids", WebApiValue::List(vec!["10".into(), "20".into()])),
         ("f", "foo".into()),
     ]);
 
@@ -627,8 +632,14 @@ async fn does_not_produce_empty_query_parameter() {
         let request = server.next_request().await;
         let query = format!("?{}", request.query);
 
-        assert!(!query.contains("?&"), "the query must not hold an empty parameter, got: {query}");
-        assert!(!query.contains("&&"), "the query must not hold an empty parameter, got: {query}");
+        assert!(
+            !query.contains("?&"),
+            "the query must not hold an empty parameter, got: {query}"
+        );
+        assert!(
+            !query.contains("&&"),
+            "the query must not hold an empty parameter, got: {query}"
+        );
 
         let values = parse_query(&request.query);
 
@@ -684,4 +695,72 @@ fn web_api_async_has_default_timeout() {
     let interface = WebAPI::get_async_interface("ISteamWhatever", "");
 
     assert_eq!(Duration::from_secs(100), interface.timeout());
+}
+
+/// A Web API VDF response whose only server is labelled `netfilter`.
+const NETFILTER_DIRECTORY_RESPONSE: &str = r#"
+"response"
+{
+    "success"       "1"
+    "serverlist"
+    {
+        "0"
+        {
+            "endpoint"      "ext1-sea1.steamserver.net:27017"
+            "type"          "netfilter"
+        }
+    }
+}
+"#;
+
+#[tokio::test]
+async fn steam_directory_keeps_websocket_on_netfilter_labelled_entries_when_configured() {
+    let mut server =
+        FakeWebApi::start_with_body("HTTP/1.1 200 OK", NETFILTER_DIRECTORY_RESPONSE).await;
+
+    let config = SteamConfiguration::create(|builder| {
+        builder
+            .with_web_api_base_address(parse(&server.base_address()))
+            .with_protocol_types(ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET);
+    });
+
+    let records = SteamDirectory::load(&config)
+        .await
+        .expect("the directory response parses");
+    let _request = server.next_request().await;
+
+    assert_eq!(1, records.len());
+    assert_eq!("ext1-sea1.steamserver.net", records[0].get_host());
+    assert_eq!(27017, records[0].get_port());
+    assert!(
+        records[0].protocol_types().has(ProtocolTypes::WEB_SOCKET),
+        "a netfilter-only directory response must not remove WebSocket, got: {:?}",
+        records[0].protocol_types()
+    );
+}
+
+#[tokio::test]
+async fn steam_directory_netfilter_entries_stay_tcp_udp_when_websocket_is_disabled() {
+    let mut server =
+        FakeWebApi::start_with_body("HTTP/1.1 200 OK", NETFILTER_DIRECTORY_RESPONSE).await;
+
+    let config = SteamConfiguration::create(|builder| {
+        builder
+            .with_web_api_base_address(parse(&server.base_address()))
+            .with_protocol_types(ProtocolTypes::TCP);
+    });
+
+    let records = SteamDirectory::load(&config)
+        .await
+        .expect("the directory response parses");
+    let request = server.next_request().await;
+
+    assert_eq!(1, records.len());
+    assert_eq!(
+        ProtocolTypes::TCP | ProtocolTypes::UDP,
+        records[0].protocol_types()
+    );
+
+    let query = parse_query(&request.query);
+    assert_eq!(Some("netfilter"), lookup(&query, "cmtype"));
 }

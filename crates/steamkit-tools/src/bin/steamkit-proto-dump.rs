@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use steamkit_tools::proto_dumper::executable_scanner::scan_path;
 use steamkit_tools::proto_dumper::protobuf_collector::{CandidateResult, ProtobufCollector};
 use steamkit_tools::proto_dumper::protobuf_dumper::ProtobufDumper;
+use steamkit_tools::proto_dumper::util::{OutputWriteError, OutputWriter};
 use steamkit_tools::proto_gen::{proto_files_in, ProtoSet};
 
 struct Options {
@@ -81,9 +82,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         index += 1;
     }
 
-    let has_dump_candidates = named
-        .iter()
-        .any(|arg| arg.eq_ignore_ascii_case("-dump"));
+    let has_dump_candidates = named.iter().any(|arg| arg.eq_ignore_ascii_case("-dump"));
 
     if protos.is_some() {
         let mut output = None;
@@ -102,10 +101,7 @@ fn parse_args() -> Result<Option<Options>, String> {
 
     if unnamed.is_empty() {
         if named.iter().any(|arg| arg == "-v") {
-            println!(
-                "ProtobufDumper version: {}",
-                env!("CARGO_PKG_VERSION")
-            );
+            println!("ProtobufDumper version: {}", env!("CARGO_PKG_VERSION"));
             return Ok(Some(Options {
                 targets: Vec::new(),
                 output: None,
@@ -176,13 +172,14 @@ fn run(options: &Options) -> Result<(), String> {
     };
 
     let mut collector = ProtobufCollector::new();
+    let mut output_writer = OutputWriter::new(output_dir);
 
     for target in &options.targets {
         println!("Loading binary '{target}'...");
 
         let dump_candidates = options.has_dump_candidates;
-        let output_dir = output_dir.clone();
         let collector_ref = &mut collector;
+        let output_writer_ref = &mut output_writer;
 
         scan_path(Path::new(target), |name, buffer| {
             if collector_ref
@@ -195,8 +192,7 @@ fn run(options: &Options) -> Result<(), String> {
 
             print!("{name}... ");
 
-            let (result, error, bytes_consumed) =
-                collector_ref.try_parse_candidate(buffer);
+            let (result, error, bytes_consumed) = collector_ref.try_parse_candidate(buffer);
 
             match result {
                 CandidateResult::Ok => {
@@ -214,16 +210,7 @@ fn run(options: &Options) -> Result<(), String> {
             }
 
             if dump_candidates {
-                let file_name = output_dir.join(format!("{name}.dump"));
-                match std::fs::create_dir_all(
-                    file_name.parent().unwrap_or_else(|| Path::new(".")),
-                ) {
-                    Ok(()) => match std::fs::write(&file_name, buffer) {
-                        Ok(()) => println!("  ! Dumping to '{}'!", file_name.display()),
-                        Err(error) => println!("Unable to dump: {error}"),
-                    },
-                    Err(error) => println!("Unable to dump: {error}"),
-                }
+                dump_raw_descriptor(output_writer_ref, name, buffer);
             }
 
             Some(bytes_consumed)
@@ -248,22 +235,54 @@ fn run(options: &Options) -> Result<(), String> {
             return;
         }
 
-        let output_file = output_dir.join(name);
-        println!("  ! Outputting proto to '{}'", output_file.display());
-
-        if let Some(parent) = output_file.parent() {
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                println!("Unable to write '{}': {}", output_file.display(), error);
-                return;
-            }
-        }
-
-        if let Err(error) = std::fs::write(&output_file, buffer) {
-            println!("Unable to write '{}': {}", output_file.display(), error);
-        }
+        write_proto_output(&mut output_writer, name, buffer);
     });
 
     Ok(())
+}
+
+/// Writes a raw descriptor dump below the output directory.
+fn dump_raw_descriptor(writer: &mut OutputWriter, name: &str, buffer: &[u8]) {
+    let dump_name = format!("{name}.dump");
+    if writer.resolve(&dump_name).is_none() {
+        println!("Skipping descriptor with unsafe path '{name}'");
+        return;
+    }
+
+    match writer.write(&dump_name, buffer) {
+        Ok(file_name) => println!("  ! Dumping to '{}'!", file_name.display()),
+        Err(OutputWriteError::UnsafeName) => {
+            println!("Skipping descriptor with unsafe path '{name}'")
+        }
+        Err(OutputWriteError::Collision) => println!(
+            "Skipping descriptor '{name}': output path collides with an earlier descriptor"
+        ),
+        Err(OutputWriteError::Io { path, error }) => {
+            println!("Unable to dump '{}': {}", path.display(), error)
+        }
+    }
+}
+
+/// Writes a dumped `.proto` file below the output directory.
+fn write_proto_output(writer: &mut OutputWriter, name: &str, buffer: &str) {
+    let Some(output_file) = writer.resolve(name) else {
+        println!("Skipping descriptor with unsafe path '{name}'");
+        return;
+    };
+    println!("  ! Outputting proto to '{}'", output_file.display());
+
+    match writer.write(name, buffer.as_bytes()) {
+        Ok(_) => {}
+        Err(OutputWriteError::UnsafeName) => {
+            println!("Skipping descriptor with unsafe path '{name}'")
+        }
+        Err(OutputWriteError::Collision) => println!(
+            "Skipping descriptor '{name}': output path collides with an earlier descriptor"
+        ),
+        Err(OutputWriteError::Io { error, .. }) => {
+            println!("Unable to write '{}': {}", output_file.display(), error)
+        }
+    }
 }
 
 /// Dumps the definitions of the `.proto` files of a directory.
@@ -294,6 +313,7 @@ fn dump_proto_directory(options: &Options, directory: &Path) -> Result<(), Strin
     };
 
     let mut dumper = ProtobufDumper::new(set.files.clone());
+    let mut output_writer = OutputWriter::new(output_dir);
 
     if !dumper.analyze() {
         println!(
@@ -310,19 +330,7 @@ fn dump_proto_directory(options: &Options, directory: &Path) -> Result<(), Strin
             return;
         }
 
-        let output_file = output_dir.join(name);
-        println!("  ! Outputting proto to '{}'", output_file.display());
-
-        if let Some(parent) = output_file.parent() {
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                println!("Unable to write '{}': {}", output_file.display(), error);
-                return;
-            }
-        }
-
-        if let Err(error) = std::fs::write(&output_file, buffer) {
-            println!("Unable to write '{}': {}", output_file.display(), error);
-        }
+        write_proto_output(&mut output_writer, name, buffer);
     });
 
     Ok(())

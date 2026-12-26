@@ -86,6 +86,10 @@ struct EnvelopeShared {
     encryption: Mutex<Option<Arc<NetFilterEncryptionWithHMAC>>>,
     debug_network_listener: Option<Arc<dyn DebugNetworkListener>>,
     forwarders_started: AtomicBool,
+    /// `user_initiated` of the latest `disconnect` through this envelope.
+    /// Reported if the inner stream ends without a `Disconnected` event (a
+    /// full inner stream is closed rather than blocking teardown).
+    disconnect_user_initiated: AtomicBool,
 }
 
 /// A connection that runs Steam's channel encryption handshake on top of
@@ -121,6 +125,7 @@ impl EnvelopeEncryptedConnection {
             encryption: Mutex::new(None),
             debug_network_listener,
             forwarders_started: AtomicBool::new(false),
+            disconnect_user_initiated: AtomicBool::new(false),
         });
 
         Self { shared }
@@ -169,12 +174,18 @@ impl IConnection for EnvelopeEncryptedConnection {
     }
 
     async fn connect(&self, end_point: SocketAddr, timeout: Duration) -> Result<(), SteamError> {
+        self.shared
+            .disconnect_user_initiated
+            .store(false, Ordering::SeqCst);
         self.spawn_forwarders();
 
         self.shared.inner.connect(end_point, timeout).await
     }
 
     async fn disconnect(&self, user_initiated: bool) {
+        self.shared
+            .disconnect_user_initiated
+            .store(user_initiated, Ordering::SeqCst);
         self.shared.inner.disconnect(user_initiated).await;
     }
 
@@ -204,7 +215,7 @@ impl IConnection for EnvelopeEncryptedConnection {
 }
 
 impl ConnectionEvents for EnvelopeEncryptedConnection {
-    fn events(&self) -> mpsc::UnboundedReceiver<ConnectionEvent> {
+    fn events(&self) -> mpsc::Receiver<ConnectionEvent> {
         self.shared.events.subscribe_events()
     }
 
@@ -236,7 +247,25 @@ fn spawn_forwarders(shared: Arc<EnvelopeShared>, inner: Arc<dyn Connection>) {
     drop(shared);
 
     tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
+        loop {
+            let Some(event) = events.recv().await else {
+                // The inner stream ended without a `Disconnected` event (it
+                // was closed because it was full, or the event could not be
+                // queued). Treat it as a disconnect so our subscribers are
+                // never left waiting on a dead connection, keeping the
+                // user-initiated flag of the disconnect that was requested.
+                if let Some(shared) = weak.upgrade() {
+                    *lock(&shared.state) = EncryptionState::Disconnected;
+                    *lock(&shared.encryption) = None;
+                    let user_initiated = shared.disconnect_user_initiated.load(Ordering::SeqCst);
+                    shared
+                        .events
+                        .emit_disconnected(DisconnectedEventArgs::new(user_initiated))
+                        .await;
+                }
+                break;
+            };
+
             let Some(shared) = weak.upgrade() else {
                 break;
             };
@@ -253,7 +282,8 @@ fn spawn_forwarders(shared: Arc<EnvelopeShared>, inner: Arc<dyn Connection>) {
                     *lock(&shared.encryption) = None;
                     shared
                         .events
-                        .emit_disconnected(DisconnectedEventArgs::new(args.user_initiated));
+                        .emit_disconnected(DisconnectedEventArgs::new(args.user_initiated))
+                        .await;
                 }
             }
         }
@@ -272,7 +302,10 @@ async fn handle_net_msg_received(shared: &Arc<EnvelopeShared>, args: NetMsgEvent
 
         match encryption.process_incoming(&args.data) {
             Ok(plain_text) => {
-                shared.events.emit_net_msg_received(args.with_data(plain_text));
+                shared
+                    .events
+                    .emit_net_msg_received(args.with_data(plain_text))
+                    .await;
             }
             Err(err) => {
                 tracing::debug!(
@@ -409,7 +442,7 @@ async fn handle_encrypt_result(shared: &Arc<EnvelopeShared>, data: &[u8]) {
 
     if result == EResult::OK && has_encryption {
         *lock(&shared.state) = EncryptionState::Encrypted;
-        shared.events.emit_connected();
+        shared.events.emit_connected().await;
     } else {
         tracing::debug!("EnvelopeEncryptedConnection: Encryption channel setup failed");
         shared.inner.disconnect(false).await;

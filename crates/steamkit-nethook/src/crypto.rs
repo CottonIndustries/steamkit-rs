@@ -13,6 +13,7 @@ use crate::csimpledetour::{FnSlot, SimpleDetour};
 use crate::csimplescan::SimpleScan;
 use crate::logger::{logger, NetDirection};
 use crate::steam::emsg::EMsg;
+use crate::steam::net::readable_len;
 use crate::steam::steamtypes::EServerType;
 use crate::steamclient::STEAMCLIENT_DLL;
 
@@ -193,6 +194,37 @@ pub fn message_name(emsg: EMsg, _server_type: u8) -> Option<&'static str> {
     unsafe { std::ffi::CStr::from_ptr(name) }.to_str().ok()
 }
 
+/// Validates the host's plaintext pointer/length pair before turning it into a
+/// slice for the capture log.
+///
+/// Returns the plaintext slice when the whole range is readable and within the
+/// host packet cap, or the number of readable bytes when it is not.
+///
+/// # Safety
+///
+/// `data` must be null or point into the host's address space. The returned
+/// slice borrows host memory and must not outlive the call that supplied it.
+unsafe fn validated_plaintext<'a>(data: *const u8, len: u32) -> Result<&'a [u8], usize> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+
+    let requested = len as usize;
+    let readable = if data.is_null() {
+        0
+    } else {
+        readable_len(data, requested)
+    };
+
+    if readable != requested {
+        return Err(readable);
+    }
+
+    // SAFETY: `readable_len` verified that the whole range is committed and
+    // readable, and `requested` is at most `MAX_HOST_PACKET_LEN`.
+    Ok(std::slice::from_raw_parts(data, requested))
+}
+
 /// The hooked `CCrypto::SymmetricEncryptChosenIV`.
 pub unsafe extern "C" fn symmetric_encrypt_chosen_iv(
     plaintext_data: *const u8,
@@ -204,13 +236,12 @@ pub unsafe extern "C" fn symmetric_encrypt_chosen_iv(
     key: *const u8,
     key_len: u32,
 ) -> bool {
-    let plaintext = if plaintext_data.is_null() {
-        &[][..]
-    } else {
-        std::slice::from_raw_parts(plaintext_data, plaintext_len as usize)
-    };
-
-    logger().log_net_message(NetDirection::Outgoing, plaintext);
+    match validated_plaintext(plaintext_data, plaintext_len) {
+        Ok(plaintext) => logger().log_net_message(NetDirection::Outgoing, plaintext),
+        Err(readable) => logger().log_console(&format!(
+            "SymmetricEncryptChosenIV: refusing to read {plaintext_len} bytes at {plaintext_data:p} ({readable} readable)\n"
+        )),
+    }
 
     let address = ENCRYPT_ORIG.load(Ordering::Acquire);
     if address.is_null() {
@@ -231,4 +262,58 @@ pub unsafe extern "C" fn symmetric_encrypt_chosen_iv(
         key,
         key_len,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::steam::net::MAX_HOST_PACKET_LEN;
+    use windows::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+        PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+    };
+
+    #[test]
+    fn validated_plaintext_accepts_readable_ranges_and_rejects_bad_lengths() {
+        let data = [1u8, 2, 3, 4];
+
+        // SAFETY: the probes either do not dereference or use the four byte array.
+        unsafe {
+            assert!(validated_plaintext(std::ptr::null(), 0).is_ok());
+            assert!(validated_plaintext(data.as_ptr(), 0).is_ok());
+
+            let plaintext = validated_plaintext(data.as_ptr(), 4).expect("readable array");
+            assert_eq!(data, plaintext);
+
+            assert_eq!(0, validated_plaintext(std::ptr::null(), 4).unwrap_err());
+            assert_eq!(
+                0,
+                validated_plaintext(data.as_ptr(), MAX_HOST_PACKET_LEN + 1).unwrap_err()
+            );
+            assert_eq!(0, validated_plaintext(usize::MAX as *const u8, 1).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn validated_plaintext_stops_at_unreadable_memory() {
+        let page = 4096usize;
+
+        // SAFETY: both pages are allocated and freed in this test, and the second
+        // page is only queried, never read.
+        unsafe {
+            let base = VirtualAlloc(None, page * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!base.is_null());
+
+            let mut old_protect = PAGE_PROTECTION_FLAGS(0);
+            assert!(VirtualProtect(base.add(page), page, PAGE_NOACCESS, &mut old_protect).is_ok());
+
+            assert_eq!(
+                page,
+                validated_plaintext(base as *const u8, (page * 2) as u32).unwrap_err()
+            );
+            assert_eq!(0, validated_plaintext(base.add(page) as *const u8, 1).unwrap_err());
+
+            assert!(VirtualFree(base, 0, MEM_RELEASE).is_ok());
+        }
+    }
 }

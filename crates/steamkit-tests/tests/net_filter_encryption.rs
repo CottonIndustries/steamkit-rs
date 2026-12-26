@@ -56,6 +56,37 @@ fn reference_encrypt(key: &[u8; 32], plain_text: &[u8], random: [u8; 3]) -> Vec<
     output
 }
 
+/// Encrypts an already-block-aligned plaintext with AES-256-CBC and no padding
+/// removal, MACing `mac_covered` rather than the full plaintext. Lets a test
+/// build packets whose ciphertext unwraps to malformed PKCS#7 padding.
+fn reference_encrypt_raw(
+    key: &[u8; 32],
+    padded_plain_text: &[u8],
+    mac_covered: &[u8],
+    random: [u8; 3],
+) -> Vec<u8> {
+    let mut hmac_input = random.to_vec();
+    hmac_input.extend_from_slice(mac_covered);
+    let tag = hmac_sha1(&key[..16], &hmac_input);
+
+    let mut iv = [0u8; 16];
+    iv[..13].copy_from_slice(&tag[..13]);
+    iv[13..].copy_from_slice(&random);
+
+    let aes = common::Aes256::new(key);
+    let mut output = aes.encrypt_block(&iv).to_vec();
+    let mut previous = iv;
+    for block in padded_plain_text.chunks_exact(16) {
+        let mut xored = [0u8; 16];
+        for (index, byte) in block.iter().enumerate() {
+            xored[index] = byte ^ previous[index];
+        }
+        previous = aes.encrypt_block(&xored);
+        output.extend_from_slice(&previous);
+    }
+    output
+}
+
 fn assert_crypto_error(result: Result<Vec<u8>, SteamError>, what: &str) {
     match result {
         Err(SteamError::Crypto(_)) => {}
@@ -109,8 +140,14 @@ fn process_outgoing_into_writes_into_a_caller_buffer() {
     let mut buffer = vec![0xAAu8; filter.calculate_max_encrypted_data_length(message.len()) + 10];
     let written = filter.process_outgoing_into(&message, &mut buffer).unwrap();
 
-    assert_eq!(filter.calculate_max_encrypted_data_length(message.len()), written);
-    assert_eq!(message, filter.process_incoming(&buffer[..written]).unwrap());
+    assert_eq!(
+        filter.calculate_max_encrypted_data_length(message.len()),
+        written
+    );
+    assert_eq!(
+        message,
+        filter.process_incoming(&buffer[..written]).unwrap()
+    );
 }
 
 #[test]
@@ -138,12 +175,69 @@ fn the_same_message_encrypts_differently_every_time() {
 }
 
 #[test]
+fn rejects_bad_padding_even_when_the_hmac_is_valid() {
+    let filter = filter();
+    // 32 bytes total: the last byte is 0x00, which is not valid PKCS#7 padding.
+    let mut padded = plain_text(20);
+    padded.extend_from_slice(&[0xAA; 11]);
+    padded.push(0x00);
+
+    // The HMAC covers the whole 32-byte plaintext, so the tag itself matches;
+    // the packet must still be rejected for the malformed padding.
+    let packet = reference_encrypt_raw(&KEY, &padded, &padded, [4, 5, 6]);
+    assert_crypto_error(filter.process_incoming(&packet), "valid tag, bad padding");
+}
+
+#[test]
+fn rejects_bad_padding_without_a_valid_hmac() {
+    let filter = filter();
+    let mut padded = plain_text(20);
+    padded.extend_from_slice(&[0x00; 11]);
+    padded.push(0x10);
+
+    // Tag computed over different bytes than the plaintext.
+    let packet = reference_encrypt_raw(&KEY, &padded, b"other bytes", [7, 8, 9]);
+    assert_crypto_error(filter.process_incoming(&packet), "bad tag, bad padding");
+
+    // And a single bit flip in the final ciphertext block, which corrupts both
+    // the padding and the MAC.
+    let mut tampered = reference_encrypt(&KEY, &plain_text(20), [1, 2, 3]);
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x80;
+    assert_crypto_error(filter.process_incoming(&tampered), "tampered final block");
+}
+
+#[test]
+fn rejects_invalid_padding_lengths() {
+    let filter = filter();
+    // Padding byte 0 and padding byte 17 are both out of range.
+    for padding_byte in [0x00u8, 0x11, 0xFF] {
+        let mut padded = plain_text(20);
+        padded.extend_from_slice(&[padding_byte; 12]);
+        let packet = reference_encrypt_raw(&KEY, &padded, &plain_text(20), [10, 11, 12]);
+        assert_crypto_error(
+            filter.process_incoming(&packet),
+            &format!("padding byte {padding_byte:#x}"),
+        );
+    }
+}
+
+#[test]
 fn decrypts_packets_built_by_an_independent_implementation() {
     let filter = filter();
-    for (length, random) in [(0usize, [0u8, 0, 0]), (1, [1, 2, 3]), (16, [0xFF, 0xFE, 0xFD]), (100, [9, 8, 7])] {
+    for (length, random) in [
+        (0usize, [0u8, 0, 0]),
+        (1, [1, 2, 3]),
+        (16, [0xFF, 0xFE, 0xFD]),
+        (100, [9, 8, 7]),
+    ] {
         let message = plain_text(length);
         let packet = reference_encrypt(&KEY, &message, random);
-        assert_eq!(message, filter.process_incoming(&packet).unwrap(), "length {length}");
+        assert_eq!(
+            message,
+            filter.process_incoming(&packet).unwrap(),
+            "length {length}"
+        );
     }
 }
 
@@ -174,7 +268,10 @@ fn rejects_a_packet_that_was_tampered_with_anywhere() {
     for index in 0..packet.len() {
         let mut tampered = packet.clone();
         tampered[index] ^= 0x01;
-        assert_crypto_error(filter.process_incoming(&tampered), &format!("byte {index} flipped"));
+        assert_crypto_error(
+            filter.process_incoming(&tampered),
+            &format!("byte {index} flipped"),
+        );
     }
 }
 
@@ -194,7 +291,10 @@ fn rejects_packets_that_are_too_short_or_misaligned() {
     let packet = filter.process_outgoing(&plain_text(40)).unwrap();
 
     for length in [0usize, 1, 15, 16, 17, 31, packet.len() - 1] {
-        assert_crypto_error(filter.process_incoming(&packet[..length]), &format!("{length} bytes"));
+        assert_crypto_error(
+            filter.process_incoming(&packet[..length]),
+            &format!("{length} bytes"),
+        );
     }
 
     let mut extended = packet.clone();

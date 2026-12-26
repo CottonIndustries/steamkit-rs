@@ -4,6 +4,7 @@
 //! [`SteamApps::pics_get_product_info`] can get several responses, so it
 //! returns a [`ResultSet`].
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
@@ -21,6 +22,7 @@ use crate::base::generated::steam_language::EMsg;
 use crate::base::packet_base::IPacketMsg;
 use crate::error::{SteamError, SteamResult};
 use crate::steam::handlers::client_msg_handler::ClientMsgHandler;
+use crate::steam::steam_client::async_job_manager::MAX_RESULTS_PER_JOB;
 use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
 use crate::steam::steam_client::steam_client::SteamClient;
 use crate::types::job_id::ResultSet;
@@ -32,6 +34,97 @@ use super::callbacks::{
     PrivateBetaCallback, PurchaseResponseCallback, RedeemGuestPassResponseCallback,
     VACStatusCallback,
 };
+
+/// The most app and package entries one PICS request may accumulate across
+/// all of its responses. Steam answers with one response per requested
+/// product, so this matches the job manager's per-job result cap; this covers
+/// library-wide requests while bounding what a hostile CM can retain for one
+/// job. Exceeding it (or receiving a response truncated because a single list,
+/// including the unknown app/package id lists, had more than 16,384 entries)
+/// ends the request with `SteamError::Malformed` and drops the partial results.
+pub(crate) const MAX_PICS_PRODUCTS_PER_REQUEST: usize = MAX_RESULTS_PER_JOB;
+
+/// The most decoded PICS product bytes one request may accumulate across all
+/// of its responses. A wire frame is capped at 16 MiB, but a decoded
+/// key-value tree can be larger than its frame and a request may receive many
+/// responses, so the product count cap alone does not bound memory. 64 MiB
+/// matches the crate's decompressed-payload caps and allows four max-size wire
+/// frames' worth of *estimated* retained bytes. Exceeding it ends the request
+/// with `SteamError::Malformed` and drops the partial results.
+pub(crate) const MAX_PICS_BYTES_PER_REQUEST: usize = 64 * 1024 * 1024;
+
+/// Records the product count and retained bytes of one PICS response against
+/// the request's budgets. Returns `true` when the response finishes the job:
+/// either the peer said no more responses are pending, or a budget was
+/// exceeded (in which case `exceeded` is set and the caller fails the request).
+fn record_pics_response(
+    accumulated: &AtomicUsize,
+    accumulated_bytes: &AtomicUsize,
+    exceeded: &AtomicBool,
+    apps: usize,
+    packages: usize,
+    bytes: usize,
+    response_pending: bool,
+) -> bool {
+    let entries = apps.saturating_add(packages);
+    let total = accumulated
+        .fetch_add(entries, Ordering::Relaxed)
+        .saturating_add(entries);
+    let mut current_bytes = accumulated_bytes.load(Ordering::Relaxed);
+    let total_bytes = loop {
+        let next_bytes = current_bytes.saturating_add(bytes);
+        match accumulated_bytes.compare_exchange_weak(
+            current_bytes,
+            next_bytes,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break next_bytes,
+            Err(observed) => current_bytes = observed,
+        }
+    };
+
+    if total > MAX_PICS_PRODUCTS_PER_REQUEST || total_bytes > MAX_PICS_BYTES_PER_REQUEST {
+        exceeded.store(true, Ordering::Relaxed);
+        return true;
+    }
+
+    !response_pending
+}
+
+/// Applies one PICS response to the request's state. Returns `true` when the
+/// response finishes the job: a truncated response, the end of the response
+/// stream (`response_pending == false`), or a budget being exceeded (in which
+/// case `exceeded` is set and the caller fails the request).
+fn pics_response_finishes_job(
+    accumulated: &AtomicUsize,
+    accumulated_bytes: &AtomicUsize,
+    exceeded: &AtomicBool,
+    callback: &PICSProductInfoCallback,
+) -> bool {
+    if callback.is_truncated() {
+        exceeded.store(true, Ordering::Relaxed);
+        return true;
+    }
+
+    record_pics_response(
+        accumulated,
+        accumulated_bytes,
+        exceeded,
+        callback.apps().len(),
+        callback.packages().len(),
+        callback.retained_bytes(),
+        callback.response_pending(),
+    )
+}
+
+/// Builds the error returned when a PICS request exceeds a product or byte
+/// budget or receives a list truncated at the per-list entry cap.
+fn pics_budget_error() -> SteamError {
+    SteamError::Malformed(format!(
+        "PICS product info exceeded its product/byte budget or was truncated (limits: {MAX_PICS_PRODUCTS_PER_REQUEST} products, {MAX_PICS_BYTES_PER_REQUEST} bytes)"
+    ))
+}
 
 /// A PICS request, for [`SteamApps::pics_get_product_info`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -218,6 +311,15 @@ impl SteamApps {
     /// Requests the product information of an app or a package.
     ///
     /// Results are returned in a [`ResultSet`] of [`PICSProductInfoCallback`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SteamError::Malformed`] when the responses retain more than
+    /// 16,384 products or more than 64 MiB (`MAX_PICS_BYTES_PER_REQUEST`) of
+    /// estimated decoded product data across the request, when any single list
+    /// in a response has more than 16,384 entries (including the unknown
+    /// app/package id lists), or when a response is otherwise truncated; the
+    /// partial result set is dropped.
     pub async fn pics_get_product_info(
         &self,
         app: Option<&PICSRequest>,
@@ -234,6 +336,15 @@ impl SteamApps {
     /// Requests the product information of a list of apps or packages.
     ///
     /// Results are returned in a [`ResultSet`] of [`PICSProductInfoCallback`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SteamError::Malformed`] when the responses retain more than
+    /// 16,384 products or more than 64 MiB (`MAX_PICS_BYTES_PER_REQUEST`) of
+    /// estimated decoded product data across the request, when any single list
+    /// in a response has more than 16,384 entries (including the unknown
+    /// app/package id lists), or when a response is otherwise truncated; the
+    /// partial result set is dropped.
     pub async fn pics_get_product_info_for_ids(
         &self,
         apps: &[PICSRequest],
@@ -272,10 +383,25 @@ impl SteamApps {
         let job_id = client.get_next_job_id();
         request.set_source_job_id(job_id);
 
+        let accumulated_products = Arc::new(AtomicUsize::new(0));
+        let accumulated_bytes = Arc::new(AtomicUsize::new(0));
+        let product_limit_exceeded = Arc::new(AtomicBool::new(false));
+
         let handle = client
             .job_manager()
-            .start_job_multiple::<PICSProductInfoCallback>(job_id, |callback| {
-                !callback.response_pending()
+            .start_job_multiple::<PICSProductInfoCallback>(job_id, {
+                let accumulated_products = Arc::clone(&accumulated_products);
+                let accumulated_bytes = Arc::clone(&accumulated_bytes);
+                let product_limit_exceeded = Arc::clone(&product_limit_exceeded);
+
+                move |callback| {
+                    pics_response_finishes_job(
+                        &accumulated_products,
+                        &accumulated_bytes,
+                        &product_limit_exceeded,
+                        callback,
+                    )
+                }
             });
 
         if !client.is_connected() {
@@ -285,6 +411,10 @@ impl SteamApps {
         client.send(&request)?;
 
         let result = handle.wait().await?;
+
+        if product_limit_exceeded.load(Ordering::Relaxed) {
+            return Err(pics_budget_error());
+        }
 
         Ok(result)
     }
@@ -456,5 +586,347 @@ impl ClientMsgHandler for SteamApps {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pics_product_info_packet(
+        apps: Vec<steamkit_protos::steam::c_msg_client_pics_product_info_response::AppInfo>,
+        response_pending: bool,
+    ) -> crate::base::packet_base::PacketClientMsgProtobuf {
+        let body = steamkit_protos::steam::CMsgClientPicsProductInfoResponse {
+            apps,
+            response_pending: Some(response_pending),
+            ..Default::default()
+        };
+        let mut message = ClientMsgProtobuf::<
+            steamkit_protos::steam::CMsgClientPicsProductInfoResponse,
+        >::new(EMsg::ClientPICSProductInfoResponse);
+        message.set_body(body);
+        crate::base::packet_base::PacketClientMsgProtobuf::new(
+            EMsg::ClientPICSProductInfoResponse,
+            message.serialize(),
+        )
+        .expect("the crafted message serializes to a valid packet")
+    }
+
+    #[test]
+    fn pics_budget_finishes_on_the_final_response() {
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(0);
+        let exceeded = AtomicBool::new(false);
+
+        assert!(!record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            2,
+            1,
+            128,
+            true
+        ));
+        assert!(!exceeded.load(Ordering::Relaxed));
+        assert!(record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            1,
+            0,
+            64,
+            false
+        ));
+        assert!(!exceeded.load(Ordering::Relaxed));
+        assert_eq!(4, accumulated.load(Ordering::Relaxed));
+        assert_eq!(192, accumulated_bytes.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pics_budget_finishes_early_and_flags_when_exceeded() {
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(0);
+        let exceeded = AtomicBool::new(false);
+
+        assert!(!record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            MAX_PICS_PRODUCTS_PER_REQUEST,
+            0,
+            0,
+            true
+        ));
+        assert!(!exceeded.load(Ordering::Relaxed));
+
+        // One more entry pushes the request over its total budget; the job is
+        // finished early and the caller turns it into a Malformed error.
+        assert!(record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            1,
+            0,
+            0,
+            true
+        ));
+        assert!(exceeded.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pics_budget_counts_apps_and_packages_together() {
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(0);
+        let exceeded = AtomicBool::new(false);
+
+        assert!(!record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            MAX_PICS_PRODUCTS_PER_REQUEST - 10,
+            5,
+            0,
+            true
+        ));
+        assert!(!exceeded.load(Ordering::Relaxed));
+
+        assert!(record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            3,
+            3,
+            0,
+            true
+        ));
+        assert!(exceeded.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pics_budget_allows_more_than_1024_products() {
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(0);
+        let exceeded = AtomicBool::new(false);
+
+        for _ in 0..1024 {
+            assert!(!record_pics_response(
+                &accumulated,
+                &accumulated_bytes,
+                &exceeded,
+                1,
+                0,
+                1,
+                true
+            ));
+        }
+        assert!(!exceeded.load(Ordering::Relaxed));
+
+        assert!(record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            1,
+            0,
+            1,
+            false
+        ));
+        assert!(!exceeded.load(Ordering::Relaxed));
+        assert_eq!(1025, accumulated.load(Ordering::Relaxed));
+        assert_eq!(1025, accumulated_bytes.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pics_byte_budget_finishes_early_and_flags_when_exceeded() {
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(0);
+        let exceeded = AtomicBool::new(false);
+
+        assert!(!record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            1,
+            0,
+            MAX_PICS_BYTES_PER_REQUEST,
+            true
+        ));
+        assert!(!exceeded.load(Ordering::Relaxed));
+
+        // One more byte pushes the request over its byte budget; the job is
+        // finished early and the caller turns it into a Malformed error.
+        assert!(record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            1,
+            0,
+            1,
+            true
+        ));
+        assert!(exceeded.load(Ordering::Relaxed));
+        assert_eq!(
+            MAX_PICS_BYTES_PER_REQUEST + 1,
+            accumulated_bytes.load(Ordering::Relaxed)
+        );
+        assert_eq!(2, accumulated.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pics_byte_budget_accepts_four_max_wire_frames_of_estimated_bytes() {
+        // Pins the budget arithmetic: four 16 MiB wire frames' worth of
+        // *estimated* retained bytes equals the 64 MiB budget. Real decoded
+        // data can be larger than its frame, so this does not claim four real
+        // max-size responses fit.
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(0);
+        let exceeded = AtomicBool::new(false);
+        let frame = 16 * 1024 * 1024;
+
+        for _ in 0..4 {
+            assert!(!record_pics_response(
+                &accumulated,
+                &accumulated_bytes,
+                &exceeded,
+                1,
+                0,
+                frame,
+                true
+            ));
+        }
+        assert!(!exceeded.load(Ordering::Relaxed));
+        assert_eq!(4, accumulated.load(Ordering::Relaxed));
+        assert_eq!(
+            MAX_PICS_BYTES_PER_REQUEST,
+            accumulated_bytes.load(Ordering::Relaxed)
+        );
+
+        assert!(record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            1,
+            0,
+            frame,
+            true
+        ));
+        assert!(exceeded.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pics_byte_budget_saturates_instead_of_wrapping() {
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(usize::MAX - 10);
+        let exceeded = AtomicBool::new(false);
+
+        assert!(record_pics_response(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            1,
+            0,
+            100,
+            true
+        ));
+        assert!(exceeded.load(Ordering::Relaxed));
+        assert_eq!(usize::MAX, accumulated_bytes.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pics_budget_error_is_malformed() {
+        match pics_budget_error() {
+            SteamError::Malformed(message) => {
+                assert!(message.contains("truncated"), "unexpected error: {message}");
+                assert!(
+                    message.contains(&MAX_PICS_PRODUCTS_PER_REQUEST.to_string()),
+                    "unexpected error: {message}"
+                );
+                assert!(
+                    message.contains(&MAX_PICS_BYTES_PER_REQUEST.to_string()),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("expected Malformed, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pics_truncated_response_finishes_the_job_and_flags_the_request() {
+        let apps = (0..=(MAX_PICS_PRODUCTS_PER_REQUEST as u32))
+            .map(
+                |appid| steamkit_protos::steam::c_msg_client_pics_product_info_response::AppInfo {
+                    appid: Some(appid),
+                    sha: Some(vec![1]),
+                    buffer: Some(vec![0]),
+                    size: Some(1),
+                    missing_token: Some(false),
+                    ..Default::default()
+                },
+            )
+            .collect();
+        let packet = pics_product_info_packet(apps, false);
+
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+        assert!(callback.is_truncated());
+
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(0);
+        let exceeded = AtomicBool::new(false);
+        assert!(pics_response_finishes_job(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            &callback
+        ));
+        assert!(exceeded.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn pics_callback_bytes_are_counted_against_the_request_budget() {
+        let value = "x".repeat(64 * 1024);
+        let buffer = format!("\"root\" {{ \"changelist\" \"{value}\" }}").into_bytes();
+        let apps = vec![
+            steamkit_protos::steam::c_msg_client_pics_product_info_response::AppInfo {
+                appid: Some(7),
+                sha: Some(vec![1]),
+                buffer: Some(buffer),
+                size: Some(1),
+                missing_token: Some(false),
+                ..Default::default()
+            },
+        ];
+        let packet = pics_product_info_packet(apps, true);
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+        let bytes = callback.retained_bytes();
+        assert!(
+            bytes >= value.len(),
+            "the large changelist must be charged: {bytes} < {}",
+            value.len()
+        );
+
+        // Reaching the byte budget exactly is still allowed.
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(MAX_PICS_BYTES_PER_REQUEST - bytes);
+        let exceeded = AtomicBool::new(false);
+        assert!(!pics_response_finishes_job(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            &callback
+        ));
+        assert!(!exceeded.load(Ordering::Relaxed));
+
+        // One more byte ends the job and flags the request.
+        let accumulated = AtomicUsize::new(0);
+        let accumulated_bytes = AtomicUsize::new(MAX_PICS_BYTES_PER_REQUEST - bytes + 1);
+        let exceeded = AtomicBool::new(false);
+        assert!(pics_response_finishes_job(
+            &accumulated,
+            &accumulated_bytes,
+            &exceeded,
+            &callback
+        ));
+        assert!(exceeded.load(Ordering::Relaxed));
+        assert!(matches!(pics_budget_error(), SteamError::Malformed(_)));
     }
 }

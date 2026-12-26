@@ -6,9 +6,7 @@ use std::fmt;
 use steamkit_protos::steam::CMsgGcClient;
 
 use crate::base::client_msg::ClientMsgProtobuf;
-use crate::base::gc::packet_base_gc::{
-    IPacketGCMsg, PacketClientGCMsg, PacketClientGCMsgProtobuf,
-};
+use crate::base::gc::packet_base_gc::{IPacketGCMsg, PacketClientGCMsg, PacketClientGCMsgProtobuf};
 use crate::base::packet_base::IPacketMsg;
 use crate::error::SteamResult;
 use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
@@ -76,20 +74,19 @@ impl IPacketGCMsg for PacketGCMsg {
     }
 }
 
-/// Parses the packet of a game coordinator message.
-fn get_packet_gc_msg(e_msg: u32, data: &[u8]) -> SteamResult<PacketGCMsg> {
+/// Parses the packet of a game coordinator message, taking ownership of the
+/// payload bytes so they are moved into the packet instead of copied.
+fn get_packet_gc_msg(e_msg: u32, data: Vec<u8>) -> SteamResult<PacketGCMsg> {
     // Strip the protobuf flag.
     let real_e_msg = get_gc_msg(e_msg);
 
     if is_proto_buf(e_msg) {
         Ok(PacketGCMsg::Protobuf(PacketClientGCMsgProtobuf::new(
-            real_e_msg,
-            data.to_vec(),
+            real_e_msg, data,
         )?))
     } else {
         Ok(PacketGCMsg::Plain(PacketClientGCMsg::new(
-            real_e_msg,
-            data.to_vec(),
+            real_e_msg, data,
         )?))
     }
 }
@@ -114,7 +111,8 @@ impl MessageCallback {
         let app_id = gc_msg.appid.unwrap_or_default();
         let payload = gc_msg.payload.unwrap_or_default();
 
-        let message = get_packet_gc_msg(e_msg, &payload)?;
+        // The payload is moved into the packet; there is no second copy.
+        let message = get_packet_gc_msg(e_msg, payload)?;
         let job_id = message.target_job_id();
 
         Ok(Self {
@@ -161,5 +159,77 @@ impl CallbackMsg for MessageCallback {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::client_msg::IClientMsg;
+    use crate::base::gc::client_msg_gc::ClientGCMsgProtobuf;
+    use crate::base::gc::msg_base_gc::IClientGCMsg;
+    use crate::base::generated::steam_language::EMsg;
+    use crate::base::generated::steam_language_internal::{MsgGCHdr, SteamSerializable};
+    use crate::base::packet_base::PacketClientMsgProtobuf;
+    use crate::util::msg_util::make_gc_msg;
+    use steamkit_protos::steam::CMsgClientHello;
+
+    fn client_from_gc_packet(msg_type: u32, payload: Vec<u8>) -> PacketClientMsgProtobuf {
+        let mut message = ClientMsgProtobuf::<CMsgGcClient>::new(EMsg::ClientFromGC);
+        message.body = CMsgGcClient {
+            appid: Some(570),
+            msgtype: Some(msg_type),
+            payload: Some(payload),
+            ..Default::default()
+        };
+        PacketClientMsgProtobuf::new(EMsg::ClientFromGC, message.serialize())
+            .expect("the crafted ClientFromGC message must serialize into a packet")
+    }
+
+    #[test]
+    fn proto_callback_hands_the_inner_payload_over_unchanged() {
+        let mut inner = ClientGCMsgProtobuf::<CMsgClientHello>::new(77);
+        inner.body.protocol_version = Some(1234);
+        let payload = inner.serialize();
+        let packet = client_from_gc_packet(make_gc_msg(77, true), payload.clone());
+
+        let callback = MessageCallback::from_packet(&packet).expect("the callback parses");
+
+        assert_eq!(570, callback.app_id());
+        assert!(callback.is_proto());
+        assert_eq!(77, callback.e_msg());
+        assert_eq!(payload.as_slice(), callback.message().get_data());
+        let reparsed = ClientGCMsgProtobuf::<CMsgClientHello>::from_packet(callback.message())
+            .expect("the inner GC message decodes");
+        assert_eq!(Some(1234), reparsed.body().protocol_version);
+    }
+
+    #[test]
+    fn truncated_or_missing_gc_payload_is_rejected() {
+        let packet = client_from_gc_packet(make_gc_msg(77, true), vec![0xFF, 0xFF]);
+        assert!(MessageCallback::from_packet(&packet).is_err());
+
+        let packet = client_from_gc_packet(make_gc_msg(77, true), Vec::new());
+        assert!(MessageCallback::from_packet(&packet).is_err());
+
+        let packet = client_from_gc_packet(make_gc_msg(77, false), vec![0x01, 0x02]);
+        assert!(MessageCallback::from_packet(&packet).is_err());
+    }
+
+    #[test]
+    fn plain_gc_callback_keeps_the_inner_bytes_unchanged() {
+        let mut header = MsgGCHdr::default();
+        header.target_job_id = 9;
+        let mut payload = Vec::new();
+        header.write(&mut payload);
+        payload.extend_from_slice(&[0xAA, 0xBB]);
+        let packet = client_from_gc_packet(make_gc_msg(88, false), payload.clone());
+
+        let callback = MessageCallback::from_packet(&packet).expect("the callback parses");
+
+        assert!(!callback.is_proto());
+        assert_eq!(88, callback.e_msg());
+        assert_eq!(payload.as_slice(), callback.message().get_data());
+        assert_eq!(JobID::from_value(9), callback.message().target_job_id());
     }
 }

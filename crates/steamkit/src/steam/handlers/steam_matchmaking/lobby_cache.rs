@@ -4,6 +4,7 @@
 //! The inner maps are `Arc<DashMap<..>>`s, so a lookup never holds two shard
 //! locks at once.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -11,15 +12,32 @@ use dashmap::DashMap;
 use crate::types::steam_id::SteamID;
 
 use super::lobby::{Lobby, Member};
+use super::steam_matchmaking::{truncate_str, MAX_LOBBY_MEMBERS, MAX_PERSONA_NAME_LEN};
 
 /// The most lobbies kept per app. Far above what a real app lists; it bounds
 /// what a hostile peer can retain.
 const MAX_LOBBIES_PER_APP: usize = 4096;
 
+/// A cached lobby and the SteamIDs of its members, so membership updates
+/// don't scan the member list.
+#[derive(Debug)]
+struct CachedLobby {
+    lobby: Lobby,
+    member_ids: HashSet<SteamID>,
+}
+
+impl CachedLobby {
+    /// Wraps a lobby and indexes its current members.
+    fn new(lobby: Lobby) -> Self {
+        let member_ids = lobby.members().iter().map(Member::steam_id).collect();
+        Self { lobby, member_ids }
+    }
+}
+
 /// The lobbies known locally.
 #[derive(Debug, Default)]
 pub struct LobbyCache {
-    lobbies: DashMap<u32, Arc<DashMap<SteamID, Lobby>>>,
+    lobbies: DashMap<u32, Arc<DashMap<SteamID, CachedLobby>>>,
 }
 
 impl LobbyCache {
@@ -33,7 +51,9 @@ impl LobbyCache {
     /// The cached lobby, if it's known.
     pub fn get_lobby(&self, app_id: u32, lobby_steam_id: SteamID) -> Option<Lobby> {
         let app_lobbies = self.lobbies.get(&app_id)?;
-        app_lobbies.get(&lobby_steam_id).map(|lobby| lobby.clone())
+        app_lobbies
+            .get(&lobby_steam_id)
+            .map(|cached| cached.lobby.clone())
     }
 
     /// Stores a lobby in the cache, unless the app already holds the maximum.
@@ -41,11 +61,33 @@ impl LobbyCache {
         let app_lobbies = self.app_lobbies(app_id);
 
         if app_lobbies.contains_key(&lobby.steam_id()) || app_lobbies.len() < MAX_LOBBIES_PER_APP {
-            app_lobbies.insert(lobby.steam_id(), lobby);
+            app_lobbies.insert(lobby.steam_id(), CachedLobby::new(lobby));
         }
     }
 
-    /// Adds a member to a lobby. Returns `None` if the member was already in it.
+    /// Adds a member to a cached lobby without cloning the lobby first.
+    /// Returns `None` if the lobby isn't cached, its member list is empty, the
+    /// lobby is full, or the member was already in it.
+    pub(crate) fn add_cached_lobby_member(
+        &self,
+        app_id: u32,
+        lobby_steam_id: SteamID,
+        member_id: SteamID,
+        persona_name: &str,
+    ) -> Option<Member> {
+        let app_lobbies = self.lobbies.get(&app_id)?.clone();
+        let mut entry = app_lobbies.get_mut(&lobby_steam_id)?;
+        let cached = entry.value_mut();
+
+        if cached.lobby.members().is_empty() {
+            return None;
+        }
+
+        Self::insert_member(cached, member_id, persona_name)
+    }
+
+    /// Adds a member to a lobby. Returns `None` if the member was already in
+    /// it or the lobby is full.
     pub fn add_lobby_member(
         &self,
         app_id: u32,
@@ -53,22 +95,71 @@ impl LobbyCache {
         member_id: SteamID,
         persona_name: &str,
     ) -> Option<Member> {
-        if lobby
-            .members()
-            .iter()
-            .any(|member| member.steam_id() == member_id)
+        let app_lobbies = self.app_lobbies(app_id);
+        let lobby_id = lobby.steam_id();
+
+        if let Some(mut entry) = app_lobbies.get_mut(&lobby_id) {
+            return Self::insert_member(entry.value_mut(), member_id, persona_name);
+        }
+
+        let mut cached = CachedLobby::new(lobby.clone());
+        let added_member = Self::insert_member(&mut cached, member_id, persona_name)?;
+
+        if app_lobbies.len() < MAX_LOBBIES_PER_APP {
+            app_lobbies.insert(lobby_id, cached);
+        }
+
+        Some(added_member)
+    }
+
+    /// Inserts a member into a cached lobby, enforcing the member cap and
+    /// bounding the stored persona name.
+    fn insert_member(
+        cached: &mut CachedLobby,
+        member_id: SteamID,
+        persona_name: &str,
+    ) -> Option<Member> {
+        let member_count = cached.lobby.members().len();
+        let max_members = cached.lobby.max_members();
+
+        // A hostile peer drives this through ClientMMSUserJoinedLobby; bound
+        // what it can retain exactly like the lobby-data path does.
+        if member_count >= MAX_LOBBY_MEMBERS
+            || (max_members > 0 && member_count >= max_members as usize)
         {
-            // Already in the lobby.
             return None;
         }
 
-        let added_member = Member::new(member_id, persona_name, None);
+        if cached.member_ids.contains(&member_id) {
+            return None;
+        }
 
-        let mut members = Vec::with_capacity(lobby.members().len() + 1);
+        let added_member = Member::new(
+            member_id,
+            truncate_str(persona_name, MAX_PERSONA_NAME_LEN),
+            None,
+        );
+
+        let lobby = &cached.lobby;
+        let mut members = Vec::with_capacity(member_count + 1);
         members.extend_from_slice(lobby.members());
         members.push(added_member.clone());
 
-        self.update_lobby_members(app_id, lobby, Some(members));
+        let updated_lobby = Lobby::new(
+            lobby.steam_id(),
+            lobby.lobby_type(),
+            lobby.lobby_flags(),
+            lobby.owner_steam_id(),
+            Some(lobby.metadata().clone()),
+            lobby.max_members(),
+            lobby.num_members(),
+            Some(members),
+            lobby.distance(),
+            lobby.weight(),
+        );
+
+        cached.lobby = updated_lobby;
+        cached.member_ids.insert(member_id);
 
         Some(added_member)
     }
@@ -164,7 +255,7 @@ impl LobbyCache {
     }
 
     /// The lobby map of an app, created if needed.
-    fn app_lobbies(&self, app_id: u32) -> Arc<DashMap<SteamID, Lobby>> {
+    fn app_lobbies(&self, app_id: u32) -> Arc<DashMap<SteamID, CachedLobby>> {
         self.lobbies
             .entry(app_id)
             .or_insert_with(|| Arc::new(DashMap::new()))
@@ -174,6 +265,8 @@ impl LobbyCache {
     /// Removes a lobby from the cache.
     fn delete_lobby(&self, app_id: u32, lobby_steam_id: SteamID) -> Option<Lobby> {
         let app_lobbies = self.lobbies.get(&app_id)?;
-        app_lobbies.remove(&lobby_steam_id).map(|(_, lobby)| lobby)
+        app_lobbies
+            .remove(&lobby_steam_id)
+            .map(|(_, cached)| cached.lobby)
     }
 }

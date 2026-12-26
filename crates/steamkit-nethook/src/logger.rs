@@ -30,6 +30,12 @@ const MAX_MULTI_DEPTH: u8 = 8;
 /// capped at 16 MiB, so a batch never legitimately expands past this.
 const MAX_MULTI_UNZIPPED: u32 = 64 * 1024 * 1024;
 
+/// Longest message name component kept in a capture file name.
+const MAX_CAPTURE_NAME_LEN: usize = 64;
+
+/// Replacement used when a Steam message name is unsafe for a file name.
+const UNKNOWN_CAPTURE_NAME: &str = "Unknown";
+
 /// Whether a Multi batch nested `depth` levels deep may still be unpacked.
 fn can_unpack_multi(depth: u8) -> bool {
     depth < MAX_MULTI_DEPTH
@@ -54,6 +60,55 @@ impl NetDirection {
     }
 }
 
+/// Whether `byte` is allowed in the message name component of a capture file.
+fn is_capture_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+/// Whether `name` is a Windows reserved device name, with or without extension.
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// Restricts a Steam message name to a single safe path component.
+///
+/// Anything path-like, reserved or outside `[A-Za-z0-9_.-]` becomes
+/// [`UNKNOWN_CAPTURE_NAME`] so the capture still happens inside the session
+/// directory. Overlong safe names keep a bounded prefix.
+fn sanitize_capture_name(name: &str) -> String {
+    let characters_ok = !name.is_empty() && name.bytes().all(is_capture_name_byte);
+    let structure_ok = !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !is_reserved_device_name(name);
+
+    if !characters_ok || !structure_ok {
+        return UNKNOWN_CAPTURE_NAME.to_owned();
+    }
+
+    let bounded = if name.len() > MAX_CAPTURE_NAME_LEN {
+        name[..MAX_CAPTURE_NAME_LEN].trim_end_matches('.')
+    } else {
+        name
+    };
+
+    if bounded.is_empty()
+        || bounded.starts_with('.')
+        || bounded.ends_with('.')
+        || bounded.contains("..")
+        || is_reserved_device_name(bounded)
+    {
+        return UNKNOWN_CAPTURE_NAME.to_owned();
+    }
+
+    bounded.to_owned()
+}
+
 /// Builds the name of the file a captured message is written to.
 ///
 /// The format is `%03u_%s_%d_%s`: the sequence number padded to at least
@@ -61,13 +116,9 @@ impl NetDirection {
 /// analyzer finds the first three parts with the regex
 /// `(?<num>\d+)_(?<direction>in|out)_(?<emsg>\d+)`, so don't change it.
 pub fn capture_file_name(sequence: u32, direction: NetDirection, emsg: u32, name: &str) -> String {
-    format!(
-        "{:03}_{}_{}_{}",
-        sequence,
-        direction.tag(),
-        emsg,
-        name
-    )
+    let name = sanitize_capture_name(name);
+
+    format!("{:03}_{}_{}_{}", sequence, direction.tag(), emsg, name)
 }
 
 /// The global logger.
@@ -371,7 +422,9 @@ fn current_module_path() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_unpack_multi, capture_file_name, NetDirection, MAX_MULTI_DEPTH};
+    use super::{
+        can_unpack_multi, capture_file_name, NetDirection, MAX_CAPTURE_NAME_LEN, MAX_MULTI_DEPTH,
+    };
 
     #[test]
     fn capture_file_name_matches_the_c_format_string() {
@@ -399,5 +452,61 @@ mod tests {
         assert!(can_unpack_multi(MAX_MULTI_DEPTH - 1));
         assert!(!can_unpack_multi(MAX_MULTI_DEPTH));
         assert!(!can_unpack_multi(u8::MAX));
+    }
+
+    #[test]
+    fn capture_file_name_keeps_safe_names() {
+        assert_eq!(
+            "001_in_2_Some_Name-1.2",
+            capture_file_name(1, NetDirection::Incoming, 2, "Some_Name-1.2")
+        );
+    }
+
+    #[test]
+    fn capture_file_name_sanitizes_path_and_device_names() {
+        let unsafe_names = [
+            "../evil",
+            "..\\evil",
+            "a/b",
+            "a\\b",
+            "C:\\x",
+            "C:/x",
+            "\\\\server\\share",
+            "..",
+            ".",
+            "",
+            "CON",
+            "con.txt",
+            "NUL",
+            "COM1",
+            "lpt9.log",
+            "trailing.",
+            "trailing ",
+            "bad\0name",
+            "bad\nname",
+            "naïve",
+            "a..b",
+            ".hidden",
+        ];
+
+        for name in unsafe_names {
+            assert_eq!(
+                "007_in_42_Unknown",
+                capture_file_name(7, NetDirection::Incoming, 42, name),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_file_name_caps_overlong_names() {
+        let name = "A".repeat(500);
+        let output = capture_file_name(1, NetDirection::Outgoing, 2, &name);
+        let suffix = output
+            .strip_prefix("001_out_2_")
+            .expect("the fixed prefix must be present");
+
+        assert_eq!(MAX_CAPTURE_NAME_LEN, suffix.len());
+        assert!(suffix.bytes().all(|byte| byte == b'A'));
     }
 }

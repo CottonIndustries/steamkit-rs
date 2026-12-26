@@ -18,9 +18,10 @@
 //!
 //! and `hmac_secret` is the first 16 bytes of the 32 byte session key.
 
-use aes::cipher::block_padding::Pkcs7;
+use aes::cipher::block_padding::{NoPadding, Pkcs7};
 use aes::cipher::{
-    BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, InnerIvInit, KeyInit,
+    BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, InnerIvInit,
+    KeyInit,
 };
 use hmac::{Hmac, Mac};
 use rand::Rng;
@@ -45,7 +46,8 @@ pub struct NetFilterEncryptionWithHMAC {
 
 impl std::fmt::Debug for NetFilterEncryptionWithHMAC {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NetFilterEncryptionWithHMAC").finish_non_exhaustive()
+        f.debug_struct("NetFilterEncryptionWithHMAC")
+            .finish_non_exhaustive()
     }
 }
 
@@ -70,8 +72,9 @@ impl NetFilterEncryptionWithHMAC {
         let mut secret = [0u8; HMAC_SECRET_LENGTH];
         secret.copy_from_slice(&session_key[..HMAC_SECRET_LENGTH]);
 
-        let cipher = aes::Aes256::new_from_slice(&key)
-            .map_err(|_| SteamError::InvalidArgument("invalid AES session key length".to_string()))?;
+        let cipher = aes::Aes256::new_from_slice(&key).map_err(|_| {
+            SteamError::InvalidArgument("invalid AES session key length".to_string())
+        })?;
 
         let hmac_template = <HmacSha1 as KeyInit>::new_from_slice(&secret)
             .map_err(|_| SteamError::InvalidArgument("invalid HMAC key length".to_string()))?;
@@ -95,10 +98,34 @@ impl NetFilterEncryptionWithHMAC {
         iv.copy_from_slice(&data[..AES_BLOCK_SIZE]);
 
         let decrypted_iv = self.ecb_decrypt(&iv)?;
-        let plain_text = self.cbc_decrypt(&data[AES_BLOCK_SIZE..], &decrypted_iv)?;
+        let mut plain_text = self.cbc_decrypt(&data[AES_BLOCK_SIZE..], &decrypted_iv)?;
 
-        self.validate_initialization_vector(&plain_text, &decrypted_iv)?;
+        // The MAC covers the unpadded plaintext, so check the padding only
+        // structurally and compute the HMAC unconditionally. Rejecting a bad
+        // pad before the HMAC would leak its validity through teardown timing.
+        let padding_length = *plain_text.last().unwrap_or(&0) as usize;
+        let padding_valid = (1..=AES_BLOCK_SIZE).contains(&padding_length)
+            && plain_text[plain_text.len() - padding_length..]
+                .iter()
+                .all(|&byte| byte as usize == padding_length);
+        let unpadded_length = if padding_valid {
+            plain_text.len() - padding_length
+        } else {
+            plain_text.len()
+        };
 
+        let mac_valid = self
+            .validate_initialization_vector(&plain_text[..unpadded_length], &decrypted_iv)
+            .is_ok();
+
+        if !padding_valid || !mac_valid {
+            plain_text.fill(0);
+            return Err(SteamError::Crypto(
+                "HMAC from server did not match computed HMAC.".to_string(),
+            ));
+        }
+
+        plain_text.truncate(unpadded_length);
         Ok(plain_text)
     }
 
@@ -151,14 +178,11 @@ impl NetFilterEncryptionWithHMAC {
         plain_text: &[u8],
         iv: &mut [u8; AES_BLOCK_SIZE],
     ) -> Result<(), SteamError> {
-        let hash_length =
-            NetFilterEncryptionWithHMAC::INITIALIZATION_VECTOR_LENGTH
-                - NetFilterEncryptionWithHMAC::INITIALIZATION_VECTOR_RANDOM_LENGTH;
+        let hash_length = NetFilterEncryptionWithHMAC::INITIALIZATION_VECTOR_LENGTH
+            - NetFilterEncryptionWithHMAC::INITIALIZATION_VECTOR_RANDOM_LENGTH;
 
         let mut rng = rand::rng();
-        rng.fill_bytes(
-            &mut iv[hash_length..],
-        );
+        rng.fill_bytes(&mut iv[hash_length..]);
 
         let hash_value = self.compute_hmac(iv, plain_text)?;
         iv[..hash_length].copy_from_slice(&hash_value[..hash_length]);
@@ -171,15 +195,16 @@ impl NetFilterEncryptionWithHMAC {
         plain_text: &[u8],
         iv: &[u8; AES_BLOCK_SIZE],
     ) -> Result<(), SteamError> {
-        let hash_length =
-            NetFilterEncryptionWithHMAC::INITIALIZATION_VECTOR_LENGTH
-                - NetFilterEncryptionWithHMAC::INITIALIZATION_VECTOR_RANDOM_LENGTH;
+        let hash_length = NetFilterEncryptionWithHMAC::INITIALIZATION_VECTOR_LENGTH
+            - NetFilterEncryptionWithHMAC::INITIALIZATION_VECTOR_RANDOM_LENGTH;
 
         // Constant-time comparison, so the timing doesn't leak how much of a
         // forged tag was right.
         self.hmac(iv, plain_text)?
             .verify_truncated_left(&iv[..hash_length])
-            .map_err(|_| SteamError::Crypto("HMAC from server did not match computed HMAC.".to_string()))
+            .map_err(|_| {
+                SteamError::Crypto("HMAC from server did not match computed HMAC.".to_string())
+            })
     }
 
     /// The HMAC-SHA1 of `iv[13..16] || plain_text`, keyed with the HMAC secret.
@@ -205,7 +230,10 @@ impl NetFilterEncryptionWithHMAC {
         Ok(out)
     }
 
-    fn ecb_encrypt(&self, block: &[u8; AES_BLOCK_SIZE]) -> Result<[u8; AES_BLOCK_SIZE], SteamError> {
+    fn ecb_encrypt(
+        &self,
+        block: &[u8; AES_BLOCK_SIZE],
+    ) -> Result<[u8; AES_BLOCK_SIZE], SteamError> {
         let mut buffer = aes::cipher::Block::<aes::Aes256>::default();
         buffer.copy_from_slice(block);
         self.cipher.encrypt_block(&mut buffer);
@@ -215,7 +243,10 @@ impl NetFilterEncryptionWithHMAC {
         Ok(out)
     }
 
-    fn ecb_decrypt(&self, block: &[u8; AES_BLOCK_SIZE]) -> Result<[u8; AES_BLOCK_SIZE], SteamError> {
+    fn ecb_decrypt(
+        &self,
+        block: &[u8; AES_BLOCK_SIZE],
+    ) -> Result<[u8; AES_BLOCK_SIZE], SteamError> {
         let mut buffer = aes::cipher::Block::<aes::Aes256>::default();
         buffer.copy_from_slice(block);
         self.cipher.decrypt_block(&mut buffer);
@@ -233,7 +264,8 @@ impl NetFilterEncryptionWithHMAC {
     ) -> Result<usize, SteamError> {
         let mut iv_block = aes::cipher::Block::<aes::Aes256>::default();
         iv_block.copy_from_slice(iv);
-        let encryptor = cbc::Encryptor::<aes::Aes256>::inner_iv_init(self.cipher.clone(), &iv_block);
+        let encryptor =
+            cbc::Encryptor::<aes::Aes256>::inner_iv_init(self.cipher.clone(), &iv_block);
 
         let cipher_text = encryptor
             .encrypt_padded_b2b::<Pkcs7>(plain_text, output)
@@ -255,17 +287,19 @@ impl NetFilterEncryptionWithHMAC {
 
         let mut iv_block = aes::cipher::Block::<aes::Aes256>::default();
         iv_block.copy_from_slice(iv);
-        let decryptor = cbc::Decryptor::<aes::Aes256>::inner_iv_init(self.cipher.clone(), &iv_block);
+        let decryptor =
+            cbc::Decryptor::<aes::Aes256>::inner_iv_init(self.cipher.clone(), &iv_block);
 
         let mut buffer = vec![0u8; cipher_text.len()];
-        let plain_text_length = decryptor
-            .decrypt_padded_b2b::<Pkcs7>(cipher_text, &mut buffer)
+        // No unpadding here: `process_incoming` verifies the HMAC first.
+        decryptor
+            .decrypt_padded_b2b::<NoPadding>(cipher_text, &mut buffer)
             .map_err(|_| {
-                SteamError::Crypto("Unable to decrypt incoming packet: bad padding".to_string())
-            })?
-            .len();
+                SteamError::Crypto(
+                    "Unable to decrypt incoming packet: invalid ciphertext length".to_string(),
+                )
+            })?;
 
-        buffer.truncate(plain_text_length);
         Ok(buffer)
     }
 }

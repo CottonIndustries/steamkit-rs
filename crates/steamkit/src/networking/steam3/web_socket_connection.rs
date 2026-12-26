@@ -122,7 +122,7 @@ impl WebSocketConnection {
 
         if let Some(current) = removed {
             current.context.cancel();
-            current.context.notify_disconnected(user_initiated);
+            current.context.notify_disconnected(user_initiated).await;
             let _ = current.socket.close().await;
             *lock(&self.current_end_point) = None;
         }
@@ -150,7 +150,8 @@ impl IConnection for WebSocketConnection {
             Err(err) => {
                 tracing::debug!("WebSocketConnection: Exception connecting websocket: {err}");
                 self.events
-                    .emit_disconnected(DisconnectedEventArgs::new(false));
+                    .emit_disconnected(DisconnectedEventArgs::new(false))
+                    .await;
                 return Err(err);
             }
         };
@@ -174,7 +175,7 @@ impl IConnection for WebSocketConnection {
                 "WebSocketConnection: Attempted to connect while already connected. Closing old connection..."
             );
             old.context.cancel();
-            old.context.notify_disconnected(false);
+            old.context.notify_disconnected(false).await;
             let _ = old.socket.close().await;
         }
 
@@ -193,7 +194,7 @@ impl IConnection for WebSocketConnection {
 
         if let Some(current) = current {
             current.context.cancel();
-            current.context.notify_disconnected(user_initiated);
+            current.context.notify_disconnected(user_initiated).await;
             let _ = current.socket.close().await;
         }
 
@@ -226,7 +227,7 @@ impl IConnection for WebSocketConnection {
 }
 
 impl ConnectionEvents for WebSocketConnection {
-    fn events(&self) -> mpsc::UnboundedReceiver<ConnectionEvent> {
+    fn events(&self) -> mpsc::Receiver<ConnectionEvent> {
         self.events.subscribe_events()
     }
 
@@ -252,9 +253,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::web_socket_context::{WebSocketMessageType, WebSocketReceive};
+    use super::super::web_socket_context::{
+        WebSocketMessageType, WebSocketReceive, WS_MAX_MESSAGE_SIZE,
+    };
     use super::*;
     use async_trait::async_trait;
+    use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
 
     struct NoopFactory;
@@ -348,6 +352,47 @@ mod tests {
 
         fn is_open(&self) -> bool {
             true
+        }
+    }
+
+    struct ScriptedSocket {
+        chunks: Mutex<VecDeque<WebSocketReceive>>,
+    }
+
+    impl ScriptedSocket {
+        fn new(chunks: Vec<WebSocketReceive>) -> Self {
+            Self {
+                chunks: Mutex::new(chunks.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl WebSocketSocket for ScriptedSocket {
+        async fn send_binary(&self, _data: Bytes) -> Result<(), SteamError> {
+            Ok(())
+        }
+
+        async fn receive(&self) -> Result<WebSocketReceive, SteamError> {
+            lock(&self.chunks)
+                .pop_front()
+                .ok_or_else(|| SteamError::Connection("no scripted chunks left".to_string()))
+        }
+
+        async fn close(&self) -> Result<(), SteamError> {
+            Ok(())
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    fn binary_chunk(data: impl Into<Bytes>, end_of_message: bool) -> WebSocketReceive {
+        WebSocketReceive {
+            data: data.into(),
+            end_of_message,
+            message_type: WebSocketMessageType::Binary,
         }
     }
 
@@ -457,5 +502,180 @@ mod tests {
             .expect("the event channel should stay open");
 
         assert_eq!(DisconnectedEventArgs::new(false), args);
+    }
+
+    #[tokio::test]
+    async fn oversized_single_binary_message_disconnects() {
+        let connection = WebSocketConnection::new(Arc::new(NoopFactory));
+        let mut disconnected = connection.events.subscribe_disconnected();
+        let mut net_msg = connection.events.subscribe_net_msg_received();
+        let ctx = context(&connection, 1);
+
+        let oversized = vec![0u8; WS_MAX_MESSAGE_SIZE + 1];
+        ctx.start(Arc::new(ScriptedSocket::new(vec![binary_chunk(
+            oversized, true,
+        )])));
+
+        let args = tokio::time::timeout(Duration::from_secs(5), disconnected.recv())
+            .await
+            .expect("the context should report the disconnect")
+            .expect("the event channel should stay open");
+        assert_eq!(DisconnectedEventArgs::new(false), args);
+        assert!(net_msg.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_reassembled_binary_message_disconnects() {
+        let connection = WebSocketConnection::new(Arc::new(NoopFactory));
+        let mut disconnected = connection.events.subscribe_disconnected();
+        let mut net_msg = connection.events.subscribe_net_msg_received();
+        let ctx = context(&connection, 1);
+
+        let at_budget = vec![0u8; WS_MAX_MESSAGE_SIZE];
+        ctx.start(Arc::new(ScriptedSocket::new(vec![
+            binary_chunk(at_budget, false),
+            binary_chunk(vec![1u8], true),
+        ])));
+
+        let args = tokio::time::timeout(Duration::from_secs(5), disconnected.recv())
+            .await
+            .expect("the context should report the disconnect")
+            .expect("the event channel should stay open");
+        assert_eq!(DisconnectedEventArgs::new(false), args);
+        assert!(net_msg.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn binary_chunks_within_the_budget_are_reassembled() {
+        let connection = WebSocketConnection::new(Arc::new(NoopFactory));
+        let mut net_msg = connection.events.subscribe_net_msg_received();
+        let ctx = context(&connection, 1);
+
+        ctx.start(Arc::new(ScriptedSocket::new(vec![
+            binary_chunk(&b"hello "[..], false),
+            binary_chunk(&b"world"[..], true),
+        ])));
+
+        let args = tokio::time::timeout(Duration::from_secs(5), net_msg.recv())
+            .await
+            .expect("a message should be emitted")
+            .expect("the event channel should stay open");
+        assert_eq!(b"hello world", args.data.as_slice());
+    }
+
+    struct CancellingSocket {
+        context: Mutex<Option<Arc<WebSocketContext>>>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WebSocketSocket for CancellingSocket {
+        async fn send_binary(&self, _data: Bytes) -> Result<(), SteamError> {
+            Ok(())
+        }
+
+        async fn receive(&self) -> Result<WebSocketReceive, SteamError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                if let Some(context) = lock(&self.context).as_ref() {
+                    context.cancel();
+                }
+                Ok(binary_chunk(&b"part"[..], false))
+            } else {
+                Ok(binary_chunk(&b"tail"[..], true))
+            }
+        }
+
+        async fn close(&self) -> Result<(), SteamError> {
+            Ok(())
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_mid_reassembly_stops_before_the_next_chunk() {
+        let connection = WebSocketConnection::new(Arc::new(NoopFactory));
+        let mut disconnected = connection.events.subscribe_disconnected();
+        let mut net_msg = connection.events.subscribe_net_msg_received();
+        let ctx = context(&connection, 1);
+        let socket = Arc::new(CancellingSocket {
+            context: Mutex::new(Some(ctx.clone())),
+            calls: AtomicUsize::new(0),
+        });
+
+        ctx.start(socket.clone());
+
+        let args = tokio::time::timeout(Duration::from_secs(1), disconnected.recv())
+            .await
+            .expect("the context should report the disconnect")
+            .expect("the event channel should stay open");
+        assert_eq!(DisconnectedEventArgs::new(false), args);
+        assert!(
+            net_msg.try_recv().is_err(),
+            "no partial message may be emitted"
+        );
+        assert_eq!(1, socket.calls.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    struct PendingNextChunkSocket {
+        calls: AtomicUsize,
+        awaiting_next: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl WebSocketSocket for PendingNextChunkSocket {
+        async fn send_binary(&self, _data: Bytes) -> Result<(), SteamError> {
+            Ok(())
+        }
+
+        async fn receive(&self) -> Result<WebSocketReceive, SteamError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Ok(binary_chunk(&b"part"[..], false))
+            } else {
+                self.awaiting_next.notify_one();
+                std::future::pending::<Result<WebSocketReceive, SteamError>>().await
+            }
+        }
+
+        async fn close(&self) -> Result<(), SteamError> {
+            Ok(())
+        }
+
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_awaiting_the_next_chunk_stops_the_read_loop() {
+        let connection = WebSocketConnection::new(Arc::new(NoopFactory));
+        let mut disconnected = connection.events.subscribe_disconnected();
+        let mut net_msg = connection.events.subscribe_net_msg_received();
+        let ctx = context(&connection, 1);
+        let socket = Arc::new(PendingNextChunkSocket {
+            calls: AtomicUsize::new(0),
+            awaiting_next: tokio::sync::Notify::new(),
+        });
+
+        ctx.clone().start(socket.clone());
+
+        tokio::time::timeout(Duration::from_secs(1), socket.awaiting_next.notified())
+            .await
+            .expect("the read loop should be parked in the next receive");
+
+        ctx.cancel();
+
+        let args = tokio::time::timeout(Duration::from_secs(1), disconnected.recv())
+            .await
+            .expect("cancellation must wake the pending receive")
+            .expect("the event channel should stay open");
+        assert_eq!(DisconnectedEventArgs::new(false), args);
+        assert!(
+            net_msg.try_recv().is_err(),
+            "no partial message may be emitted"
+        );
+        assert_eq!(2, socket.calls.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

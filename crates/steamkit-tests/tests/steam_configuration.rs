@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use steamkit::base::generated::steam_language::{EClientPersonaStateFlag, EUniverse};
 use steamkit::error::SteamError;
@@ -15,7 +15,8 @@ use steamkit::steam::discovery::server_record::ServerRecord;
 use steamkit::steam::steam_client::configuration::i_machine_info_provider::IMachineInfoProvider;
 use steamkit::steam::steam_client::configuration::i_steam_configuration_builder::ISteamConfigurationBuilder;
 use steamkit::steam::steam_client::configuration::steam_configuration::{
-    default_http_client_factory, default_web_api_base_address, HttpClientPurpose, SteamConfiguration,
+    default_http_client_factory, default_web_api_base_address, HttpClientPurpose,
+    SteamConfiguration,
 };
 use steamkit::steam::steam_client::configuration::steam_configuration_state::PersonaStateFlags;
 use steamkit::util::hardware_utils::DefaultMachineInfoProvider;
@@ -112,7 +113,8 @@ mod steam_configuration_default {
         //
         // reqwest keeps the default headers private, so the agent is observed on
         // the wire: a local server receives one request and reports it.
-        let agent = block_on(user_agent_of(&client));        assert!(
+        let agent = block_on(user_agent_of(&client));
+        assert!(
             matches!(agent.as_deref(), Some(agent) if agent.starts_with("SteamKit/")),
             "the default client must carry a SteamKit/<version> user agent, got {agent:?}"
         );
@@ -188,7 +190,6 @@ mod steam_configuration_default {
     }
 }
 
-
 /// A fully configured object.
 mod steam_configuration_configured_object {
     use super::*;
@@ -224,7 +225,10 @@ mod steam_configuration_configured_object {
             Ok(Vec::new())
         }
 
-        async fn update_server_list(&self, _endpoints: Vec<ServerRecord>) -> Result<(), SteamError> {
+        async fn update_server_list(
+            &self,
+            _endpoints: Vec<ServerRecord>,
+        ) -> Result<(), SteamError> {
             Ok(())
         }
     }
@@ -274,7 +278,10 @@ mod steam_configuration_configured_object {
 
     #[test]
     fn connection_timeout_is_configured() {
-        assert_eq!(configuration().connection_timeout(), Duration::from_secs(60));
+        assert_eq!(
+            configuration().connection_timeout(),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]
@@ -311,7 +318,10 @@ mod steam_configuration_configured_object {
             configuration.machine_info_provider()
         ));
 
-        assert!(Arc::ptr_eq(configuration.machine_info_provider(), &machine_clone));
+        assert!(Arc::ptr_eq(
+            configuration.machine_info_provider(),
+            &machine_clone
+        ));
     }
 
     #[test]
@@ -330,7 +340,10 @@ mod steam_configuration_configured_object {
             b.with_server_list_provider(server.clone());
         });
 
-        assert!(Arc::ptr_eq(configuration.server_list_provider(), &server_clone));
+        assert!(Arc::ptr_eq(
+            configuration.server_list_provider(),
+            &server_clone
+        ));
     }
 
     #[test]
@@ -363,5 +376,191 @@ mod steam_configuration_configured_object {
     #[test]
     fn no_web_api_key() {
         assert_eq!(configuration().web_api_key(), "T0PS3kR1t");
+    }
+}
+
+/// CDN-purpose clients built by [`default_http_client_factory`] must not leak
+/// the token-bearing URL through redirects or the Referer header, while the
+/// other purposes keep reqwest's defaults.
+mod http_client_factory_redirects {
+    use super::*;
+
+    /// Reads an HTTP request head (through the blank line) from `socket`.
+    async fn read_request_head(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+
+        while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            }
+        }
+
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    /// Binds a test HTTP listener on the loopback interface.
+    async fn listener() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the redirect test listener binds");
+        let address = listener.local_addr().expect("the redirect test address");
+
+        (listener, address)
+    }
+
+    /// Looks a request header up by its case-insensitive name.
+    fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request.lines().find_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            if header.trim().eq_ignore_ascii_case(name) {
+                Some(value.trim())
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn default_factory_builds_a_client_for_every_purpose() {
+        let factory = default_http_client_factory();
+
+        for purpose in [
+            HttpClientPurpose::CMWebSocket,
+            HttpClientPurpose::WebAPI,
+            HttpClientPurpose::CDN,
+        ] {
+            let _client = factory(purpose);
+        }
+    }
+
+    #[tokio::test]
+    async fn cdn_purpose_client_refuses_a_cross_origin_redirect() {
+        let (origin_listener, origin_address) = listener().await;
+        let (collector_listener, collector_address) = listener().await;
+
+        let origin = tokio::spawn(async move {
+            let (mut socket, _) = origin_listener
+                .accept()
+                .await
+                .expect("the CDN request arrives");
+            let _ = read_request_head(&mut socket).await;
+
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{collector_address}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let collector = tokio::spawn(async move {
+            let accepted =
+                tokio::time::timeout(Duration::from_millis(500), collector_listener.accept()).await;
+
+            match accepted {
+                Ok(Ok((mut socket, _))) => {
+                    let request = read_request_head(&mut socket).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    Some(request)
+                }
+                _ => None,
+            }
+        });
+
+        let client = default_http_client_factory()(HttpClientPurpose::CDN);
+        let result = client
+            .get(format!(
+                "http://{origin_address}/depot/1/chunk/ab?cdn_authtoken=secret"
+            ))
+            .send()
+            .await;
+
+        assert!(
+            result.is_err(),
+            "the CDN client must refuse a redirect to another origin, got: {:?}",
+            result.map(|response| response.status())
+        );
+
+        let collected = collector.await.expect("the collector task completes");
+        assert!(
+            collected.is_none(),
+            "the token-bearing request must not reach the redirect target, got: {collected:?}"
+        );
+
+        origin.await.expect("the origin task completes");
+    }
+
+    /// Sends one request through `client` to a loopback server that redirects
+    /// it to `/final` on the same origin. Returns the final status and the
+    /// redirected request's head.
+    async fn follow_same_origin_redirect(
+        client: &reqwest::Client,
+    ) -> (reqwest::StatusCode, String) {
+        let (listener, address) = listener().await;
+
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.expect("the first request arrives");
+            let _ = read_request_head(&mut first).await;
+            let _ = first
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = first.shutdown().await;
+
+            let (mut second, _) = listener
+                .accept()
+                .await
+                .expect("the redirected request arrives");
+            let request = read_request_head(&mut second).await;
+            let _ = second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = second.shutdown().await;
+
+            request
+        });
+
+        let response = client
+            .get(format!(
+                "http://{address}/depot/1/chunk/ab?cdn_authtoken=secret"
+            ))
+            .send()
+            .await
+            .expect("the same-origin redirect is followed");
+        let status = response.status();
+        let second_request = server.await.expect("the server task completes");
+
+        (status, second_request)
+    }
+
+    #[tokio::test]
+    async fn cdn_purpose_client_omits_referer_on_a_same_origin_redirect() {
+        let client = default_http_client_factory()(HttpClientPurpose::CDN);
+        let (status, second_request) = follow_same_origin_redirect(&client).await;
+
+        assert_eq!(reqwest::StatusCode::OK, status);
+        assert_eq!(
+            None,
+            header_value(&second_request, "referer"),
+            "the CDN client must not echo the token-bearing URL in a Referer header"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_api_purpose_client_keeps_reqwest_redirect_defaults() {
+        let client = default_http_client_factory()(HttpClientPurpose::WebAPI);
+        let (status, second_request) = follow_same_origin_redirect(&client).await;
+
+        assert_eq!(reqwest::StatusCode::OK, status);
+        assert!(
+            header_value(&second_request, "referer").is_some(),
+            "non-CDN clients keep reqwest's Referer default, got request: {second_request}"
+        );
     }
 }

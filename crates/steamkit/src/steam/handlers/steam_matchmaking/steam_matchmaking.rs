@@ -70,7 +70,10 @@ impl Drop for ManipulationGuard<'_> {
 const MAX_LOBBIES_PER_RESPONSE: usize = 1000;
 
 /// The most members read from one lobby-data message.
-const MAX_LOBBY_MEMBERS: usize = 1024;
+pub(super) const MAX_LOBBY_MEMBERS: usize = 1024;
+
+/// The longest persona name retained for a lobby member.
+pub(super) const MAX_PERSONA_NAME_LEN: usize = 256;
 
 /// A lobby request whose response is still expected.
 #[derive(Clone, Debug)]
@@ -79,6 +82,16 @@ enum PendingLobbyRequest {
     GetLobbyList { app_id: u32, max_lobbies: i32 },
     /// A `get_lobby_data` request: the app and lobby it was for.
     GetLobbyData {
+        app_id: u32,
+        lobby_steam_id: SteamID,
+    },
+    /// A `join_lobby` request: the app and lobby it was for.
+    JoinLobby {
+        app_id: u32,
+        lobby_steam_id: SteamID,
+    },
+    /// A `leave_lobby` request: the app and lobby it was for.
+    LeaveLobby {
         app_id: u32,
         lobby_steam_id: SteamID,
     },
@@ -408,6 +421,15 @@ impl SteamMatchmaking {
 
         let job = client.start_job::<JoinLobbyCallback>(job_id);
 
+        self.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::JoinLobby {
+                app_id,
+                lobby_steam_id,
+            },
+        );
+        let _guard = PendingLobbyGuard::new(&self.pending_lobby_requests, job_id);
+
         if let Err(error) = self.send(&mut join_lobby, app_id) {
             return Err(error);
         }
@@ -436,6 +458,15 @@ impl SteamMatchmaking {
         leave_lobby.set_source_job_id(job_id);
 
         let job = client.start_job::<LeaveLobbyCallback>(job_id);
+
+        self.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::LeaveLobby {
+                app_id,
+                lobby_steam_id,
+            },
+        );
+        let _guard = PendingLobbyGuard::new(&self.pending_lobby_requests, job_id);
 
         if let Err(error) = self.send(&mut leave_lobby, app_id) {
             return Err(error);
@@ -555,7 +586,10 @@ impl SteamMatchmaking {
 
                     let members = vec![Member::new(
                         steam_id.unwrap_or_default(),
-                        create_lobby.persona_name_owner.clone().unwrap_or_default(),
+                        truncate_str(
+                            create_lobby.persona_name_owner.as_deref().unwrap_or_default(),
+                            MAX_PERSONA_NAME_LEN,
+                        ),
                         None,
                     )];
 
@@ -790,33 +824,53 @@ impl SteamMatchmaking {
             ClientMsgProtobuf::<CMsgClientMmsJoinLobbyResponse>::from_packet(packet_msg)?;
         let body = response.body();
         let job_id = response.target_job_id();
-        let app_id = body.app_id.unwrap_or(0);
+
+        // Unsolicited join responses must not grow the cache or the callback
+        // queue: accept only the reply to our own join_lobby request. The
+        // cache key and the callback are bound to the ids we asked for, never
+        // the peer-supplied body ids, so a reply cannot create entries under
+        // another app or lobby.
+        let requested = self
+            .pending_lobby_requests
+            .get(&job_id)
+            .and_then(|request| match &*request {
+                PendingLobbyRequest::JoinLobby {
+                    app_id,
+                    lobby_steam_id,
+                } => Some((*app_id, *lobby_steam_id)),
+                _ => None,
+            });
+
+        let Some((app_id, lobby_steam_id)) = requested else {
+            return Ok(());
+        };
+        self.pending_lobby_requests.remove(&job_id);
 
         let mut joined_lobby: Option<Lobby> = None;
 
         if body.steam_id_lobby.is_some() {
-            let mut members = Vec::with_capacity(body.members.len());
+            let mut members = Vec::with_capacity(body.members.len().min(MAX_LOBBY_MEMBERS));
 
-            for member in &body.members {
+            for member in body.members.iter().take(MAX_LOBBY_MEMBERS) {
                 let metadata =
                     Lobby::decode_metadata(&member.metadata, member.metadata_kv.as_deref())?;
 
                 members.push(Member::new(
                     SteamID::from_id(member.steam_id.unwrap_or(0)),
-                    member.persona_name.clone().unwrap_or_default(),
+                    truncate_str(
+                        member.persona_name.as_deref().unwrap_or_default(),
+                        MAX_PERSONA_NAME_LEN,
+                    ),
                     Some(metadata),
                 ));
             }
 
-            let cached_lobby = self.lobby_cache.get_lobby(
-                app_id,
-                SteamID::from_id(body.steam_id_lobby.unwrap_or(0)),
-            );
+            let cached_lobby = self.lobby_cache.get_lobby(app_id, lobby_steam_id);
 
             let metadata = Lobby::decode_metadata(&body.metadata, body.metadata_kv.as_deref())?;
 
             let lobby = Lobby::new(
-                SteamID::from_id(body.steam_id_lobby.unwrap_or(0)),
+                lobby_steam_id,
                 lobby_type_of(body.lobby_type),
                 body.lobby_flags.unwrap_or(0),
                 Some(SteamID::from_id(body.steam_id_owner.unwrap_or(0))),
@@ -852,16 +906,33 @@ impl SteamMatchmaking {
         let response =
             ClientMsgProtobuf::<CMsgClientMmsLeaveLobbyResponse>::from_packet(packet_msg)?;
         let body = response.body();
+        let job_id = response.target_job_id();
+
+        // Only the reply to our own leave_lobby request is processed; an
+        // unsolicited one must not clear the cached lobby or post a callback.
+        let requested = self
+            .pending_lobby_requests
+            .get(&job_id)
+            .and_then(|request| match &*request {
+                PendingLobbyRequest::LeaveLobby {
+                    app_id,
+                    lobby_steam_id,
+                } => Some((*app_id, *lobby_steam_id)),
+                _ => None,
+            });
+
+        let Some((requested_app_id, requested_lobby_id)) = requested else {
+            return Ok(());
+        };
+        self.pending_lobby_requests.remove(&job_id);
 
         if is_ok(body.eresult) {
-            self.lobby_cache.clear_lobby_members(
-                body.app_id.unwrap_or(0),
-                SteamID::from_id(body.steam_id_lobby.unwrap_or(0)),
-            );
+            self.lobby_cache
+                .clear_lobby_members(requested_app_id, requested_lobby_id);
         }
 
         client.post_callback(Box::new(LeaveLobbyCallback::new(
-            response.target_job_id(),
+            job_id,
             body.app_id.unwrap_or(0),
             result_of(body.eresult),
             SteamID::from_id(body.steam_id_lobby.unwrap_or(0)),
@@ -921,7 +992,10 @@ impl SteamMatchmaking {
 
                 members.push(Member::new(
                     SteamID::from_id(member.steam_id.unwrap_or(0)),
-                    member.persona_name.clone().unwrap_or_default(),
+                    truncate_str(
+                        member.persona_name.as_deref().unwrap_or_default(),
+                        MAX_PERSONA_NAME_LEN,
+                    ),
                     Some(metadata),
                 ));
             }
@@ -966,17 +1040,9 @@ impl SteamMatchmaking {
         let app_id = body.app_id.unwrap_or(0);
         let lobby_steam_id = SteamID::from_id(body.steam_id_lobby.unwrap_or(0));
 
-        let Some(lobby) = self.lobby_cache.get_lobby(app_id, lobby_steam_id) else {
-            return Ok(());
-        };
-
-        if lobby.members().is_empty() {
-            return Ok(());
-        }
-
-        let joining_member = self.lobby_cache.add_lobby_member(
+        let joining_member = self.lobby_cache.add_cached_lobby_member(
             app_id,
-            &lobby,
+            lobby_steam_id,
             SteamID::from_id(body.steam_id_user.unwrap_or(0)),
             body.persona_name.as_deref().unwrap_or_default(),
         );
@@ -1075,6 +1141,20 @@ impl ClientMsgHandler for SteamMatchmaking {
     }
 }
 
+/// Truncates a peer-supplied string to `max` bytes on a character boundary.
+pub(super) fn truncate_str(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_string();
+    }
+
+    let mut end = max;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    value[..end].to_string()
+}
+
 /// Our public IP address, or the unspecified address if it isn't known yet.
 fn public_ip_of(client: &SteamClient) -> IpAddr {
     client
@@ -1101,7 +1181,8 @@ fn lobby_type_of(lobby_type: Option<i32>) -> ELobbyType {
 mod tests {
     use super::*;
     use steamkit_protos::steam::{
-        c_msg_client_mms_get_lobby_list_response, c_msg_client_mms_lobby_data,
+        c_msg_client_mms_get_lobby_list_response, c_msg_client_mms_join_lobby_response,
+        c_msg_client_mms_lobby_data,
     };
 
     use crate::base::client_msg::IClientMsg;
@@ -1319,5 +1400,554 @@ mod tests {
                 SteamID::from_id(MAX_LOBBIES_PER_RESPONSE as u64 + 1)
             )
             .is_none());
+    }
+
+    fn test_member(index: u64, name: &str) -> Member {
+        Member::new(SteamID::from_id(76561197960265728 + index), name, None)
+    }
+
+    fn cached_lobby(lobby_id: SteamID, members: Vec<Member>, max_members: i32) -> Lobby {
+        Lobby::new(
+            lobby_id,
+            ELobbyType::Private,
+            0,
+            Some(SteamID::from_id(1)),
+            None,
+            max_members,
+            members.len() as i32,
+            Some(members),
+            None,
+            None,
+        )
+    }
+
+    fn join_response(
+        lobby_id: SteamID,
+        members: usize,
+        persona_name: &str,
+    ) -> CMsgClientMmsJoinLobbyResponse {
+        CMsgClientMmsJoinLobbyResponse {
+            app_id: Some(APP_ID),
+            steam_id_lobby: Some(lobby_id.convert_to_u64()),
+            chat_room_enter_response: Some(EChatRoomEnterResponse::Success.value()),
+            max_members: Some(MAX_LOBBY_MEMBERS as i32),
+            lobby_type: Some(ELobbyType::Private.value()),
+            steam_id_owner: Some(1),
+            members: (0..members)
+                .map(|index| c_msg_client_mms_join_lobby_response::Member {
+                    steam_id: Some(76561197960265728 + index as u64),
+                    persona_name: Some(persona_name.to_string()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn user_joined(
+        lobby_id: SteamID,
+        user: u64,
+        persona_name: &str,
+    ) -> CMsgClientMmsUserJoinedLobby {
+        CMsgClientMmsUserJoinedLobby {
+            app_id: Some(APP_ID),
+            steam_id_lobby: Some(lobby_id.convert_to_u64()),
+            steam_id_user: Some(76561197960265728 + user),
+            persona_name: Some(persona_name.to_string()),
+        }
+    }
+
+    fn leave_response(lobby_id: SteamID) -> CMsgClientMmsLeaveLobbyResponse {
+        CMsgClientMmsLeaveLobbyResponse {
+            app_id: Some(APP_ID),
+            steam_id_lobby: Some(lobby_id.convert_to_u64()),
+            eresult: Some(EResult::OK.value()),
+        }
+    }
+
+    #[tokio::test]
+    async fn unsolicited_join_lobby_response_is_ignored() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(10);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSJoinLobbyResponse,
+                    None,
+                    join_response(lobby_id, 3, "member"),
+                ),
+            )
+            .await
+            .expect("join lobby response must be handled");
+
+        assert!(handler.get_lobby(APP_ID, lobby_id).is_none());
+        assert!(client.get_callback().is_none());
+        assert!(handler.pending_lobby_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn join_lobby_response_for_another_pending_request_is_ignored() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(11);
+        let job_id = JobID::from_value(80);
+
+        handler.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::GetLobbyData {
+                app_id: APP_ID,
+                lobby_steam_id: lobby_id,
+            },
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSJoinLobbyResponse,
+                    Some(job_id),
+                    join_response(lobby_id, 3, "member"),
+                ),
+            )
+            .await
+            .expect("join lobby response must be handled");
+
+        assert!(handler.get_lobby(APP_ID, lobby_id).is_none());
+        assert!(client.get_callback().is_none());
+        assert_eq!(handler.pending_lobby_requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn requested_join_lobby_response_is_capped_and_truncated() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(12);
+        let job_id = JobID::from_value(81);
+        let long_name = "n".repeat(MAX_PERSONA_NAME_LEN * 2);
+
+        handler.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::JoinLobby {
+                app_id: APP_ID,
+                lobby_steam_id: lobby_id,
+            },
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSJoinLobbyResponse,
+                    Some(job_id),
+                    join_response(lobby_id, MAX_LOBBY_MEMBERS + 10, &long_name),
+                ),
+            )
+            .await
+            .expect("join lobby response must be handled");
+
+        assert!(handler.pending_lobby_requests.is_empty());
+
+        let lobby = handler
+            .get_lobby(APP_ID, lobby_id)
+            .expect("the requested lobby is cached");
+        assert_eq!(lobby.members().len(), MAX_LOBBY_MEMBERS);
+        assert!(lobby
+            .members()
+            .iter()
+            .all(|member| member.persona_name().len() == MAX_PERSONA_NAME_LEN));
+
+        let callback = client
+            .get_callback()
+            .expect("a JoinLobbyCallback is posted for a requested join");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<JoinLobbyCallback>()
+            .expect("the callback is a JoinLobbyCallback");
+        assert_eq!(callback.app_id(), APP_ID);
+        assert_eq!(
+            callback.chat_room_enter_response().value(),
+            EChatRoomEnterResponse::Success.value()
+        );
+        let callback_lobby = callback.lobby().expect("the join succeeded");
+        assert_eq!(callback_lobby.members().len(), MAX_LOBBY_MEMBERS);
+        assert!(callback_lobby
+            .members()
+            .iter()
+            .all(|member| member.persona_name().len() <= MAX_PERSONA_NAME_LEN));
+    }
+
+    #[tokio::test]
+    async fn join_lobby_response_uses_requested_ids_not_peer_supplied_ids() {
+        let (client, handler) = handler_and_client();
+        let requested_lobby_id = SteamID::from_id(14);
+        let other_lobby_id = SteamID::from_id(15);
+        let attacker_app_id = 9999;
+        let job_id = JobID::from_value(83);
+
+        handler.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::JoinLobby {
+                app_id: APP_ID,
+                lobby_steam_id: requested_lobby_id,
+            },
+        );
+
+        let mut response = join_response(other_lobby_id, 2, "member");
+        response.app_id = Some(attacker_app_id);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(EMsg::ClientMMSJoinLobbyResponse, Some(job_id), response),
+            )
+            .await
+            .expect("join lobby response must be handled");
+
+        assert!(handler.pending_lobby_requests.is_empty());
+        assert!(
+            handler.get_lobby(attacker_app_id, other_lobby_id).is_none(),
+            "the peer-supplied ids must not create cache entries"
+        );
+        assert!(handler.get_lobby(APP_ID, other_lobby_id).is_none());
+
+        let lobby = handler
+            .get_lobby(APP_ID, requested_lobby_id)
+            .expect("the lobby is cached under the requested ids");
+        assert_eq!(lobby.steam_id(), requested_lobby_id);
+
+        let callback = client
+            .get_callback()
+            .expect("a JoinLobbyCallback is posted for a requested join");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<JoinLobbyCallback>()
+            .expect("the callback is a JoinLobbyCallback");
+        assert_eq!(callback.app_id(), APP_ID);
+        let callback_lobby = callback.lobby().expect("the join succeeded");
+        assert_eq!(callback_lobby.steam_id(), requested_lobby_id);
+    }
+
+    #[tokio::test]
+    async fn failed_join_lobby_response_without_ids_completes_the_request() {
+        let (client, handler) = handler_and_client();
+        let requested_lobby_id = SteamID::from_id(16);
+        let job_id = JobID::from_value(84);
+
+        let job = client.job_manager().start_job::<JoinLobbyCallback>(job_id);
+        let task = job.to_task();
+
+        handler.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::JoinLobby {
+                app_id: APP_ID,
+                lobby_steam_id: requested_lobby_id,
+            },
+        );
+
+        let response = CMsgClientMmsJoinLobbyResponse {
+            chat_room_enter_response: Some(EChatRoomEnterResponse::Error.value()),
+            ..Default::default()
+        };
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(EMsg::ClientMMSJoinLobbyResponse, Some(job_id), response),
+            )
+            .await
+            .expect("join lobby response must be handled");
+
+        assert!(handler.pending_lobby_requests.is_empty());
+        assert!(handler.get_lobby(APP_ID, requested_lobby_id).is_none());
+
+        let callback = task
+            .wait()
+            .await
+            .expect("a failed join without ids still completes its job");
+        assert_eq!(callback.app_id(), APP_ID);
+        assert_eq!(
+            callback.chat_room_enter_response().value(),
+            EChatRoomEnterResponse::Error.value()
+        );
+        assert!(callback.lobby().is_none());
+    }
+
+    #[tokio::test]
+    async fn join_lobby_cleans_up_pending_request_when_send_fails() {
+        let (client, handler) = handler_and_client();
+        let friends = client
+            .get_handler::<SteamFriends>()
+            .expect("SteamFriends is registered by default");
+        let _ = friends.set_persona_name("local");
+        let lobby_id = SteamID::from_id(13);
+
+        let result = handler.join_lobby(APP_ID, lobby_id).await;
+
+        assert!(result.is_err());
+        assert!(handler.pending_lobby_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn user_joined_lobby_truncates_persona_name() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(20);
+        let long_name = "n".repeat(MAX_PERSONA_NAME_LEN * 2);
+
+        handler.lobby_cache.cache_lobby(
+            APP_ID,
+            cached_lobby(lobby_id, vec![test_member(0, "owner")], 0),
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSUserJoinedLobby,
+                    None,
+                    user_joined(lobby_id, 1, &long_name),
+                ),
+            )
+            .await
+            .expect("user joined must be handled");
+
+        let lobby = handler
+            .get_lobby(APP_ID, lobby_id)
+            .expect("the lobby is cached");
+        assert_eq!(lobby.members().len(), 2);
+        assert_eq!(lobby.members()[1].persona_name().len(), MAX_PERSONA_NAME_LEN);
+
+        let callback = client
+            .get_callback()
+            .expect("a UserJoinedLobbyCallback is posted");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<UserJoinedLobbyCallback>()
+            .expect("the callback is a UserJoinedLobbyCallback");
+        assert_eq!(callback.user().persona_name().len(), MAX_PERSONA_NAME_LEN);
+    }
+
+    #[tokio::test]
+    async fn user_joined_lobby_beyond_member_cap_is_ignored() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(21);
+        let members = (0..MAX_LOBBY_MEMBERS as u64)
+            .map(|index| test_member(index, "member"))
+            .collect();
+
+        handler
+            .lobby_cache
+            .cache_lobby(APP_ID, cached_lobby(lobby_id, members, 0));
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSUserJoinedLobby,
+                    None,
+                    user_joined(lobby_id, MAX_LOBBY_MEMBERS as u64, "late"),
+                ),
+            )
+            .await
+            .expect("user joined must be handled");
+
+        let lobby = handler
+            .get_lobby(APP_ID, lobby_id)
+            .expect("the lobby is cached");
+        assert_eq!(lobby.members().len(), MAX_LOBBY_MEMBERS);
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn user_joined_lobby_respects_lobby_max_members() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(22);
+
+        handler.lobby_cache.cache_lobby(
+            APP_ID,
+            cached_lobby(
+                lobby_id,
+                vec![test_member(0, "owner"), test_member(1, "member")],
+                2,
+            ),
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSUserJoinedLobby,
+                    None,
+                    user_joined(lobby_id, 2, "extra"),
+                ),
+            )
+            .await
+            .expect("user joined must be handled");
+
+        let lobby = handler
+            .get_lobby(APP_ID, lobby_id)
+            .expect("the lobby is cached");
+        assert_eq!(lobby.members().len(), 2);
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn duplicate_user_join_is_ignored() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(23);
+
+        handler.lobby_cache.cache_lobby(
+            APP_ID,
+            cached_lobby(lobby_id, vec![test_member(0, "owner")], 0),
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSUserJoinedLobby,
+                    None,
+                    user_joined(lobby_id, 1, "first"),
+                ),
+            )
+            .await
+            .expect("user joined must be handled");
+        assert!(client.get_callback().is_some());
+
+        for user in [0, 1] {
+            handler
+                .handle_msg(
+                    &client,
+                    &proto_packet(
+                        EMsg::ClientMMSUserJoinedLobby,
+                        None,
+                        user_joined(lobby_id, user, "duplicate"),
+                    ),
+                )
+                .await
+                .expect("duplicate user joined must be handled");
+        }
+
+        let lobby = handler
+            .get_lobby(APP_ID, lobby_id)
+            .expect("the lobby is cached");
+        assert_eq!(lobby.members().len(), 2);
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn user_joined_lobby_for_unknown_lobby_is_ignored() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(24);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSUserJoinedLobby,
+                    None,
+                    user_joined(lobby_id, 1, "member"),
+                ),
+            )
+            .await
+            .expect("user joined must be handled");
+
+        assert!(handler.get_lobby(APP_ID, lobby_id).is_none());
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn unsolicited_leave_lobby_response_is_ignored() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(30);
+
+        handler.lobby_cache.cache_lobby(
+            APP_ID,
+            cached_lobby(
+                lobby_id,
+                vec![test_member(0, "owner"), test_member(1, "member")],
+                0,
+            ),
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSLeaveLobbyResponse,
+                    None,
+                    leave_response(lobby_id),
+                ),
+            )
+            .await
+            .expect("leave lobby response must be handled");
+
+        let lobby = handler
+            .get_lobby(APP_ID, lobby_id)
+            .expect("the lobby is still cached");
+        assert_eq!(lobby.members().len(), 2);
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn requested_leave_lobby_response_clears_members_and_posts_callback() {
+        let (client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(31);
+        let job_id = JobID::from_value(82);
+
+        handler.lobby_cache.cache_lobby(
+            APP_ID,
+            cached_lobby(
+                lobby_id,
+                vec![test_member(0, "owner"), test_member(1, "member")],
+                0,
+            ),
+        );
+        handler.pending_lobby_requests.insert(
+            job_id,
+            PendingLobbyRequest::LeaveLobby {
+                app_id: APP_ID,
+                lobby_steam_id: lobby_id,
+            },
+        );
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSLeaveLobbyResponse,
+                    Some(job_id),
+                    leave_response(lobby_id),
+                ),
+            )
+            .await
+            .expect("leave lobby response must be handled");
+
+        assert!(handler.pending_lobby_requests.is_empty());
+        let lobby = handler
+            .get_lobby(APP_ID, lobby_id)
+            .expect("the lobby stays cached without members");
+        assert!(lobby.members().is_empty());
+
+        let callback = client
+            .get_callback()
+            .expect("a LeaveLobbyCallback is posted for a requested leave");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<LeaveLobbyCallback>()
+            .expect("the callback is a LeaveLobbyCallback");
+        assert_eq!(callback.app_id(), APP_ID);
+        assert_eq!(callback.lobby_steam_id(), lobby_id);
+        assert_eq!(callback.result().value(), EResult::OK.value());
+    }
+
+    #[tokio::test]
+    async fn leave_lobby_cleans_up_pending_request_when_send_fails() {
+        let (_client, handler) = handler_and_client();
+        let lobby_id = SteamID::from_id(32);
+
+        let result = handler.leave_lobby(APP_ID, lobby_id).await;
+
+        assert!(result.is_err());
+        assert!(handler.pending_lobby_requests.is_empty());
     }
 }

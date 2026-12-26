@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use steamkit::networking::steam3::protocol_type::ProtocolTypes;
+use steamkit::steam::discovery::basic_server_list::BasicServerList;
 use steamkit::steam::discovery::basic_server_list_proto::BasicServerListProto;
 use steamkit::steam::discovery::file_storage_server_list_provider::FileStorageServerListProvider;
 use steamkit::steam::discovery::i_server_list_provider::IServerListProvider;
@@ -165,6 +166,75 @@ async fn ignores_a_cache_file_over_the_size_limit() {
         .expect("an oversized file is ignored rather than decoded");
 
     assert!(servers.is_empty());
+
+    let _ = std::fs::remove_file(&filename);
+}
+
+#[tokio::test]
+async fn treats_a_corrupt_cache_file_as_empty() {
+    let filename = temporary_filename();
+
+    std::fs::write(&filename, [0xFFu8; 32]).expect("the corrupt cache file can be written");
+
+    let provider = FileStorageServerListProvider::new(&filename);
+    let servers = provider
+        .fetch_server_list()
+        .await
+        .expect("a corrupt file fails closed to an empty list");
+
+    assert!(servers.is_empty());
+
+    let _ = std::fs::remove_file(&filename);
+}
+
+#[tokio::test]
+async fn rejects_an_overlong_address_entry() {
+    let filename = temporary_filename();
+    let overlong = "a".repeat(256);
+    let list = BasicServerList::from_server_records(&[ServerRecord::create_server(
+        &overlong,
+        443,
+        ProtocolTypes::WEB_SOCKET,
+    )]);
+
+    std::fs::write(&filename, list.encode()).expect("the cache file can be written");
+
+    let provider = FileStorageServerListProvider::new(&filename);
+    let servers = provider
+        .fetch_server_list()
+        .await
+        .expect("an overlong entry fails closed to an empty list");
+
+    assert!(servers.is_empty());
+
+    let _ = std::fs::remove_file(&filename);
+}
+
+#[tokio::test]
+async fn skips_an_entry_with_unknown_protocol_bits() {
+    let filename = temporary_filename();
+    let invalid = BasicServerListProto::new(
+        "cmp1.steamserver.net".to_string(),
+        443,
+        ProtocolTypes(1 << 20),
+    );
+    let valid = BasicServerListProto::new(
+        "cmp2.steamserver.net".to_string(),
+        443,
+        ProtocolTypes::WEB_SOCKET,
+    );
+
+    std::fs::write(&filename, encode_list(&[invalid.encode(), valid.encode()]))
+        .expect("the cache file can be written");
+
+    let provider = FileStorageServerListProvider::new(&filename);
+    let servers = provider
+        .fetch_server_list()
+        .await
+        .expect("an invalid protocol mask is skipped, not fatal");
+
+    assert_eq!(1, servers.len());
+    assert_eq!("cmp2.steamserver.net", servers[0].get_host());
 
     let _ = std::fs::remove_file(&filename);
 }

@@ -16,7 +16,9 @@ use crate::proto_dumper::raw_options::{
     RawMessageDescriptor, RawServiceDescriptor,
 };
 use crate::proto_dumper::util::{
-    to_literal, to_literal_bytes, to_literal_double, to_literal_float, OptionList,
+    is_safe_output_name, is_valid_dotted_name, is_valid_escaped_bytes_literal, is_valid_identifier,
+    is_valid_import_path, is_valid_numeric_literal, is_valid_qualified_name, to_literal,
+    to_literal_bytes, to_literal_double, to_literal_float, OptionList,
 };
 
 /// The largest field number a protobuf message can use.
@@ -167,7 +169,8 @@ impl ProtobufDumper {
                     Some(TypeSource::Extension(extension.clone())),
                 );
 
-                if is_named_type(extension.r#type) && !extension.type_name.as_deref().unwrap_or("").is_empty()
+                if is_named_type(extension.r#type)
+                    && !extension.type_name.as_deref().unwrap_or("").is_empty()
                 {
                     self.record_type(
                         index,
@@ -216,7 +219,12 @@ impl ProtobufDumper {
 
                     let output_type = method.output_type.as_deref().unwrap_or("");
                     if !output_type.is_empty() {
-                        self.record_type(index, get_package_path(&package, output_type), None, None);
+                        self.record_type(
+                            index,
+                            get_package_path(&package, output_type),
+                            None,
+                            None,
+                        );
                     }
                 }
             }
@@ -286,16 +294,32 @@ impl ProtobufDumper {
         F: FnMut(&str, &str),
     {
         for index in 0..self.descriptors.len() {
-            let mut buffer = String::new();
-            self.dump_file_descriptor(index, &mut buffer);
+            let name = self.descriptors[index]
+                .proto
+                .name
+                .clone()
+                .unwrap_or_default();
+            if !is_safe_output_name(&name) {
+                println!("Skipping descriptor with unsafe file name '{name}'");
+                continue;
+            }
 
-            let name = self.descriptors[index].proto.name.clone().unwrap_or_default();
+            let mut buffer = String::new();
+            if !self.dump_file_descriptor(index, &mut buffer) {
+                continue;
+            }
+
             callback(&name, &buffer);
         }
     }
 
     /// Adds a type to the type map, or updates it when it is already known.
-    fn add_type(&mut self, name: String, owner: Option<usize>, source: Option<TypeSource>) -> usize {
+    fn add_type(
+        &mut self,
+        name: String,
+        owner: Option<usize>,
+        source: Option<TypeSource>,
+    ) -> usize {
         if let Some(&index) = self.protobuf_type_map_index.get(&name) {
             if source.is_some() {
                 let node = &mut self.protobuf_type_map[index];
@@ -334,7 +358,12 @@ impl ProtobufDumper {
     }
 
     /// Walks a message and everything it declares.
-    fn analyze_message(&mut self, message: &DescriptorProto, file_index: usize, package_path: &str) {
+    fn analyze_message(
+        &mut self,
+        message: &DescriptorProto,
+        file_index: usize,
+        package_path: &str,
+    ) {
         let name = message.name.as_deref().unwrap_or("");
 
         self.record_type(
@@ -424,7 +453,9 @@ impl ProtobufDumper {
                 }
 
                 if let Some(&known) = self.protobuf_map_index.get(&dependency) {
-                    self.protobuf_map[index].dependencies.push(DependencyRef::Known(known));
+                    self.protobuf_map[index]
+                        .dependencies
+                        .push(DependencyRef::Known(known));
                     continue;
                 }
 
@@ -460,8 +491,7 @@ impl ProtobufDumper {
 
         for node in self.missing_files.clone() {
             let index = self.protobuf_map.len();
-            self.protobuf_map_index
-                .insert(node.name.clone(), index);
+            self.protobuf_map_index.insert(node.name.clone(), index);
             self.protobuf_map.push(node);
         }
     }
@@ -491,7 +521,8 @@ impl ProtobufDumper {
         let dependencies: Vec<String> = if depth == 0 {
             proto.dependency.clone()
         } else {
-            proto.public_dependency
+            proto
+                .public_dependency
                 .iter()
                 .filter_map(|index| proto.dependency.get(*index as usize).cloned())
                 .collect()
@@ -516,10 +547,27 @@ impl ProtobufDumper {
     }
 
     /// Writes a single file descriptor as `.proto` source.
-    fn dump_file_descriptor(&mut self, index: usize, buffer: &mut String) {
+    ///
+    /// Returns false when a file level name (import or package) is not valid
+    /// protobuf syntax; nothing is written in that case.
+    fn dump_file_descriptor(&mut self, index: usize, buffer: &mut String) -> bool {
         let proto = self.descriptors[index].proto.clone();
         let raw = self.raw_files[index].clone();
+        let source_name = proto.name.clone().unwrap_or_default();
         let mut marker = false;
+
+        for dependency in &proto.dependency {
+            if !is_valid_import_path(dependency) {
+                println!("Invalid import path '{dependency}' in {source_name}");
+                return false;
+            }
+        }
+
+        let package = proto.package.clone().unwrap_or_default();
+        if !package.is_empty() && !is_valid_dotted_name(&package) {
+            println!("Invalid package name '{package}' in {source_name}");
+            return false;
+        }
 
         let syntax = proto.syntax.clone().unwrap_or_default();
         if !syntax.is_empty() {
@@ -537,7 +585,7 @@ impl ProtobufDumper {
                 ""
             };
 
-            buffer.push_str(&format!("import {modifier}\"{dependency}\";\n"));
+            buffer.push_str(&format!("import {modifier}{};\n", to_literal(dependency)));
             marker = true;
         }
 
@@ -545,7 +593,6 @@ impl ProtobufDumper {
         let has_heading = marker;
         self.option_imports.clear();
 
-        let package = proto.package.clone().unwrap_or_default();
         if !package.is_empty() {
             append_heading_space(buffer, &mut marker);
             buffer.push_str(&format!("package {package};\n"));
@@ -599,7 +646,7 @@ impl ProtobufDumper {
         if !self.option_imports.is_empty() {
             let mut imports = String::new();
             for import in &self.option_imports {
-                imports.push_str(&format!("import \"{import}\";\n"));
+                imports.push_str(&format!("import {};\n", to_literal(import)));
             }
 
             if !has_heading && imports_end < buffer.len() {
@@ -608,6 +655,8 @@ impl ProtobufDumper {
 
             buffer.insert_str(imports_end, &imports);
         }
+
+        true
     }
 
     /// Writes the extensions of a file or a message.
@@ -636,14 +685,24 @@ impl ProtobufDumper {
                 continue;
             }
 
+            if !is_valid_qualified_name(&extendee) {
+                println!(
+                    "Invalid extendee '{extendee}' in {}",
+                    source.name.as_deref().unwrap_or("")
+                );
+                continue;
+            }
+
             append_heading_space(buffer, marker);
             buffer.push_str(&format!("{levelspace}extend {extendee} {{\n"));
 
             for index in indices {
                 let raw = raws.get(index).cloned().unwrap_or_default();
-                let declaration =
-                    self.build_descriptor_declaration(source, &fields[index], &raw, true);
-                buffer.push_str(&format!("{levelspace}\t{declaration}\n"));
+                if let Some(declaration) =
+                    self.build_descriptor_declaration(source, &fields[index], &raw, true)
+                {
+                    buffer.push_str(&format!("{levelspace}\t{declaration}\n"));
+                }
             }
 
             buffer.push_str(&format!("{levelspace}}}\n"));
@@ -663,12 +722,18 @@ impl ProtobufDumper {
     ) {
         let levelspace = "\t".repeat(level);
         let mut inner_marker = false;
+        let name = proto.name.as_deref().unwrap_or("");
+
+        if !is_valid_identifier(name) {
+            println!(
+                "Invalid message name '{name}' in {}",
+                source.name.as_deref().unwrap_or("")
+            );
+            return;
+        }
 
         append_heading_space(buffer, marker);
-        buffer.push_str(&format!(
-            "{levelspace}message {} {{\n",
-            proto.name.as_deref().unwrap_or("")
-        ));
+        buffer.push_str(&format!("{levelspace}message {name} {{\n"));
 
         let mut options = OptionList::new();
         self.dump_message_options(
@@ -742,11 +807,15 @@ impl ProtobufDumper {
                 continue;
             }
 
-            root_field_count += 1;
             let raw_field = raw_fields.get(index).cloned().unwrap_or_default();
+            let Some(declaration) =
+                self.build_descriptor_declaration(source, field, &raw_field, true)
+            else {
+                continue;
+            };
+
+            root_field_count += 1;
             append_heading_space(buffer, &mut inner_marker);
-            let declaration =
-                self.build_descriptor_declaration(source, field, &raw_field, true);
             buffer.push_str(&format!("{levelspace}\t{declaration}\n"));
         }
 
@@ -770,11 +839,17 @@ impl ProtobufDumper {
                 continue;
             }
 
+            let oneof_name = oneof.name.as_deref().unwrap_or("");
+            if !is_valid_identifier(oneof_name) {
+                println!(
+                    "Invalid oneof name '{oneof_name}' in {}",
+                    source.name.as_deref().unwrap_or("")
+                );
+                continue;
+            }
+
             append_heading_space(buffer, &mut inner_marker);
-            buffer.push_str(&format!(
-                "{levelspace}\toneof {} {{\n",
-                oneof.name.as_deref().unwrap_or("")
-            ));
+            buffer.push_str(&format!("{levelspace}\toneof {oneof_name} {{\n"));
 
             let raw_oneof = raw_oneofs.get(index).cloned().unwrap_or_default();
             let mut oneof_options = OptionList::new();
@@ -791,9 +866,11 @@ impl ProtobufDumper {
 
             for (field_index, field) in fields {
                 let raw_field = raw_fields.get(field_index).cloned().unwrap_or_default();
-                let declaration =
-                    self.build_descriptor_declaration(source, field, &raw_field, false);
-                buffer.push_str(&format!("{levelspace}\t\t{declaration}\n"));
+                if let Some(declaration) =
+                    self.build_descriptor_declaration(source, field, &raw_field, false)
+                {
+                    buffer.push_str(&format!("{levelspace}\t\t{declaration}\n"));
+                }
             }
 
             buffer.push_str(&format!("{levelspace}\t}}\n"));
@@ -859,12 +936,18 @@ impl ProtobufDumper {
         marker: &mut bool,
     ) {
         let levelspace = "\t".repeat(level);
+        let name = proto.name.as_deref().unwrap_or("");
+
+        if !is_valid_identifier(name) {
+            println!(
+                "Invalid enum name '{name}' in {}",
+                source.name.as_deref().unwrap_or("")
+            );
+            return;
+        }
 
         append_heading_space(buffer, marker);
-        buffer.push_str(&format!(
-            "{levelspace}enum {} {{\n",
-            proto.name.as_deref().unwrap_or("")
-        ));
+        buffer.push_str(&format!("{levelspace}enum {name} {{\n"));
 
         let mut options = OptionList::new();
         self.dump_enum_options(
@@ -880,6 +963,15 @@ impl ProtobufDumper {
 
         let raw_values = raw.values();
         for (index, enum_value) in proto.value.iter().enumerate() {
+            let value_name = enum_value.name.as_deref().unwrap_or("");
+            if !is_valid_identifier(value_name) {
+                println!(
+                    "Invalid enum value name '{value_name}' in {}",
+                    source.name.as_deref().unwrap_or("")
+                );
+                continue;
+            }
+
             let raw_value = raw_values.get(index).cloned().unwrap_or_default();
             let mut value_options = OptionList::new();
             self.dump_enum_value_options(
@@ -891,8 +983,7 @@ impl ProtobufDumper {
 
             let parameters = format_parameters(&value_options);
             buffer.push_str(&format!(
-                "{levelspace}\t{} = {}{};\n",
-                enum_value.name.as_deref().unwrap_or(""),
+                "{levelspace}\t{value_name} = {}{};\n",
                 enum_value.number.unwrap_or(0),
                 parameters
             ));
@@ -927,12 +1018,18 @@ impl ProtobufDumper {
         marker: &mut bool,
     ) {
         let mut inner_marker = false;
+        let name = service.name.as_deref().unwrap_or("");
+
+        if !is_valid_identifier(name) {
+            println!(
+                "Invalid service name '{name}' in {}",
+                source.name.as_deref().unwrap_or("")
+            );
+            return;
+        }
 
         append_heading_space(buffer, marker);
-        buffer.push_str(&format!(
-            "service {} {{\n",
-            service.name.as_deref().unwrap_or("")
-        ));
+        buffer.push_str(&format!("service {name} {{\n"));
 
         let mut root_options = OptionList::new();
         self.dump_service_options(
@@ -952,6 +1049,25 @@ impl ProtobufDumper {
 
         let raw_methods = raw.methods();
         for (index, method) in service.method.iter().enumerate() {
+            let method_name = method.name.as_deref().unwrap_or("");
+            if !is_valid_identifier(method_name) {
+                println!(
+                    "Invalid method name '{method_name}' in {}",
+                    source.name.as_deref().unwrap_or("")
+                );
+                continue;
+            }
+
+            let input_type = method.input_type.as_deref().unwrap_or("");
+            let output_type = method.output_type.as_deref().unwrap_or("");
+            if !is_valid_qualified_name(input_type) || !is_valid_qualified_name(output_type) {
+                println!(
+                    "Invalid method type in '{method_name}' of {}",
+                    source.name.as_deref().unwrap_or("")
+                );
+                continue;
+            }
+
             let client_streaming = if method.client_streaming == Some(true) {
                 "stream "
             } else {
@@ -964,12 +1080,7 @@ impl ProtobufDumper {
             };
 
             let declaration = format!(
-                "\trpc {} ({}{}) returns ({}{})",
-                method.name.as_deref().unwrap_or(""),
-                client_streaming,
-                method.input_type.as_deref().unwrap_or(""),
-                server_streaming,
-                method.output_type.as_deref().unwrap_or("")
+                "\trpc {method_name} ({client_streaming}{input_type}) returns ({server_streaming}{output_type})"
             );
 
             let raw_method = raw_methods.get(index).cloned().unwrap_or_default();
@@ -1002,14 +1113,29 @@ impl ProtobufDumper {
     }
 
     /// Builds the declaration of a single field.
+    ///
+    /// Returns `None` when the field name, type name or default value is not
+    /// valid protobuf syntax; the field is skipped in that case.
     fn build_descriptor_declaration(
         &mut self,
         source: &FileDescriptorProto,
         field: &FieldDescriptorProto,
         raw: &RawFieldDescriptor,
         emit_field_label: bool,
-    ) -> String {
+    ) -> Option<String> {
+        let source_name = source.name.as_deref().unwrap_or("");
+        let field_name = field.name.as_deref().unwrap_or("");
+        if !is_valid_identifier(field_name) {
+            println!("Invalid field name '{field_name}' in {source_name}");
+            return None;
+        }
+
         let mut type_name = resolve_type(field);
+        if is_named_type(field.r#type) && !is_valid_qualified_name(&type_name) {
+            println!("Invalid type name '{type_name}' for field '{field_name}' in {source_name}");
+            return None;
+        }
+
         let mut options = OptionList::new();
         let is_proto2 = source
             .syntax
@@ -1019,9 +1145,40 @@ impl ProtobufDumper {
 
         if let Some(default_value) = &field.default_value {
             let value = match field_type(field) {
-                Some(Type::String) => to_literal(default_value),
-                Some(Type::Bytes) => format!("\"{default_value}\""),
-                _ => default_value.clone(),
+                Some(Type::String) => Some(to_literal(default_value)),
+                Some(Type::Bytes) => {
+                    if is_valid_escaped_bytes_literal(default_value) {
+                        Some(format!("\"{default_value}\""))
+                    } else {
+                        None
+                    }
+                }
+                Some(Type::Enum) => {
+                    if is_valid_identifier(default_value) {
+                        Some(default_value.clone())
+                    } else {
+                        None
+                    }
+                }
+                Some(Type::Bool) => {
+                    if default_value == "true" || default_value == "false" {
+                        Some(default_value.clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    if is_valid_numeric_literal(default_value) {
+                        Some(default_value.clone())
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let Some(value) = value else {
+                println!("Invalid default value for field '{field_name}' in {source_name}");
+                return None;
             };
 
             options.add("default", value);
@@ -1079,13 +1236,12 @@ impl ProtobufDumper {
         }
 
         declaration.push_str(&format!(
-            "{type_name} {} = {}{};",
-            field.name.as_deref().unwrap_or(""),
+            "{type_name} {field_name} = {}{};",
             field.number.unwrap_or(0),
             parameters
         ));
 
-        declaration
+        Some(declaration)
     }
 
     /// Returns the key and value types of a map field.
@@ -1110,11 +1266,14 @@ impl ProtobufDumper {
 
         let key = message.field.iter().find(|field| field.number == Some(1));
         let value = message.field.iter().find(|field| field.number == Some(2));
+        let key = key.map(resolve_type).unwrap_or_default();
+        let value = value.map(resolve_type).unwrap_or_default();
 
-        Some((
-            key.map(resolve_type).unwrap_or_default(),
-            value.map(resolve_type).unwrap_or_default(),
-        ))
+        if !is_valid_qualified_name(&key) || !is_valid_qualified_name(&value) {
+            return None;
+        }
+
+        Some((key, value))
     }
 
     /// Returns the name of the first value of the enum a field refers to.
@@ -1127,10 +1286,12 @@ impl ProtobufDumper {
             _ => return None,
         };
 
-        enum_descriptor
+        let name = enum_descriptor
             .value
             .first()
-            .map(|value| value.name.clone().unwrap_or_default())
+            .map(|value| value.name.clone().unwrap_or_default())?;
+
+        is_valid_identifier(&name).then_some(name)
     }
 
     /// Writes the options of a file.
@@ -1416,7 +1577,8 @@ impl ProtobufDumper {
                 let standard = standard_option_fields(type_name);
 
                 for field in &options_proto.field {
-                    if field.name.as_deref() == Some("uninterpreted_option") {
+                    let field_name = field.name.as_deref().unwrap_or("");
+                    if field_name == "uninterpreted_option" {
                         continue;
                     }
 
@@ -1427,13 +1589,13 @@ impl ProtobufDumper {
                         continue;
                     }
 
+                    if !is_valid_identifier(field_name) {
+                        println!("Invalid option field name '{field_name}' in {source_name}");
+                        continue;
+                    }
+
                     if let Some(options) = options {
-                        self.dump_options_field_recursive(
-                            field,
-                            options,
-                            out,
-                            field.name.as_deref().unwrap_or(""),
-                        );
+                        self.dump_options_field_recursive(field, options, out, field_name);
                     }
                 }
 
@@ -1445,7 +1607,13 @@ impl ProtobufDumper {
                                 .as_ref()
                                 .and_then(|proto| proto.name.clone())
                             {
-                                self.option_imports.insert(name);
+                                if is_valid_import_path(&name) {
+                                    self.option_imports.insert(name);
+                                } else {
+                                    println!(
+                                        "Invalid option import path '{name}' in {source_name}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -1477,6 +1645,11 @@ impl ProtobufDumper {
             .collect();
 
         for (name, field) in extensions {
+            if !is_valid_qualified_name(&name) {
+                println!("Invalid option extension name '{name}' in {source_name}");
+                continue;
+            }
+
             if let Some(options) = options {
                 let key = format!("({})", name.trim_start_matches('.'));
                 self.dump_options_field_recursive(&field, options, out, &key);
@@ -1501,11 +1674,17 @@ impl ProtobufDumper {
             let count = out.len();
 
             for sub_field in self.message_fields_of(field.type_name.as_deref().unwrap_or("")) {
+                let sub_field_name = sub_field.name.as_deref().unwrap_or("");
+                if !is_valid_identifier(sub_field_name) {
+                    println!("Invalid option field name '{sub_field_name}'");
+                    continue;
+                }
+
                 self.dump_options_field_recursive(
                     &sub_field,
                     &extension,
                     out,
-                    &format!("{key}.{}", sub_field.name.as_deref().unwrap_or("")),
+                    &format!("{key}.{sub_field_name}"),
                 );
             }
 
@@ -1617,7 +1796,10 @@ impl ProtobufDumper {
                     .iter()
                     .find(|value| value.number == Some(number))
                 {
-                    return value.name.clone().unwrap_or_default();
+                    let name = value.name.clone().unwrap_or_default();
+                    if is_valid_identifier(&name) {
+                        return name;
+                    }
                 }
             }
         }
@@ -1630,8 +1812,12 @@ impl ProtobufDumper {
         let mut parts = Vec::new();
 
         for sub_field in self.message_fields_of(field.type_name.as_deref().unwrap_or("")) {
+            let name = sub_field.name.as_deref().unwrap_or("");
+            if !is_valid_identifier(name) {
+                continue;
+            }
+
             for value in self.get_option_values(data, &sub_field) {
-                let name = sub_field.name.as_deref().unwrap_or("");
                 if field_type(&sub_field) == Some(Type::Message) {
                     parts.push(format!("{name} {value}"));
                 } else {
@@ -1685,7 +1871,10 @@ fn dump_reserved(
     if !names.is_empty() {
         append_heading_space(buffer, marker);
         let literals: Vec<String> = names.iter().map(|name| to_literal(name)).collect();
-        buffer.push_str(&format!("{levelspace}\treserved {};\n", literals.join(", ")));
+        buffer.push_str(&format!(
+            "{levelspace}\treserved {};\n",
+            literals.join(", ")
+        ));
     }
 }
 
@@ -1783,9 +1972,9 @@ fn standard_option_fields(type_name: &str) -> &'static [u32] {
             3, // deprecated
             7, // map_entry
         ],
-        ENUM_OPTIONS_TYPE => &[2, 3], // allow_alias, deprecated
-        ENUM_VALUE_OPTIONS_TYPE => &[1], // deprecated
-        SERVICE_OPTIONS_TYPE => &[33],   // deprecated
+        ENUM_OPTIONS_TYPE => &[2, 3],     // allow_alias, deprecated
+        ENUM_VALUE_OPTIONS_TYPE => &[1],  // deprecated
+        SERVICE_OPTIONS_TYPE => &[33],    // deprecated
         METHOD_OPTIONS_TYPE => &[33, 34], // deprecated, idempotency_level
         _ => &[],
     }
@@ -1915,4 +2104,470 @@ fn decode_zigzag32(value: u64) -> i32 {
 /// Decodes a zig zag encoded 64 bit value.
 fn decode_zigzag64(value: u64) -> i64 {
     ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+
+    fn raw_descriptor(proto: FileDescriptorProto) -> RawDescriptor {
+        RawDescriptor {
+            proto,
+            bytes: Vec::new(),
+        }
+    }
+
+    fn dump(descriptors: Vec<RawDescriptor>) -> Vec<(String, String)> {
+        let mut dumper = ProtobufDumper::new(descriptors);
+        assert!(dumper.analyze(), "analyze failed");
+        let mut files = Vec::new();
+        dumper.dump_files(|name, buffer| files.push((name.to_owned(), buffer.to_owned())));
+        files
+    }
+
+    fn optional_scalar(name: &str, number: i32, r#type: Type) -> FieldDescriptorProto {
+        FieldDescriptorProto {
+            name: Some(name.to_owned()),
+            number: Some(number),
+            label: Some(Label::Optional as i32),
+            r#type: Some(r#type as i32),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn valid_nested_and_qualified_names_render_unchanged() {
+        let file = FileDescriptorProto {
+            name: Some("valid.proto".to_owned()),
+            package: Some("steam.test".to_owned()),
+            dependency: Vec::new(),
+            message_type: vec![
+                DescriptorProto {
+                    name: Some("Outer".to_owned()),
+                    field: vec![
+                        FieldDescriptorProto {
+                            name: Some("inner".to_owned()),
+                            number: Some(1),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(Type::Message as i32),
+                            type_name: Some(".steam.test.Outer.Inner".to_owned()),
+                            ..Default::default()
+                        },
+                        FieldDescriptorProto {
+                            name: Some("kind".to_owned()),
+                            number: Some(2),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(Type::Enum as i32),
+                            type_name: Some(".steam.test.Kind".to_owned()),
+                            ..Default::default()
+                        },
+                    ],
+                    nested_type: vec![DescriptorProto {
+                        name: Some("Inner".to_owned()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                DescriptorProto {
+                    name: Some("Request".to_owned()),
+                    ..Default::default()
+                },
+                DescriptorProto {
+                    name: Some("Response".to_owned()),
+                    ..Default::default()
+                },
+            ],
+            enum_type: vec![EnumDescriptorProto {
+                name: Some("Kind".to_owned()),
+                value: vec![prost_types::EnumValueDescriptorProto {
+                    name: Some("KIND_ZERO".to_owned()),
+                    number: Some(0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            service: vec![ServiceDescriptorProto {
+                name: Some("Greeter".to_owned()),
+                method: vec![prost_types::MethodDescriptorProto {
+                    name: Some("SayHello".to_owned()),
+                    input_type: Some(".steam.test.Request".to_owned()),
+                    output_type: Some(".steam.test.Response".to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            extension: vec![FieldDescriptorProto {
+                name: Some("ext_field".to_owned()),
+                number: Some(100),
+                label: Some(Label::Optional as i32),
+                r#type: Some(Type::Int32 as i32),
+                extendee: Some(".steam.test.Outer".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let files = dump(vec![raw_descriptor(file)]);
+        let (name, text) = &files[0];
+        assert_eq!(name, "valid.proto");
+        assert!(text.contains("package steam.test;\n"), "{text}");
+        assert!(text.contains("message Outer {\n"), "{text}");
+        assert!(text.contains("\tmessage Inner {\n"), "{text}");
+        assert!(
+            text.contains("optional .steam.test.Outer.Inner inner = 1;"),
+            "{text}"
+        );
+        assert!(
+            text.contains("optional .steam.test.Kind kind = 2 [default = KIND_ZERO];"),
+            "{text}"
+        );
+        assert!(
+            text.contains("extend .steam.test.Outer {\n\toptional int32 ext_field = 100;\n}"),
+            "{text}"
+        );
+        assert!(text.contains("enum Kind {\n\tKIND_ZERO = 0;\n}"), "{text}");
+        assert!(
+            text.contains("rpc SayHello (.steam.test.Request) returns (.steam.test.Response);"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn dump_files_skips_unsafe_file_names() {
+        let file = FileDescriptorProto {
+            name: Some("../../evil.proto".to_owned()),
+            message_type: vec![DescriptorProto {
+                name: Some("A".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(dump(vec![raw_descriptor(file)]).is_empty());
+    }
+
+    #[test]
+    fn crafted_package_and_import_are_rejected() {
+        let package_file = FileDescriptorProto {
+            name: Some("package.proto".to_owned()),
+            package: Some("x;\nimport \"google/protobuf/any.proto\";".to_owned()),
+            message_type: vec![DescriptorProto {
+                name: Some("A".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let import_file = FileDescriptorProto {
+            name: Some("import.proto".to_owned()),
+            dependency: vec!["google\";\nimport \"evil.proto".to_owned()],
+            ..Default::default()
+        };
+
+        let files = dump(vec![
+            raw_descriptor(package_file),
+            raw_descriptor(import_file),
+        ]);
+        assert!(files.is_empty(), "{files:?}");
+    }
+
+    #[test]
+    fn leading_dot_package_is_rejected() {
+        let file = FileDescriptorProto {
+            name: Some("leading_dot.proto".to_owned()),
+            package: Some(".evil".to_owned()),
+            message_type: vec![DescriptorProto {
+                name: Some("A".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let files = dump(vec![raw_descriptor(file)]);
+        assert!(files.is_empty(), "{files:?}");
+    }
+
+    #[test]
+    fn dotted_package_is_accepted() {
+        let file = FileDescriptorProto {
+            name: Some("dotted.proto".to_owned()),
+            package: Some("a.b.c".to_owned()),
+            message_type: vec![DescriptorProto {
+                name: Some("A".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let files = dump(vec![raw_descriptor(file)]);
+        assert_eq!(1, files.len());
+        assert!(files[0].1.contains("package a.b.c;\n"), "{files:?}");
+    }
+
+    #[test]
+    fn crafted_message_name_cannot_inject_source() {
+        let file = FileDescriptorProto {
+            name: Some("crafted.proto".to_owned()),
+            message_type: vec![DescriptorProto {
+                name: Some("A {} message Evil {".to_owned()),
+                field: vec![optional_scalar("x", 1, Type::Int32)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let files = dump(vec![raw_descriptor(file)]);
+        let text: String = files.iter().map(|(_, buffer)| buffer.as_str()).collect();
+        assert!(!text.contains("Evil"), "{text}");
+        assert!(!text.contains("A {}"), "{text}");
+    }
+
+    #[test]
+    fn crafted_field_names_and_types_are_skipped() {
+        let bad_type = ".p.Bad; } message Evil {";
+        let file = FileDescriptorProto {
+            name: Some("fields.proto".to_owned()),
+            package: Some("p".to_owned()),
+            message_type: vec![
+                DescriptorProto {
+                    name: Some(bad_type.to_owned()),
+                    ..Default::default()
+                },
+                DescriptorProto {
+                    name: Some("A".to_owned()),
+                    field: vec![
+                        optional_scalar("x = 1; } message Evil { //", 1, Type::Int32),
+                        FieldDescriptorProto {
+                            name: Some("bad_type".to_owned()),
+                            number: Some(2),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(Type::Message as i32),
+                            type_name: Some(bad_type.to_owned()),
+                            ..Default::default()
+                        },
+                        optional_scalar("good", 3, Type::Int32),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let files = dump(vec![raw_descriptor(file)]);
+        let text = &files[0].1;
+        assert!(!text.contains("Evil"), "{text}");
+        assert!(!text.contains("bad_type"), "{text}");
+        assert!(text.contains("message A {"), "{text}");
+        assert!(text.contains("optional int32 good = 3;"), "{text}");
+    }
+
+    #[test]
+    fn crafted_default_values_are_skipped() {
+        let file = FileDescriptorProto {
+            name: Some("defaults.proto".to_owned()),
+            message_type: vec![DescriptorProto {
+                name: Some("A".to_owned()),
+                field: vec![
+                    FieldDescriptorProto {
+                        name: Some("bad_int".to_owned()),
+                        number: Some(1),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::Int32 as i32),
+                        default_value: Some("0; } message Evil {".to_owned()),
+                        ..Default::default()
+                    },
+                    FieldDescriptorProto {
+                        name: Some("bad_bytes".to_owned()),
+                        number: Some(2),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::Bytes as i32),
+                        default_value: Some("x\"; } message Evil {".to_owned()),
+                        ..Default::default()
+                    },
+                    FieldDescriptorProto {
+                        name: Some("bad_bool".to_owned()),
+                        number: Some(3),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::Bool as i32),
+                        default_value: Some("true; }".to_owned()),
+                        ..Default::default()
+                    },
+                    FieldDescriptorProto {
+                        name: Some("good_bytes".to_owned()),
+                        number: Some(4),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::Bytes as i32),
+                        default_value: Some("\\001abc".to_owned()),
+                        ..Default::default()
+                    },
+                    FieldDescriptorProto {
+                        name: Some("good_float".to_owned()),
+                        number: Some(5),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(Type::Float as i32),
+                        default_value: Some("1e-9".to_owned()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let files = dump(vec![raw_descriptor(file)]);
+        let text = &files[0].1;
+        assert!(!text.contains("Evil"), "{text}");
+        assert!(!text.contains("bad_int"), "{text}");
+        assert!(!text.contains("bad_bytes"), "{text}");
+        assert!(!text.contains("bad_bool"), "{text}");
+        assert!(
+            text.contains("optional bytes good_bytes = 4 [default = \"\\001abc\"];"),
+            "{text}"
+        );
+        assert!(
+            text.contains("optional float good_float = 5 [default = 1e-9];"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn crafted_enum_oneof_and_service_names_are_skipped() {
+        let bad_input_type = ".p.Good) returns (Evil";
+        let file = FileDescriptorProto {
+            name: Some("decls.proto".to_owned()),
+            package: Some("p".to_owned()),
+            message_type: vec![
+                DescriptorProto {
+                    name: Some(bad_input_type.to_owned()),
+                    ..Default::default()
+                },
+                DescriptorProto {
+                    name: Some("Good".to_owned()),
+                    oneof_decl: vec![
+                        prost_types::OneofDescriptorProto {
+                            name: Some("bad } oneof Evil {".to_owned()),
+                            ..Default::default()
+                        },
+                        prost_types::OneofDescriptorProto {
+                            name: Some("choice".to_owned()),
+                            ..Default::default()
+                        },
+                    ],
+                    field: vec![
+                        FieldDescriptorProto {
+                            name: Some("a".to_owned()),
+                            number: Some(1),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(Type::Int32 as i32),
+                            oneof_index: Some(0),
+                            ..Default::default()
+                        },
+                        FieldDescriptorProto {
+                            name: Some("b".to_owned()),
+                            number: Some(2),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(Type::Int32 as i32),
+                            oneof_index: Some(1),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            enum_type: vec![EnumDescriptorProto {
+                name: Some("Kind".to_owned()),
+                value: vec![
+                    prost_types::EnumValueDescriptorProto {
+                        name: Some("BAD = 1; } message Evil {".to_owned()),
+                        number: Some(0),
+                        ..Default::default()
+                    },
+                    prost_types::EnumValueDescriptorProto {
+                        name: Some("GOOD".to_owned()),
+                        number: Some(1),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            service: vec![ServiceDescriptorProto {
+                name: Some("Svc".to_owned()),
+                method: vec![
+                    prost_types::MethodDescriptorProto {
+                        name: Some("Bad = 1; } message Evil {".to_owned()),
+                        input_type: Some(".p.Good".to_owned()),
+                        output_type: Some(".p.Good".to_owned()),
+                        ..Default::default()
+                    },
+                    prost_types::MethodDescriptorProto {
+                        name: Some("BadInput".to_owned()),
+                        input_type: Some(bad_input_type.to_owned()),
+                        output_type: Some(".p.Good".to_owned()),
+                        ..Default::default()
+                    },
+                    prost_types::MethodDescriptorProto {
+                        name: Some("Call".to_owned()),
+                        input_type: Some(".p.Good".to_owned()),
+                        output_type: Some(".p.Good".to_owned()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let files = dump(vec![raw_descriptor(file)]);
+        let text = &files[0].1;
+        assert!(!text.contains("Evil"), "{text}");
+        assert!(!text.contains("BAD"), "{text}");
+        assert!(!text.contains("BadInput"), "{text}");
+        assert!(!text.contains("Bad ="), "{text}");
+        assert!(
+            text.contains("oneof choice {\n\t\tint32 b = 2;\n\t}"),
+            "{text}"
+        );
+        assert!(text.contains("enum Kind {\n\tGOOD = 1;\n}"), "{text}");
+        assert!(
+            text.contains("rpc Call (.p.Good) returns (.p.Good);"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn crafted_option_extension_name_is_skipped() {
+        let extension = FieldDescriptorProto {
+            name: Some("bad) = \"x\"; option (evil".to_owned()),
+            number: Some(50_000),
+            label: Some(Label::Optional as i32),
+            r#type: Some(Type::Int32 as i32),
+            extendee: Some(".google.protobuf.FileOptions".to_owned()),
+            ..Default::default()
+        };
+        let proto = FileDescriptorProto {
+            name: Some("a.proto".to_owned()),
+            extension: vec![extension],
+            ..Default::default()
+        };
+        let mut bytes = proto.encode_to_vec();
+        // Raw FileOptions (field 8) holding unknown extension field 50000 = 0.
+        bytes.extend_from_slice(&[0x42, 0x04, 0x80, 0xB5, 0x18, 0x00]);
+        let crafted = RawDescriptor::from_bytes(bytes).expect("decode crafted descriptor");
+        assert!(crafted.proto.options.is_some());
+
+        let descriptor_file = raw_descriptor(FileDescriptorProto {
+            name: Some("google/protobuf/descriptor.proto".to_owned()),
+            package: Some("google.protobuf".to_owned()),
+            message_type: vec![DescriptorProto {
+                name: Some("FileOptions".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let files = dump(vec![crafted, descriptor_file]);
+        let text: String = files.iter().map(|(_, buffer)| buffer.as_str()).collect();
+        assert!(!text.contains("evil"), "{text}");
+        assert!(!text.contains("\"; option"), "{text}");
+        assert!(!text.contains("option ("), "{text}");
+    }
 }

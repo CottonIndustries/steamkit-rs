@@ -28,6 +28,45 @@ use crate::types::global_id::GlobalID;
 use crate::types::job_id::JobID;
 use crate::types::steam_id::SteamID;
 
+/// Peer-supplied strings are truncated to these byte lengths.
+const MAX_PERSONA_NAME_LEN: usize = 256;
+const MAX_COUNTRY_CODE_LEN: usize = 32;
+const MAX_VANITY_URL_LEN: usize = 256;
+const MAX_EMAIL_DOMAIN_LEN: usize = 256;
+const MAX_EMAIL_ADDRESS_LEN: usize = 320;
+const MAX_WEBAPI_NONCE_LEN: usize = 256;
+
+/// The most bytes kept from the peer-supplied Steam2 ticket.
+const MAX_STEAM2_TICKET_LEN: usize = 4096;
+
+/// The largest encoded `ParentalSettings` blob decoded into a callback.
+/// Refusing oversized blobs keeps the decoded protobuf bounded.
+const MAX_PARENTAL_SETTINGS_BYTES: usize = 64 * 1024;
+
+/// The most marketing messages a callback keeps and the longest URL kept on
+/// each message.
+const MAX_MARKETING_MESSAGES: usize = 64;
+const MAX_MARKETING_URL_LEN: usize = 2048;
+
+/// Copies at most `max` bytes of a peer-supplied field.
+fn copy_bounded(bytes: &[u8], max: usize) -> Vec<u8> {
+    bytes.get(..max).unwrap_or(bytes).to_vec()
+}
+
+/// Truncates a peer-supplied string to `max` bytes on a character boundary.
+fn truncate_str(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_string();
+    }
+
+    let mut end = max;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    value[..end].to_string()
+}
+
 /// Converts a Unix timestamp to a UTC date time.
 fn date_time_from_unix_time(seconds: u64) -> DateTime<Utc> {
     let secs = i64::try_from(seconds).unwrap_or(i64::MAX);
@@ -97,8 +136,9 @@ impl LoggedOnCallback {
 
             let parental_settings = resp
                 .parental_settings
-                .as_ref()
-                .and_then(|data| ParentalSettings::decode(data.as_slice()).ok());
+                .as_deref()
+                .filter(|data| data.len() <= MAX_PARENTAL_SETTINGS_BYTES)
+                .and_then(|data| ParentalSettings::decode(data).ok());
 
             Ok(Self {
                 job_id: JobID::new(),
@@ -122,13 +162,28 @@ impl LoggedOnCallback {
                 client_steam_id: Some(SteamID::from_id(
                     resp.client_supplied_steamid.unwrap_or_default(),
                 )),
-                email_domain: resp.email_domain.clone(),
+                email_domain: resp
+                    .email_domain
+                    .as_deref()
+                    .map(|domain| truncate_str(domain, MAX_EMAIL_DOMAIN_LEN)),
                 cell_id: resp.cell_id.unwrap_or_default(),
                 cell_id_ping_threshold: resp.cell_id_ping_threshold.unwrap_or_default(),
-                steam2_ticket: resp.steam2_ticket.clone(),
-                ip_country_code: resp.ip_country_code.clone(),
-                user_country_code: resp.user_country.clone(),
-                vanity_url: resp.vanity_url.clone(),
+                steam2_ticket: resp
+                    .steam2_ticket
+                    .as_deref()
+                    .map(|ticket| copy_bounded(ticket, MAX_STEAM2_TICKET_LEN)),
+                ip_country_code: resp
+                    .ip_country_code
+                    .as_deref()
+                    .map(|code| truncate_str(code, MAX_COUNTRY_CODE_LEN)),
+                user_country_code: resp
+                    .user_country
+                    .as_deref()
+                    .map(|code| truncate_str(code, MAX_COUNTRY_CODE_LEN)),
+                vanity_url: resp
+                    .vanity_url
+                    .as_deref()
+                    .map(|url| truncate_str(url, MAX_VANITY_URL_LEN)),
                 num_login_failures_to_migrate: resp
                     .count_loginfailures_to_migrate
                     .unwrap_or_default(),
@@ -415,8 +470,14 @@ impl AccountInfoCallback {
 
         Ok(Self {
             job_id: JobID::new(),
-            persona_name: msg.persona_name.clone(),
-            country: msg.ip_country.clone().unwrap_or_default(),
+            persona_name: msg
+                .persona_name
+                .as_deref()
+                .map(|name| truncate_str(name, MAX_PERSONA_NAME_LEN)),
+            country: truncate_str(
+                msg.ip_country.as_deref().unwrap_or_default(),
+                MAX_COUNTRY_CODE_LEN,
+            ),
             count_authed_computers: msg.count_authed_computers.unwrap_or_default(),
             account_flags: EAccountFlags::from_value(msg.account_flags.unwrap_or_default() as i32)
                 .unwrap_or(EAccountFlags::NormalUser),
@@ -485,7 +546,10 @@ impl EmailAddrInfoCallback {
 
         Ok(Self {
             job_id: JobID::new(),
-            email_address: msg.email_address.clone().unwrap_or_default(),
+            email_address: truncate_str(
+                msg.email_address.as_deref().unwrap_or_default(),
+                MAX_EMAIL_ADDRESS_LEN,
+            ),
             is_validated: msg.email_is_validated.unwrap_or_default(),
         })
     }
@@ -619,10 +683,12 @@ impl WebAPIUserNonceCallback {
             job_id: packet_msg.target_job_id(),
             result: EResult::from_value(body.eresult.unwrap_or_default())
                 .unwrap_or(EResult::Invalid),
-            nonce: body
-                .webapi_authenticate_user_nonce
-                .clone()
-                .unwrap_or_default(),
+            nonce: truncate_str(
+                body.webapi_authenticate_user_nonce
+                    .as_deref()
+                    .unwrap_or_default(),
+                MAX_WEBAPI_NONCE_LEN,
+            ),
         })
     }
 
@@ -670,7 +736,10 @@ impl VanityURLChangedCallback {
 
         Ok(Self {
             job_id: packet_msg.target_job_id(),
-            vanity_url: vanity_url.body.vanity_url.clone().unwrap_or_default(),
+            vanity_url: truncate_str(
+                vanity_url.body.vanity_url.as_deref().unwrap_or_default(),
+                MAX_VANITY_URL_LEN,
+            ),
         })
     }
 
@@ -720,7 +789,7 @@ impl MarketingMessage {
         let mut reader = Reader::new(data);
 
         let id = GlobalID::from_value(reader.read_u64()?);
-        let url = reader.read_null_term_string()?;
+        let url = truncate_str(&reader.read_null_term_string()?, MAX_MARKETING_URL_LEN);
         let flags = EMarketingMessageFlags::from_value(reader.read_u32()? as i32)
             .unwrap_or(EMarketingMessageFlags::None);
 
@@ -756,7 +825,7 @@ impl MarketingMessageCallback {
         let mut payload = marketing_message.payload;
         let mut messages = Vec::new();
 
-        for _ in 0..count {
+        for _ in 0..count.min(MAX_MARKETING_MESSAGES as u32) {
             // The length includes its own 4 bytes.
             let data_len = (payload.read_i32()? as usize).saturating_sub(4);
             let data = payload.read_bytes(data_len);
@@ -848,5 +917,238 @@ impl CallbackMsg for PlayingSessionStateCallback {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::client_msg::IClientMsg;
+    use crate::base::generated::steam_language::EMsg;
+    use crate::base::packet_base::{PacketClientMsg, PacketClientMsgProtobuf};
+
+    fn proto_packet<TBody>(e_msg: EMsg, body: TBody) -> PacketClientMsgProtobuf
+    where
+        TBody: prost::Message + Default,
+    {
+        let mut message = ClientMsgProtobuf::<TBody>::new(e_msg);
+        message.set_body(body);
+        PacketClientMsgProtobuf::new(e_msg, message.serialize())
+            .expect("the crafted message serializes to a valid packet")
+    }
+
+    #[test]
+    fn logged_on_callback_truncates_oversized_strings_and_blobs() {
+        let mut parental = ParentalSettings::default();
+        parental.recovery_email = Some("e".repeat(MAX_PARENTAL_SETTINGS_BYTES + 1));
+        let body = CMsgClientLogonResponse {
+            eresult: Some(1),
+            email_domain: Some("d".repeat(MAX_EMAIL_DOMAIN_LEN + 50)),
+            steam2_ticket: Some(vec![0xAA; MAX_STEAM2_TICKET_LEN + 100]),
+            ip_country_code: Some("i".repeat(MAX_COUNTRY_CODE_LEN + 10)),
+            user_country: Some("u".repeat(MAX_COUNTRY_CODE_LEN + 10)),
+            vanity_url: Some("v".repeat(MAX_VANITY_URL_LEN + 50)),
+            parental_settings: Some(parental.encode_to_vec()),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientLogOnResponse, body);
+
+        let callback = LoggedOnCallback::from_packet(&packet).expect("the logon response decodes");
+
+        assert_eq!(MAX_EMAIL_DOMAIN_LEN, callback.email_domain().unwrap().len());
+        assert_eq!(
+            MAX_STEAM2_TICKET_LEN,
+            callback.steam2_ticket().unwrap().len()
+        );
+        assert_eq!(
+            MAX_COUNTRY_CODE_LEN,
+            callback.ip_country_code().unwrap().len()
+        );
+        assert_eq!(
+            MAX_COUNTRY_CODE_LEN,
+            callback.user_country_code().unwrap().len()
+        );
+        assert_eq!(MAX_VANITY_URL_LEN, callback.vanity_url().unwrap().len());
+        assert!(callback.parental_settings().is_none());
+    }
+
+    #[test]
+    fn normal_logon_response_is_unchanged() {
+        let mut parental = ParentalSettings::default();
+        parental.steamid = Some(1234);
+        parental.recovery_email = Some("parent@example.com".to_string());
+        let body = CMsgClientLogonResponse {
+            eresult: Some(1),
+            email_domain: Some("example.com".to_string()),
+            steam2_ticket: Some(vec![1, 2, 3]),
+            ip_country_code: Some("US".to_string()),
+            user_country: Some("GB".to_string()),
+            vanity_url: Some("vanity".to_string()),
+            parental_settings: Some(parental.encode_to_vec()),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientLogOnResponse, body);
+
+        let callback = LoggedOnCallback::from_packet(&packet).expect("the logon response decodes");
+
+        assert_eq!(Some("example.com"), callback.email_domain());
+        assert_eq!(Some(&[1u8, 2, 3][..]), callback.steam2_ticket());
+        assert_eq!(Some("US"), callback.ip_country_code());
+        assert_eq!(Some("GB"), callback.user_country_code());
+        assert_eq!(Some("vanity"), callback.vanity_url());
+        assert_eq!(
+            Some(1234),
+            callback
+                .parental_settings()
+                .and_then(|settings| settings.steamid)
+        );
+    }
+
+    #[test]
+    fn account_callbacks_truncate_oversized_strings() {
+        let body = CMsgClientAccountInfo {
+            persona_name: Some("p".repeat(MAX_PERSONA_NAME_LEN + 50)),
+            ip_country: Some("c".repeat(MAX_COUNTRY_CODE_LEN + 10)),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientAccountInfo, body);
+        let callback = AccountInfoCallback::from_packet(&packet).expect("the account info decodes");
+        assert_eq!(MAX_PERSONA_NAME_LEN, callback.persona_name().unwrap().len());
+        assert_eq!(MAX_COUNTRY_CODE_LEN, callback.country().len());
+
+        let body = CMsgClientEmailAddrInfo {
+            email_address: Some("a".repeat(MAX_EMAIL_ADDRESS_LEN + 50)),
+            email_is_validated: Some(true),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientEmailAddrInfo, body);
+        let callback = EmailAddrInfoCallback::from_packet(&packet).expect("the email info decodes");
+        assert_eq!(MAX_EMAIL_ADDRESS_LEN, callback.email_address().len());
+        assert!(callback.is_validated());
+
+        let body = CMsgClientRequestWebApiAuthenticateUserNonceResponse {
+            eresult: Some(1),
+            webapi_authenticate_user_nonce: Some("n".repeat(MAX_WEBAPI_NONCE_LEN + 50)),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientRequestWebAPIAuthenticateUserNonceResponse, body);
+        let callback =
+            WebAPIUserNonceCallback::from_packet(&packet).expect("the nonce response decodes");
+        assert_eq!(MAX_WEBAPI_NONCE_LEN, callback.nonce().len());
+
+        let body = CMsgClientVanityUrlChangedNotification {
+            vanity_url: Some("v".repeat(MAX_VANITY_URL_LEN + 50)),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientVanityURLChangedNotification, body);
+        let callback =
+            VanityURLChangedCallback::from_packet(&packet).expect("the vanity url decodes");
+        assert_eq!(MAX_VANITY_URL_LEN, callback.vanity_url().len());
+    }
+
+    #[test]
+    fn normal_account_callbacks_are_unchanged() {
+        let body = CMsgClientAccountInfo {
+            persona_name: Some("Alice".to_string()),
+            ip_country: Some("US".to_string()),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientAccountInfo, body);
+        let callback = AccountInfoCallback::from_packet(&packet).expect("the account info decodes");
+        assert_eq!(Some("Alice"), callback.persona_name());
+        assert_eq!("US", callback.country());
+
+        let body = CMsgClientEmailAddrInfo {
+            email_address: Some("alice@example.com".to_string()),
+            email_is_validated: Some(false),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientEmailAddrInfo, body);
+        let callback = EmailAddrInfoCallback::from_packet(&packet).expect("the email info decodes");
+        assert_eq!("alice@example.com", callback.email_address());
+        assert!(!callback.is_validated());
+
+        let body = CMsgClientRequestWebApiAuthenticateUserNonceResponse {
+            eresult: Some(1),
+            webapi_authenticate_user_nonce: Some("nonce".to_string()),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientRequestWebAPIAuthenticateUserNonceResponse, body);
+        let callback =
+            WebAPIUserNonceCallback::from_packet(&packet).expect("the nonce response decodes");
+        assert_eq!("nonce", callback.nonce());
+
+        let body = CMsgClientVanityUrlChangedNotification {
+            vanity_url: Some("vanity".to_string()),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientVanityURLChangedNotification, body);
+        let callback =
+            VanityURLChangedCallback::from_packet(&packet).expect("the vanity url decodes");
+        assert_eq!("vanity", callback.vanity_url());
+    }
+
+    #[test]
+    fn marketing_messages_are_capped_with_bounded_urls() {
+        let mut msg =
+            ClientMsg::<MsgClientMarketingMessageUpdate2>::new(EMsg::ClientMarketingMessageUpdate2);
+        msg.body.marketing_message_update_time = 123;
+        msg.body.count = MAX_MARKETING_MESSAGES as u32 + 10;
+        for index in 0..(MAX_MARKETING_MESSAGES as u32 + 10) {
+            let url = "u".repeat(MAX_MARKETING_URL_LEN + 50);
+            let mut data = Vec::new();
+            data.extend_from_slice(&u64::from(index).to_le_bytes());
+            data.extend_from_slice(url.as_bytes());
+            data.push(0);
+            data.extend_from_slice(&0u32.to_le_bytes());
+            msg.payload.write_i32((data.len() + 4) as i32);
+            msg.payload.write_bytes(&data);
+        }
+        let packet = PacketClientMsg::new(EMsg::ClientMarketingMessageUpdate2, msg.serialize())
+            .expect("the crafted message serializes to a valid packet");
+
+        let callback = MarketingMessageCallback::from_packet(&packet).expect("the message decodes");
+
+        assert_eq!(MAX_MARKETING_MESSAGES, callback.messages().len());
+        assert!(callback
+            .messages()
+            .iter()
+            .all(|message| message.url().len() <= MAX_MARKETING_URL_LEN));
+        assert_eq!(MAX_MARKETING_URL_LEN, callback.messages()[0].url().len());
+        assert_eq!(0, callback.messages()[0].id().value());
+    }
+
+    #[test]
+    fn normal_marketing_message_is_unchanged() {
+        let mut msg =
+            ClientMsg::<MsgClientMarketingMessageUpdate2>::new(EMsg::ClientMarketingMessageUpdate2);
+        msg.body.marketing_message_update_time = 456;
+        msg.body.count = 1;
+        let mut data = Vec::new();
+        data.extend_from_slice(&42u64.to_le_bytes());
+        data.extend_from_slice(b"https://store.steampowered.com/");
+        data.push(0);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        msg.payload.write_i32((data.len() + 4) as i32);
+        msg.payload.write_bytes(&data);
+        let packet = PacketClientMsg::new(EMsg::ClientMarketingMessageUpdate2, msg.serialize())
+            .expect("the crafted message serializes to a valid packet");
+
+        let callback = MarketingMessageCallback::from_packet(&packet).expect("the message decodes");
+
+        assert_eq!(1, callback.messages().len());
+        assert_eq!(42, callback.messages()[0].id().value());
+        assert_eq!(
+            "https://store.steampowered.com/",
+            callback.messages()[0].url()
+        );
+    }
+
+    #[test]
+    fn truncate_str_keeps_character_boundaries() {
+        let value = "ä".repeat(MAX_VANITY_URL_LEN);
+        let truncated = truncate_str(&value, 5);
+        assert!(truncated.len() <= 5);
+        assert!(value.starts_with(&truncated));
     }
 }

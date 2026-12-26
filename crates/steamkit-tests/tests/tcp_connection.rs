@@ -15,7 +15,7 @@ use steamkit::networking::steam3::tcp_connection::TcpConnection;
 use steamkit::SteamError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -34,7 +34,7 @@ async fn listener() -> (TcpListener, SocketAddr) {
 
 /// Connects a fresh client and returns it with its event stream and the
 /// server's end of the socket.
-async fn connected_pair() -> (TcpConnection, UnboundedReceiver<ConnectionEvent>, TcpStream) {
+async fn connected_pair() -> (TcpConnection, Receiver<ConnectionEvent>, TcpStream) {
     let (listener, address) = listener().await;
     let client = TcpConnection::new();
     let events = client.events();
@@ -46,14 +46,14 @@ async fn connected_pair() -> (TcpConnection, UnboundedReceiver<ConnectionEvent>,
     (client, events, server)
 }
 
-async fn next(events: &mut UnboundedReceiver<ConnectionEvent>) -> ConnectionEvent {
+async fn next(events: &mut Receiver<ConnectionEvent>) -> ConnectionEvent {
     tokio::time::timeout(TIMEOUT, events.recv())
         .await
         .expect("no event arrived")
         .expect("the event stream ended")
 }
 
-async fn assert_no_event(events: &mut UnboundedReceiver<ConnectionEvent>) {
+async fn assert_no_event(events: &mut Receiver<ConnectionEvent>) {
     if let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
         panic!("unexpected event {event:?}");
     }

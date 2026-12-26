@@ -16,6 +16,10 @@ use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
 use crate::types::job_id::JobID;
 use crate::types::pub_file::PublishedFileID;
 
+/// The most published files a callback copies from one response. Steam
+/// returns one page of files per request; this is far above any page size.
+const MAX_PUBLISHED_FILES: usize = 1024;
+
 /// The response to
 /// [`SteamWorkshop::enumerate_published_files_by_user_action`](crate::steam::handlers::steam_workshop::steam_workshop::SteamWorkshop::enumerate_published_files_by_user_action).
 #[derive(Clone, Debug)]
@@ -74,6 +78,7 @@ impl UserActionPublishedFilesCallback {
             .body
             .published_files
             .iter()
+            .take(MAX_PUBLISHED_FILES)
             .map(File::from_file)
             .collect();
 
@@ -117,5 +122,80 @@ impl CallbackMsg for UserActionPublishedFilesCallback {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::client_msg::IClientMsg;
+    use crate::base::generated::steam_language::EMsg;
+    use crate::base::packet_base::PacketClientMsgProtobuf;
+
+    fn proto_packet(
+        e_msg: EMsg,
+        body: CMsgClientUcmEnumeratePublishedFilesByUserActionResponse,
+    ) -> PacketClientMsgProtobuf {
+        let mut message = ClientMsgProtobuf::<
+            CMsgClientUcmEnumeratePublishedFilesByUserActionResponse,
+        >::new(e_msg);
+        message.set_body(body);
+        PacketClientMsgProtobuf::new(e_msg, message.serialize())
+            .expect("the crafted message serializes to a valid packet")
+    }
+
+    fn file(
+        index: u64,
+    ) -> c_msg_client_ucm_enumerate_published_files_by_user_action_response::PublishedFileId {
+        c_msg_client_ucm_enumerate_published_files_by_user_action_response::PublishedFileId {
+            published_file_id: Some(index),
+            rtime_time_stamp: Some(index as u32),
+        }
+    }
+
+    #[test]
+    fn published_file_list_is_truncated_to_the_cap() {
+        let body = CMsgClientUcmEnumeratePublishedFilesByUserActionResponse {
+            eresult: Some(1),
+            published_files: (0..(MAX_PUBLISHED_FILES as u64 + 5)).map(file).collect(),
+            total_results: Some(9000),
+        };
+        let packet = proto_packet(
+            EMsg::ClientUCMEnumeratePublishedFilesByUserActionResponse,
+            body,
+        );
+
+        let callback =
+            UserActionPublishedFilesCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(MAX_PUBLISHED_FILES, callback.files().len());
+        assert_eq!(9000, callback.total_results());
+        assert_eq!(0, callback.files()[0].file_id().value());
+        assert_eq!(
+            (MAX_PUBLISHED_FILES - 1) as u64,
+            callback.files()[MAX_PUBLISHED_FILES - 1].file_id().value()
+        );
+    }
+
+    #[test]
+    fn normal_published_file_list_is_unchanged() {
+        let body = CMsgClientUcmEnumeratePublishedFilesByUserActionResponse {
+            eresult: Some(1),
+            published_files: vec![file(10), file(20)],
+            total_results: Some(2),
+        };
+        let packet = proto_packet(
+            EMsg::ClientUCMEnumeratePublishedFilesByUserActionResponse,
+            body,
+        );
+
+        let callback =
+            UserActionPublishedFilesCallback::from_packet(&packet).expect("the response decodes");
+
+        let files = callback.files();
+        assert_eq!(2, files.len());
+        assert_eq!(10, files[0].file_id().value());
+        assert_eq!(20, files[1].file_id().value());
+        assert_eq!(2, callback.total_results());
     }
 }

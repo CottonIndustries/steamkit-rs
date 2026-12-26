@@ -45,7 +45,7 @@ const CHAT_INSTANCE_FLAG_CLAN: u64 = 0x0008_0000;
 /// The most entries processed from one friends-list message. Steam's real
 /// friend limit is far lower; this only bounds a hostile peer's per-message
 /// work and the size of the retained lists.
-const MAX_FRIENDS_LIST_ENTRIES: usize = 50_000;
+pub(super) const MAX_FRIENDS_LIST_ENTRIES: usize = 50_000;
 
 /// The most entries accepted from one persona-state message.
 const MAX_PERSONA_STATE_ENTRIES: usize = 10_000;
@@ -55,9 +55,12 @@ const MAX_PERSONA_STATE_ENTRIES: usize = 10_000;
 const MAX_REQUESTED_ACCOUNTS: usize = 4096;
 
 /// Peer-supplied strings are truncated to these lengths.
-const MAX_PERSONA_NAME_LEN: usize = 256;
-const MAX_AVATAR_HASH_LEN: usize = 512;
-const MAX_GAME_NAME_LEN: usize = 256;
+pub(super) const MAX_PERSONA_NAME_LEN: usize = 256;
+pub(super) const MAX_AVATAR_HASH_LEN: usize = 512;
+pub(super) const MAX_GAME_NAME_LEN: usize = 256;
+
+/// The most bytes of the peer-supplied game-data blob kept in a callback.
+pub(super) const MAX_GAME_DATA_BLOB_LEN: usize = 4096;
 
 /// The friend and clan lists of the local user.
 #[derive(Default)]
@@ -75,7 +78,7 @@ fn is_clan_account(raw: u64) -> bool {
 }
 
 /// Truncates a peer-supplied string to `max` bytes on a character boundary.
-fn truncate_str(value: &str, max: usize) -> String {
+pub(super) fn truncate_str(value: &str, max: usize) -> String {
     if value.len() <= max {
         return value.to_string();
     }
@@ -131,6 +134,12 @@ impl SteamFriends {
     /// arrived (just before `AccountInfoCallback`).
     pub fn get_persona_name(&self) -> Option<String> {
         self.cache.local_user().name
+    }
+
+    /// Resets the cached local user, so a peer-supplied name does not carry
+    /// over to a later session.
+    pub fn clear_local_user(&self) {
+        self.cache.clear_local_user();
     }
 
     /// Sets the local user's persona name and broadcasts it over the network.
@@ -976,6 +985,8 @@ mod tests {
                     player_name: Some("n".repeat(MAX_PERSONA_NAME_LEN * 2)),
                     avatar_hash: Some(vec![0; MAX_AVATAR_HASH_LEN * 2]),
                     game_name: Some("g".repeat(MAX_GAME_NAME_LEN * 2)),
+                    game_data_blob: Some(vec![0xAB; MAX_GAME_DATA_BLOB_LEN * 2]),
+                    clan_tag: Some("c".repeat(MAX_PERSONA_NAME_LEN * 2)),
                     ..Default::default()
                 })
                 .collect(),
@@ -1187,5 +1198,110 @@ mod tests {
         assert!(truncated.len() <= 5);
         assert!(value.starts_with(&truncated));
         assert_eq!(truncated.chars().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn persona_state_callback_fields_are_bounded() {
+        let (client, handler) = handler_and_client();
+        let requested = SteamID::from_id(INDIVIDUAL_BASE + 10);
+
+        handler.requested_accounts.lock().insert(requested);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(EMsg::ClientPersonaState, persona_state(&[requested])),
+            )
+            .await
+            .expect("persona state must be handled");
+
+        let callback = client
+            .get_callback()
+            .expect("a PersonaStateCallback is posted for a requested account");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<PersonaStateCallback>()
+            .expect("the callback is a PersonaStateCallback");
+
+        assert_eq!(callback.name().len(), MAX_PERSONA_NAME_LEN);
+        assert_eq!(callback.clan_tag().len(), MAX_PERSONA_NAME_LEN);
+        assert_eq!(callback.game_name().len(), MAX_GAME_NAME_LEN);
+        assert_eq!(
+            callback
+                .avatar_hash()
+                .expect("the avatar hash is present")
+                .len(),
+            MAX_AVATAR_HASH_LEN
+        );
+        assert_eq!(
+            callback
+                .game_data_blob()
+                .expect("the game data blob is present")
+                .len(),
+            MAX_GAME_DATA_BLOB_LEN
+        );
+    }
+
+    #[tokio::test]
+    async fn local_persona_name_from_persona_change_is_truncated() {
+        let (client, handler) = handler_and_client();
+        let long_name = "x".repeat(MAX_PERSONA_NAME_LEN * 2);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientPersonaChangeResponse,
+                    CMsgPersonaChangeResponse {
+                        result: Some(1),
+                        player_name: Some(long_name),
+                    },
+                ),
+            )
+            .await
+            .expect("persona change response must be handled");
+
+        let name = handler
+            .get_persona_name()
+            .expect("the local name is cached");
+        assert_eq!(name.len(), MAX_PERSONA_NAME_LEN);
+
+        let callback = client
+            .get_callback()
+            .expect("a PersonaChangeCallback is posted");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<PersonaChangeCallback>()
+            .expect("the callback is a PersonaChangeCallback");
+        assert!(callback.name().len() <= MAX_PERSONA_NAME_LEN);
+    }
+
+    #[tokio::test]
+    async fn local_persona_name_from_account_info_is_truncated() {
+        let (client, handler) = handler_and_client();
+        let long_name = "ä".repeat(MAX_PERSONA_NAME_LEN);
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientAccountInfo,
+                    CMsgClientAccountInfo {
+                        persona_name: Some(long_name),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .expect("account info must be handled");
+
+        let name = handler
+            .get_persona_name()
+            .expect("the local name is cached");
+        assert!(name.len() <= MAX_PERSONA_NAME_LEN);
+        assert!("ä".repeat(MAX_PERSONA_NAME_LEN).starts_with(&name));
+
+        handler.clear_local_user();
+        assert!(handler.get_persona_name().is_none());
     }
 }

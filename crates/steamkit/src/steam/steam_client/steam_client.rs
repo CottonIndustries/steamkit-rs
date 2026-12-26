@@ -35,14 +35,15 @@ use crate::steam::handlers::steam_matchmaking::steam_matchmaking::SteamMatchmaki
 use crate::steam::handlers::steam_networking::steam_networking::SteamNetworking;
 use crate::steam::handlers::steam_screenshots::steam_screenshots::SteamScreenshots;
 use crate::steam::handlers::steam_unified_messages::steam_unified_messages::SteamUnifiedMessages;
+use crate::steam::handlers::steam_user::callbacks::{LoggedOffCallback, LoggedOnCallback};
 use crate::steam::handlers::steam_user::steam_user::SteamUser;
 use crate::steam::handlers::steam_user_stats::steam_user_stats::SteamUserStats;
 use crate::steam::handlers::steam_workshop::steam_workshop::SteamWorkshop;
 use crate::steam::steam_client::async_job_manager::AsyncJobManager;
-use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
 use crate::steam::steam_client::callback_mgr::callback_mgr::{
     CallbackManager, SubscriptionGuard, SubscriptionId,
 };
+use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
 use crate::steam::steam_client::callbacks::{ConnectedCallback, DisconnectedCallback};
 use crate::steam::steam_client::configuration::steam_configuration::SteamConfiguration;
 use crate::types::job_id::{AsyncJob, JobID};
@@ -50,6 +51,74 @@ use crate::types::job_id::{AsyncJob, JobID};
 /// Seconds between the Unix epoch and the epoch of Steam's global ids
 /// (2005-01-01T00:00:00Z).
 const GLOBAL_ID_EPOCH_SECONDS: u64 = 1_104_537_600;
+
+/// The most application callbacks retained in the callback queue. The
+/// application drains the queue; once it is full, the oldest application
+/// callback is dropped to make room for a new one, so a hostile CM server
+/// cannot grow the queue without bound. A maximum-size multi-result job (16 384
+/// results) can exceed this cap on its own, so its results still complete the
+/// job even when they are not retained. Lifecycle callbacks are exempt and
+/// never dropped, and a job waiting for a callback still gets it when the queue
+/// is full. This bounds the number of retained callbacks, not their bytes; each
+/// callback constructor bounds the data it copies from the peer.
+const MAX_QUEUED_CALLBACKS: usize = 4096;
+
+/// Whether `msg` is a lifecycle callback that must never be dropped from a full
+/// queue. A flood of application callbacks must not hide connect, disconnect or
+/// logon/logoff notifications.
+fn is_lifecycle_callback(msg: &dyn CallbackMsg) -> bool {
+    let type_id = msg.as_any().type_id();
+    type_id == TypeId::of::<ConnectedCallback>()
+        || type_id == TypeId::of::<DisconnectedCallback>()
+        || type_id == TypeId::of::<LoggedOnCallback>()
+        || type_id == TypeId::of::<LoggedOffCallback>()
+}
+
+/// The bounded callback queue, tracking how many application callbacks it holds
+/// separately from the exempt lifecycle callbacks.
+struct CallbackQueue {
+    entries: VecDeque<Box<dyn CallbackMsg>>,
+    data_count: usize,
+}
+
+impl CallbackQueue {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            data_count: 0,
+        }
+    }
+
+    fn push_back(&mut self, msg: Box<dyn CallbackMsg>) {
+        if !is_lifecycle_callback(&*msg) {
+            self.data_count += 1;
+        }
+        self.entries.push_back(msg);
+    }
+
+    fn pop_front(&mut self) -> Option<Box<dyn CallbackMsg>> {
+        let msg = self.entries.pop_front()?;
+        if !is_lifecycle_callback(&*msg) {
+            self.data_count -= 1;
+        }
+        Some(msg)
+    }
+
+    /// Drops the oldest application callback, keeping lifecycle callbacks.
+    fn evict_oldest_data(&mut self) -> bool {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|queued| !is_lifecycle_callback(&**queued))
+        else {
+            return false;
+        };
+
+        self.entries.remove(index);
+        self.data_count -= 1;
+        true
+    }
+}
 
 /// A registered client message handler.
 struct HandlerEntry {
@@ -93,7 +162,7 @@ pub struct SteamClient {
     handlers: RwLock<Vec<HandlerEntry>>,
     current_job_id: AtomicU32,
     process_start_time: u32,
-    callback_queue: Mutex<VecDeque<Box<dyn CallbackMsg>>>,
+    callback_queue: Mutex<CallbackQueue>,
     callback_notify: tokio::sync::Notify,
     job_manager: AsyncJobManager,
     callback_manager: CallbackManager,
@@ -141,19 +210,23 @@ impl SteamClient {
         identifier: impl Into<String>,
     ) -> Arc<SteamClient> {
         let identifier = identifier.into();
-        assert!(
-            !identifier.is_empty(),
-            "identifier must not be empty"
-        );
+        assert!(!identifier.is_empty(), "identifier must not be empty");
 
         // Start gathering machine info now so it's (hopefully) ready by the
         // time we log on.
-        crate::util::hardware_utils::HardwareUtils::init(configuration.machine_info_provider().clone());
+        crate::util::hardware_utils::HardwareUtils::init(
+            configuration.machine_info_provider().clone(),
+        );
 
-            let client = Arc::new_cyclic(|weak| {
-            let dispatcher: Arc<dyn ClientMsgDispatcher> =
-                Arc::new(SteamClientDispatcher { client: weak.clone() });
-            let cm = Arc::new(CMClient::new(configuration.clone(), &identifier, dispatcher));
+        let client = Arc::new_cyclic(|weak| {
+            let dispatcher: Arc<dyn ClientMsgDispatcher> = Arc::new(SteamClientDispatcher {
+                client: weak.clone(),
+            });
+            let cm = Arc::new(CMClient::new(
+                configuration.clone(),
+                &identifier,
+                dispatcher,
+            ));
 
             SteamClient {
                 cm,
@@ -161,8 +234,8 @@ impl SteamClient {
                 handlers: RwLock::new(Vec::new()),
                 current_job_id: AtomicU32::new(0),
                 process_start_time: capture_process_start_time(),
-            callback_queue: Mutex::new(VecDeque::new()),
-            callback_notify: tokio::sync::Notify::new(),
+                callback_queue: Mutex::new(CallbackQueue::new()),
+                callback_notify: tokio::sync::Notify::new(),
                 job_manager: AsyncJobManager::new(),
                 callback_manager: CallbackManager::new(),
                 authentication: std::sync::OnceLock::new(),
@@ -213,9 +286,7 @@ impl SteamClient {
     }
 
     /// The endpoint we're connected to.
-    pub fn current_end_point(
-        &self,
-    ) -> Option<crate::steam::discovery::server_record::EndPoint> {
+    pub fn current_end_point(&self) -> Option<crate::steam::discovery::server_record::EndPoint> {
         self.cm.current_end_point()
     }
 
@@ -323,7 +394,12 @@ impl SteamClient {
     {
         let type_id = TypeId::of::<T>();
 
-        if self.handlers.read().iter().any(|entry| entry.type_id == Some(type_id)) {
+        if self
+            .handlers
+            .read()
+            .iter()
+            .any(|entry| entry.type_id == Some(type_id))
+        {
             return Err(SteamError::InvalidArgument(format!(
                 "a handler of type \"{:?}\" is already registered",
                 type_id
@@ -370,7 +446,9 @@ impl SteamClient {
     {
         let type_id = TypeId::of::<T>();
         let handlers = self.handlers.read();
-        let entry = handlers.iter().find(|entry| entry.type_id == Some(type_id))?;
+        let entry = handlers
+            .iter()
+            .find(|entry| entry.type_id == Some(type_id))?;
         entry.any.clone()?.downcast::<T>().ok()
     }
 
@@ -411,7 +489,10 @@ impl SteamClient {
 
     /// Waits for the next callback and takes it off the queue. `None` if the
     /// timeout runs out first.
-    pub async fn wait_for_callback_timeout(&self, timeout: Duration) -> Option<Box<dyn CallbackMsg>> {
+    pub async fn wait_for_callback_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Option<Box<dyn CallbackMsg>> {
         tokio::time::timeout(timeout, self.wait_for_callback())
             .await
             .ok()
@@ -435,16 +516,37 @@ impl SteamClient {
         let job_id = msg.job_id();
 
         let mut queue = self.callback_queue.lock();
+
+        // The queue is bounded so a hostile peer cannot retain memory in it
+        // without bound. Lifecycle callbacks are always retained; a new
+        // application callback evicts the oldest application callback.
+        if !is_lifecycle_callback(&*msg)
+            && queue.data_count >= MAX_QUEUED_CALLBACKS
+            && !queue.evict_oldest_data()
+        {
+            drop(queue);
+
+            // A job waiting for this callback still gets it.
+            tracing::debug!(
+                job_id = job_id.value(),
+                "callback queue is full; delivering the callback to its job only"
+            );
+            let _ = self.job_manager.try_complete_job(job_id, &*msg);
+            return;
+        }
+
         queue.push_back(msg);
         self.callback_notify.notify_one();
 
         // C# queues the callback before completing the job, so a waiter that
         // wakes up can already see it.
-        let callback = queue.back().expect("the callback was just pushed");
+        let callback = queue.entries.back().expect("the callback was just pushed");
 
-        if self.job_manager.try_complete_job(job_id, &**callback) {
-            self.cm.request_disconnect();
-        }
+        // A callback whose type does not match a pending job fails only
+        // that job; it never tears down the session (a hostile CM must not
+        // be able to cancel every in-flight request with one mis-typed
+        // reply).
+        let _ = self.job_manager.try_complete_job(job_id, &**callback);
     }
 
     /// Posts a callback of a known type.
@@ -535,7 +637,11 @@ impl SteamClient {
 
     /// The next job id for a job-based message. Thread-safe.
     pub fn get_next_job_id(&self) -> JobID {
-        let sequence = self.current_job_id.fetch_add(1, Ordering::SeqCst).wrapping_add(1) & 0xF_FFFF;
+        let sequence = self
+            .current_job_id
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+            & 0xF_FFFF;
         let value = (u64::from(self.process_start_time) << 20) | u64::from(sequence);
         JobID::from_value(value)
     }
@@ -559,7 +665,8 @@ impl SteamClient {
     /// server list is used.
     ///
     /// Any disconnect is posted as a `DisconnectedCallback`, and it's up to you
-    /// to call this again.
+    /// to call this again. Fails with [`SteamError::InvalidArgument`] while a
+    /// connection is already established or still being established.
     pub fn connect(self: &Arc<Self>, cm_server: Option<ServerRecord>) -> Result<(), SteamError> {
         if self.cm.is_connected() {
             return Err(SteamError::InvalidArgument(
@@ -567,7 +674,14 @@ impl SteamClient {
             ));
         }
 
+        let Some(reservation) = self.cm.reserve_connect() else {
+            return Err(SteamError::InvalidArgument(
+                "a connection is already in progress".to_string(),
+            ));
+        };
+
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            drop(reservation);
             return Err(SteamError::Connection(
                 "connect needs a Tokio runtime".to_string(),
             ));
@@ -576,9 +690,10 @@ impl SteamClient {
         let client = Arc::clone(self);
 
         handle.spawn(async move {
-            if let Err(error) = client.cm.connect(cm_server).await {
+            // `CMClient` announces every failed connect exactly once, so this
+            // task only logs.
+            if let Err(error) = client.cm.connect_reserved(reservation, cm_server).await {
                 client.log_debug("SteamClient", &format!("Failed to connect: {error}"));
-                client.cm.on_client_disconnected(false).await;
             }
         });
 
@@ -624,19 +739,27 @@ impl SteamClient {
             _ => {}
         }
 
-        let handlers: Vec<Arc<dyn ClientMsgHandler>> =
-            self.handlers.read().iter().map(|entry| entry.handler.clone()).collect();
+        let handlers: Vec<Arc<dyn ClientMsgHandler>> = self
+            .handlers
+            .read()
+            .iter()
+            .map(|entry| entry.handler.clone())
+            .collect();
 
         for handler in handlers {
             if let Err(error) = handler.handle_msg(self, packet).await {
-                self.log_debug("SteamClient", &format!("Unhandled exception from handler: {}", error));
-                self.cm.disconnect_with(false).await;
+                self.log_debug(
+                    "SteamClient",
+                    &format!("Unhandled exception from handler: {}", error),
+                );
+                // Returning `false` makes `CMClient` drop only the session the
+                // packet came from, so a stale dispatch loop can't tear down a
+                // newer connection.
                 return false;
             }
         }
 
         if self.cm.take_disconnect_request() {
-            self.cm.disconnect_with(false).await;
             return false;
         }
 
@@ -666,6 +789,9 @@ impl SteamClient {
         }
         if let Some(handler) = self.get_handler::<SteamAuthTicket>() {
             handler.clear_game_connect_tokens();
+        }
+        if let Some(handler) = self.get_handler::<SteamFriends>() {
+            handler.clear_local_user();
         }
     }
 }
@@ -725,4 +851,230 @@ fn process_start_unix_seconds() -> Option<u64> {
 #[cfg(not(windows))]
 fn process_start_unix_seconds() -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::any::Any;
+
+    use steamkit_protos::steam::CMsgClientLoggedOff;
+
+    use crate::base::client_msg::ClientMsgProtobuf;
+    use crate::base::generated::steam_language::EResult;
+    use crate::base::packet_base::PacketClientMsgProtobuf;
+    use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsgBase;
+
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    struct TestCallback {
+        base: CallbackMsgBase,
+        id: u64,
+    }
+
+    impl TestCallback {
+        fn new(job_id: JobID) -> Self {
+            Self {
+                base: CallbackMsgBase::with_job_id(job_id),
+                id: 0,
+            }
+        }
+
+        fn numbered(job_id: JobID, id: u64) -> Self {
+            Self {
+                base: CallbackMsgBase::with_job_id(job_id),
+                id,
+            }
+        }
+    }
+
+    impl CallbackMsg for TestCallback {
+        fn job_id(&self) -> JobID {
+            self.base.job_id()
+        }
+
+        fn set_job_id(&mut self, id: JobID) {
+            self.base.set_job_id(id);
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct OtherCallback {
+        base: CallbackMsgBase,
+    }
+
+    impl OtherCallback {
+        fn new(job_id: JobID) -> Self {
+            Self {
+                base: CallbackMsgBase::with_job_id(job_id),
+            }
+        }
+    }
+
+    impl CallbackMsg for OtherCallback {
+        fn job_id(&self) -> JobID {
+            self.base.job_id()
+        }
+
+        fn set_job_id(&mut self, id: JobID) {
+            self.base.set_job_id(id);
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_queue_drops_oldest_past_the_cap_but_still_completes_jobs() {
+        let client = SteamClient::new();
+        let unknown = JobID::from_value(0xDEAD_BEEF);
+        let overflow = 8u64;
+
+        for id in 0..(MAX_QUEUED_CALLBACKS as u64 + overflow) {
+            client.post_callback(Box::new(TestCallback::numbered(unknown, id)));
+        }
+
+        let job_id = JobID::from_value(0xCAFE);
+        let job = client.job_manager().start_job::<TestCallback>(job_id);
+        let task = job.to_task();
+
+        client.post_callback(Box::new(TestCallback::new(job_id)));
+
+        let completed = task
+            .wait()
+            .await
+            .expect("a callback over the queue cap still completes its job");
+        assert_eq!(job_id, completed.job_id());
+
+        let mut ids = Vec::new();
+        while let Some(callback) = client.get_callback() {
+            let callback = callback
+                .as_any()
+                .downcast_ref::<TestCallback>()
+                .expect("all queued callbacks are TestCallbacks");
+            ids.push(callback.id);
+        }
+
+        assert_eq!(MAX_QUEUED_CALLBACKS, ids.len());
+        assert_eq!(
+            overflow + 1,
+            ids[0],
+            "the oldest callbacks were evicted, not the newest"
+        );
+        assert_eq!(
+            Some(&0),
+            ids.last(),
+            "the just-posted job callback is queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_callbacks_survive_a_full_callback_queue() {
+        let client = SteamClient::new();
+        let unknown = JobID::from_value(0xDEAD_BEEF);
+
+        for id in 0..(MAX_QUEUED_CALLBACKS as u64) {
+            client.post_callback(Box::new(TestCallback::numbered(unknown, id)));
+        }
+
+        client.on_client_connected().await;
+        client.on_client_disconnected(true).await;
+        client.post_callback(Box::new(LoggedOnCallback::from_result(EResult::OK)));
+
+        let mut message = ClientMsgProtobuf::<CMsgClientLoggedOff>::new(EMsg::ClientLoggedOff);
+        message.body_mut().eresult = Some(EResult::OK.value());
+        let packet = PacketClientMsgProtobuf::new(EMsg::ClientLoggedOff, message.serialize())
+            .expect("a serialized logged off message is a valid packet");
+        assert!(client.receive_test_packet_msg(&packet).await);
+
+        // A further application callback is accepted by evicting an older
+        // application callback, never a lifecycle one.
+        client.post_callback(Box::new(TestCallback::numbered(
+            unknown,
+            MAX_QUEUED_CALLBACKS as u64,
+        )));
+
+        let mut connected = 0usize;
+        let mut disconnected = 0usize;
+        let mut logged_on = 0usize;
+        let mut logged_off = 0usize;
+        let mut data = 0usize;
+
+        while let Some(callback) = client.get_callback() {
+            let type_id = callback.as_any().type_id();
+            if type_id == TypeId::of::<ConnectedCallback>() {
+                connected += 1;
+            } else if type_id == TypeId::of::<DisconnectedCallback>() {
+                disconnected += 1;
+            } else if type_id == TypeId::of::<LoggedOnCallback>() {
+                logged_on += 1;
+            } else if type_id == TypeId::of::<LoggedOffCallback>() {
+                logged_off += 1;
+            } else {
+                data += 1;
+            }
+        }
+
+        assert_eq!(1, connected);
+        assert_eq!(1, disconnected);
+        assert_eq!(1, logged_on);
+        assert_eq!(1, logged_off);
+        assert_eq!(MAX_QUEUED_CALLBACKS, data);
+    }
+
+    #[tokio::test]
+    async fn wrong_type_callback_fails_the_job_without_requesting_a_disconnect() {
+        let client = SteamClient::new();
+        let job_id = JobID::from_value(0x1111);
+        let job = client.job_manager().start_job::<TestCallback>(job_id);
+        let task = job.to_task();
+
+        client.post_callback(Box::new(OtherCallback::new(job_id)));
+
+        match task.wait().await {
+            Err(SteamError::Malformed(_)) => {}
+            other => panic!("the job must fail with Malformed, got: {other:?}"),
+        }
+
+        assert!(
+            !client.cm_client().take_disconnect_request(),
+            "a callback-type mismatch must not tear down the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_for_unknown_job_id_keeps_the_session_and_the_pending_job() {
+        let client = SteamClient::new();
+        let pending_id = JobID::from_value(0x2222);
+        let job = client.job_manager().start_job::<TestCallback>(pending_id);
+        let task = job.to_task();
+
+        client.post_callback(Box::new(TestCallback::new(JobID::from_value(0x9999))));
+
+        assert!(
+            !client.cm_client().take_disconnect_request(),
+            "an unknown job id must not tear down the session"
+        );
+        assert!(
+            client.job_manager().is_job_pending(pending_id),
+            "the unrelated pending job must survive"
+        );
+
+        client.post_callback(Box::new(TestCallback::new(pending_id)));
+        let completed = task.wait().await.expect("the pending job still completes");
+        assert_eq!(pending_id, completed.job_id());
+    }
 }

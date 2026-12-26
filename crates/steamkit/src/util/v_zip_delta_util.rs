@@ -7,6 +7,10 @@ use crate::util::v_zip_util::VZipUtil;
 /// The version byte of VZip delta streams.
 const VERSION: u8 = b'd';
 
+/// Upper bound for a reconstructed delta target, in bytes. Real depot chunks
+/// are a few MiB at most; this is a sanity ceiling against hostile deltas.
+const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+
 /// VZip delta decompression.
 #[derive(Debug)]
 pub struct VZipDeltaUtil;
@@ -21,7 +25,26 @@ impl VZipDeltaUtil {
         // The CRC in the header is the chunk's CRC too.
         let frame = VZipUtil::read_frame(buffer, VERSION)?;
 
-        let total_length = source_chunk_data.len() + frame.decompressed_size as usize;
+        if frame.decompressed_size <= 0 {
+            return Err(SteamError::Decompression(format!(
+                "VZip delta decompressed size must be positive (was {}).",
+                frame.decompressed_size
+            )));
+        }
+
+        if frame.decompressed_size as usize > MAX_DECOMPRESSED_SIZE {
+            return Err(SteamError::Decompression(format!(
+                "VZip delta decompressed size is too large (was {}, maximum is {MAX_DECOMPRESSED_SIZE} bytes).",
+                frame.decompressed_size
+            )));
+        }
+
+        let total_length = source_chunk_data
+            .len()
+            .checked_add(frame.decompressed_size as usize)
+            .ok_or_else(|| {
+                SteamError::Decompression("VZip delta window size is too large.".to_string())
+            })?;
         let mut window = vec![0u8; total_length];
 
         window[..source_chunk_data.len()].copy_from_slice(source_chunk_data);

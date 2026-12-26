@@ -15,9 +15,7 @@ pub struct SteamDirectory;
 
 impl SteamDirectory {
     /// Loads a list of CM servers.
-    pub async fn load(
-        configuration: &SteamConfiguration,
-    ) -> Result<Vec<ServerRecord>, SteamError> {
+    pub async fn load(configuration: &SteamConfiguration) -> Result<Vec<ServerRecord>, SteamError> {
         Self::load_core(configuration, None, CancellationToken::new()).await
     }
 
@@ -66,10 +64,7 @@ impl SteamDirectory {
         protocol_types: ProtocolTypes,
         cancellation: CancellationToken,
     ) -> Result<Vec<ServerRecord>, SteamError> {
-        let mut args = web_api_args([(
-            "cellid",
-            WebApiValue::Text(cell_id.to_string()),
-        )]);
+        let mut args = web_api_args([("cellid", WebApiValue::Text(cell_id.to_string()))]);
 
         if let Some(max_num_servers) = max_num_servers {
             args.push(WebApiArgument::new(
@@ -113,16 +108,116 @@ impl SteamDirectory {
                 continue;
             };
 
-            let record = match child.get("type").value() {
-                Some("websockets") => ServerRecord::create_web_socket_server(endpoint)?,
-                Some("netfilter") => ServerRecord::create_dns_socket_server(endpoint)?,
-                // There's also a "china" type (WebSockets); we skip it.
-                _ => continue,
-            };
-
-            server_records.push(record);
+            if let Some(record) =
+                create_directory_record(child.get("type").value(), endpoint, protocol_types)?
+            {
+                server_records.push(record);
+            }
         }
 
         Ok(server_records)
+    }
+}
+
+/// Builds one record from a Steam Directory entry.
+///
+/// The entry comes from an untrusted directory response. When the
+/// configuration allows the TLS WebSocket transport, the entry's type may not
+/// remove it: a `netfilter`-labelled entry keeps the WebSocket bit so a
+/// hostile response cannot downgrade the whole list to the unauthenticated
+/// TCP envelope channel.
+fn create_directory_record(
+    entry_type: Option<&str>,
+    endpoint: &str,
+    protocol_types: ProtocolTypes,
+) -> Result<Option<ServerRecord>, SteamError> {
+    let record = match entry_type {
+        Some("websockets") => ServerRecord::create_web_socket_server(endpoint)?,
+        Some("netfilter") => ServerRecord::create_dns_socket_server(endpoint)?,
+        // There's also a "china" type (WebSockets); we skip it.
+        _ => return Ok(None),
+    };
+
+    let protocols = if protocol_types.has(ProtocolTypes::WEB_SOCKET) {
+        record.protocol_types() | ProtocolTypes::WEB_SOCKET
+    } else {
+        record.protocol_types()
+    };
+
+    Ok(Some(ServerRecord::new(
+        record.endpoint().clone(),
+        protocols,
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_entries_advertise_websocket() {
+        let record = create_directory_record(
+            Some("websockets"),
+            "cmp1.steamserver.net:443",
+            ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET,
+        )
+        .expect("the entry is valid")
+        .expect("the entry is kept");
+
+        assert_eq!(ProtocolTypes::WEB_SOCKET, record.protocol_types());
+    }
+
+    #[test]
+    fn netfilter_entries_keep_websocket_when_configured() {
+        let record = create_directory_record(
+            Some("netfilter"),
+            "ext1.steamserver.net:27017",
+            ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET,
+        )
+        .expect("the entry is valid")
+        .expect("the entry is kept");
+
+        assert!(record.protocol_types().has(ProtocolTypes::WEB_SOCKET));
+        assert!(record.protocol_types().has(ProtocolTypes::TCP));
+        assert!(record.protocol_types().has(ProtocolTypes::UDP));
+    }
+
+    #[test]
+    fn netfilter_entries_stay_tcp_udp_when_websocket_is_disabled() {
+        let record = create_directory_record(
+            Some("netfilter"),
+            "ext1.steamserver.net:27017",
+            ProtocolTypes::TCP,
+        )
+        .expect("the entry is valid")
+        .expect("the entry is kept");
+
+        assert_eq!(
+            ProtocolTypes::TCP | ProtocolTypes::UDP,
+            record.protocol_types()
+        );
+    }
+
+    #[test]
+    fn unknown_entry_types_are_skipped() {
+        let record = create_directory_record(
+            Some("china"),
+            "cmp1.steamserver.net:443",
+            ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET,
+        )
+        .expect("an unknown type is not an error");
+
+        assert!(record.is_none());
+    }
+
+    #[test]
+    fn invalid_endpoints_are_rejected() {
+        let result = create_directory_record(
+            Some("netfilter"),
+            "evil.example/path:27017",
+            ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET,
+        );
+
+        assert!(matches!(result, Err(SteamError::InvalidArgument(_))));
     }
 }

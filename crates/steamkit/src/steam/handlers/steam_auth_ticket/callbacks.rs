@@ -10,6 +10,11 @@ use crate::types::game_id::GameID;
 use crate::types::job_id::JobID;
 use crate::types::steam_id::SteamID;
 
+/// The most app ids and ticket CRCs a callback copies from one
+/// `ClientAuthListAck`. The client only sends tickets for a handful of apps,
+/// so this is far above any legitimate acknowledgement.
+const MAX_AUTH_LIST_ENTRIES: usize = 1024;
+
 /// Posted when Steam accepts our auth ticket as valid.
 #[derive(Clone, Debug)]
 pub struct TicketAcceptedCallback {
@@ -24,8 +29,18 @@ impl TicketAcceptedCallback {
     pub(crate) fn new(job_id: JobID, body: &CMsgClientAuthListAck) -> Self {
         Self {
             job_id,
-            app_ids: body.app_ids.clone(),
-            active_tickets_crc: body.ticket_crc.clone(),
+            app_ids: body
+                .app_ids
+                .iter()
+                .take(MAX_AUTH_LIST_ENTRIES)
+                .copied()
+                .collect(),
+            active_tickets_crc: body
+                .ticket_crc
+                .iter()
+                .take(MAX_AUTH_LIST_ENTRIES)
+                .copied()
+                .collect(),
             message_sequence: body.message_sequence.unwrap_or_default(),
         }
     }
@@ -146,5 +161,46 @@ impl CallbackMsg for TicketAuthCompleteCallback {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_accepted_lists_are_truncated_to_the_cap() {
+        let body = CMsgClientAuthListAck {
+            app_ids: (0..(MAX_AUTH_LIST_ENTRIES as u32 + 5)).collect(),
+            ticket_crc: (0..(MAX_AUTH_LIST_ENTRIES as u32 + 5)).collect(),
+            message_sequence: Some(9),
+        };
+
+        let callback = TicketAcceptedCallback::new(JobID::from_value(7), &body);
+
+        assert_eq!(MAX_AUTH_LIST_ENTRIES, callback.app_ids().len());
+        assert_eq!(MAX_AUTH_LIST_ENTRIES, callback.active_tickets_crc().len());
+        assert_eq!(0, callback.app_ids()[0]);
+        assert_eq!(
+            (MAX_AUTH_LIST_ENTRIES - 1) as u32,
+            callback.app_ids()[MAX_AUTH_LIST_ENTRIES - 1]
+        );
+        assert_eq!(9, callback.message_sequence());
+        assert_eq!(7, callback.job_id().value());
+    }
+
+    #[test]
+    fn normal_ticket_accepted_lists_are_unchanged() {
+        let body = CMsgClientAuthListAck {
+            app_ids: vec![10, 20],
+            ticket_crc: vec![0xDEAD_BEEF, 1],
+            message_sequence: Some(3),
+        };
+
+        let callback = TicketAcceptedCallback::new(JobID::from_value(11), &body);
+
+        assert_eq!(vec![10, 20], callback.app_ids().to_vec());
+        assert_eq!(vec![0xDEAD_BEEF, 1], callback.active_tickets_crc().to_vec());
+        assert_eq!(3, callback.message_sequence());
     }
 }

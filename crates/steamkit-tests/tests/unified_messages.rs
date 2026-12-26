@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use steamkit::base::generated::steam_language::EResult;
 use steamkit::error::SteamError;
-use steamkit::steam::handlers::steam_unified_messages::callbacks::ServiceMethodNotification;
+use steamkit::steam::handlers::steam_unified_messages::callbacks::{
+    ServiceMethodNotification, ServiceMethodResponse,
+};
 use steamkit::steam::handlers::steam_unified_messages::steam_unified_messages::{
     ServiceMessage, SteamUnifiedMessages,
 };
-use steamkit::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
 use steamkit::steam::steam_client::steam_client::SteamClient;
 use steamkit::types::job_id::JobID;
 use steamkit_protos::steam::{
@@ -66,7 +67,10 @@ async fn subscribe_service_notification_creates_the_service_and_routes_notificat
         .expect("the notification should be posted as a callback");
     client.callback_manager().dispatch(callback);
 
-    assert!(seen.load(Ordering::SeqCst), "the subscriber should have run");
+    assert!(
+        seen.load(Ordering::SeqCst),
+        "the subscriber should have run"
+    );
 }
 
 #[tokio::test]
@@ -223,4 +227,99 @@ async fn send_message_refuses_a_conflicting_response_type() {
         matches!(result, Err(SteamError::InvalidArgument(_))),
         "the request must be refused before a job starts: {result:?}"
     );
+}
+
+#[tokio::test]
+async fn a_response_for_a_job_that_was_never_issued_is_dropped_before_decoding() {
+    let client = SteamClient::new();
+    let unified = client
+        .get_required_handler::<SteamUnifiedMessages>()
+        .expect("SteamUnifiedMessages is a default handler");
+    let service = unified
+        .create_service(SERVICE)
+        .expect("the service can be created");
+    service
+        .set_response_type::<CAuthenticationGetPasswordRsaPublicKeyRequest>(METHOD)
+        .expect("the response type is registered");
+
+    let message = ServiceMessage {
+        job_id: JobID::from_value(0xDEAD_BEEF),
+        job_name: format!("{SERVICE}.{METHOD}#1"),
+        service_name: SERVICE.to_string(),
+        method_name: METHOD.to_string(),
+        result: EResult::OK,
+        body: Vec::new(),
+    };
+
+    service
+        .handle_response_msg(METHOD, &message)
+        .expect("an unsolicited response is dropped, not an error");
+
+    assert!(
+        client.get_callback().is_none(),
+        "a response for a job that was never issued must not be queued"
+    );
+}
+
+#[tokio::test]
+async fn a_response_for_a_pending_job_completes_it_and_is_queued() {
+    let client = SteamClient::new();
+    let unified = client
+        .get_required_handler::<SteamUnifiedMessages>()
+        .expect("SteamUnifiedMessages is a default handler");
+    let service = unified
+        .create_service(SERVICE)
+        .expect("the service can be created");
+    service
+        .set_response_type::<CAuthenticationGetPasswordRsaPublicKeyRequest>(METHOD)
+        .expect("the response type is registered");
+
+    let job_id = JobID::from_value(0x1234_5678);
+    let job = client
+        .job_manager()
+        .start_job::<ServiceMethodResponse<CAuthenticationGetPasswordRsaPublicKeyRequest>>(job_id);
+
+    // A forged reply for another job id must not disturb the pending job.
+    let forged = ServiceMessage {
+        job_id: JobID::from_value(0xDEAD_BEEF),
+        job_name: format!("{SERVICE}.{METHOD}#1"),
+        service_name: SERVICE.to_string(),
+        method_name: METHOD.to_string(),
+        result: EResult::OK,
+        body: Vec::new(),
+    };
+    service
+        .handle_response_msg(METHOD, &forged)
+        .expect("the forged response is dropped");
+    assert!(client.get_callback().is_none());
+    assert!(client.job_manager().is_job_pending(job_id));
+
+    let message = ServiceMessage {
+        job_id,
+        job_name: format!("{SERVICE}.{METHOD}#1"),
+        service_name: SERVICE.to_string(),
+        method_name: METHOD.to_string(),
+        result: EResult::OK,
+        body: Vec::new(),
+    };
+    service
+        .handle_response_msg(METHOD, &message)
+        .expect("the pending response is decoded");
+
+    let callback = client
+        .get_callback()
+        .expect("the response is posted as a callback");
+    assert!(
+        callback
+            .as_any()
+            .downcast_ref::<ServiceMethodResponse<CAuthenticationGetPasswordRsaPublicKeyRequest>>()
+            .is_some(),
+        "the queued callback must be the decoded response"
+    );
+
+    let response = job
+        .wait()
+        .await
+        .expect("the pending job completes with the response");
+    assert_eq!(EResult::OK, response.result());
 }

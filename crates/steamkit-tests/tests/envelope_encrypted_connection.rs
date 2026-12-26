@@ -20,7 +20,7 @@ use steamkit::networking::steam3::envelope_encrypted_connection::{
     DebugNetworkListener, EnvelopeEncryptedConnection,
 };
 use steamkit::networking::steam3::i_connection::{ConnectionEvent, ConnectionEvents, IConnection};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -74,7 +74,7 @@ fn assert_is_encrypt_response(data: &[u8]) {
 struct Fixture {
     inner: Arc<MockConnection>,
     envelope: EnvelopeEncryptedConnection,
-    events: UnboundedReceiver<ConnectionEvent>,
+    events: Receiver<ConnectionEvent>,
 }
 
 async fn fixture() -> Fixture {
@@ -85,14 +85,14 @@ async fn fixture() -> Fixture {
     Fixture { inner, envelope, events }
 }
 
-async fn next(events: &mut UnboundedReceiver<ConnectionEvent>) -> ConnectionEvent {
+async fn next(events: &mut Receiver<ConnectionEvent>) -> ConnectionEvent {
     tokio::time::timeout(TIMEOUT, events.recv())
         .await
         .expect("no event arrived")
         .expect("the event stream ended")
 }
 
-async fn assert_no_event(events: &mut UnboundedReceiver<ConnectionEvent>) {
+async fn assert_no_event(events: &mut Receiver<ConnectionEvent>) {
     if let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), events.recv()).await {
         panic!("unexpected event {event:?}");
     }
@@ -100,10 +100,10 @@ async fn assert_no_event(events: &mut UnboundedReceiver<ConnectionEvent>) {
 
 /// Runs the handshake up to the encrypted state.
 async fn handshake(fixture: &mut Fixture) {
-    fixture.inner.raise_connected();
-    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16)).await;
     eventually("the response was sent", || fixture.inner.sent().len() == 1).await;
-    fixture.inner.receive(encrypt_result(EResult::OK));
+    fixture.inner.receive(encrypt_result(EResult::OK)).await;
     assert_eq!(ConnectionEvent::Connected, next(&mut fixture.events).await);
 }
 
@@ -114,8 +114,8 @@ async fn handshake(fixture: &mut Fixture) {
 async fn answers_a_request_that_arrives_right_behind_connected() {
     for _ in 0..50 {
         let fixture = fixture().await;
-        fixture.inner.raise_connected();
-        fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16));
+        fixture.inner.raise_connected().await;
+        fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16)).await;
 
         eventually("the response was sent", || fixture.inner.sent().len() == 1).await;
         assert_is_encrypt_response(&fixture.inner.sent()[0]);
@@ -125,8 +125,8 @@ async fn answers_a_request_that_arrives_right_behind_connected() {
 #[tokio::test]
 async fn a_longer_challenge_is_accepted() {
     let fixture = fixture().await;
-    fixture.inner.raise_connected();
-    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 32));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 32)).await;
 
     eventually("the response was sent", || fixture.inner.sent().len() == 1).await;
     assert_is_encrypt_response(&fixture.inner.sent()[0]);
@@ -138,8 +138,8 @@ async fn a_longer_challenge_is_accepted() {
 #[tokio::test]
 async fn a_challenge_too_long_to_encrypt_disconnects() {
     let fixture = fixture().await;
-    fixture.inner.raise_connected();
-    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 55));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 55)).await;
 
     eventually("the connection was closed", || fixture.inner.disconnect_calls() == vec![false]).await;
     assert!(fixture.inner.sent().is_empty());
@@ -150,8 +150,8 @@ async fn every_response_carries_a_fresh_session_key() {
     let mut keys = Vec::new();
     for _ in 0..3 {
         let fixture = fixture().await;
-        fixture.inner.raise_connected();
-        fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16));
+        fixture.inner.raise_connected().await;
+        fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16)).await;
         eventually("the response was sent", || fixture.inner.sent().len() == 1).await;
         keys.push(fixture.inner.sent()[0][28..156].to_vec());
     }
@@ -163,25 +163,25 @@ async fn every_response_carries_a_fresh_session_key() {
 async fn connected_is_raised_only_once_the_channel_is_encrypted() {
     let mut fixture = fixture().await;
 
-    fixture.inner.raise_connected();
+    fixture.inner.raise_connected().await;
     assert_no_event(&mut fixture.events).await;
 
-    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16));
+    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16)).await;
     eventually("the response was sent", || fixture.inner.sent().len() == 1).await;
     assert_no_event(&mut fixture.events).await;
 
-    fixture.inner.receive(encrypt_result(EResult::OK));
+    fixture.inner.receive(encrypt_result(EResult::OK)).await;
     assert_eq!(ConnectionEvent::Connected, next(&mut fixture.events).await);
 }
 
 #[tokio::test]
 async fn a_failed_encrypt_result_disconnects() {
     let mut fixture = fixture().await;
-    fixture.inner.raise_connected();
-    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16)).await;
     eventually("the response was sent", || fixture.inner.sent().len() == 1).await;
 
-    fixture.inner.receive(encrypt_result(EResult::Fail));
+    fixture.inner.receive(encrypt_result(EResult::Fail)).await;
 
     assert_eq!(
         ConnectionEvent::Disconnected(DisconnectedEventArgs::new(false)),
@@ -193,8 +193,8 @@ async fn a_failed_encrypt_result_disconnects() {
 #[tokio::test]
 async fn a_challenge_shorter_than_16_bytes_disconnects() {
     let fixture = fixture().await;
-    fixture.inner.raise_connected();
-    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 15));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 15)).await;
 
     eventually("the connection was closed", || fixture.inner.disconnect_calls() == vec![false]).await;
     assert!(fixture.inner.sent().is_empty());
@@ -203,8 +203,8 @@ async fn a_challenge_shorter_than_16_bytes_disconnects() {
 #[tokio::test]
 async fn a_truncated_request_disconnects() {
     let fixture = fixture().await;
-    fixture.inner.raise_connected();
-    fixture.inner.receive(msg_hdr(EMsg::ChannelEncryptRequest));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(msg_hdr(EMsg::ChannelEncryptRequest)).await;
 
     eventually("the connection was closed", || fixture.inner.disconnect_calls() == vec![false]).await;
     assert!(fixture.inner.sent().is_empty());
@@ -213,8 +213,8 @@ async fn a_truncated_request_disconnects() {
 #[tokio::test]
 async fn a_request_for_a_universe_without_a_key_disconnects() {
     let fixture = fixture().await;
-    fixture.inner.raise_connected();
-    fixture.inner.receive(encrypt_request(EUniverse::Invalid as i32, 16));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(encrypt_request(EUniverse::Invalid as i32, 16)).await;
 
     eventually("the connection was closed", || fixture.inner.disconnect_calls() == vec![false]).await;
     assert!(fixture.inner.sent().is_empty());
@@ -224,8 +224,8 @@ async fn a_request_for_a_universe_without_a_key_disconnects() {
 #[tokio::test]
 async fn a_request_for_another_universe_is_still_answered() {
     let fixture = fixture().await;
-    fixture.inner.raise_connected();
-    fixture.inner.receive(encrypt_request(EUniverse::Beta as i32, 16));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(encrypt_request(EUniverse::Beta as i32, 16)).await;
 
     eventually("the response was sent", || fixture.inner.sent().len() == 1).await;
     assert_is_encrypt_response(&fixture.inner.sent()[0]);
@@ -240,8 +240,8 @@ async fn a_request_is_answered_in_every_universe() {
         let envelope = EnvelopeEncryptedConnection::new(inner.clone(), universe);
         envelope.connect(mock::default_end_point(), TIMEOUT).await.unwrap();
 
-        inner.raise_connected();
-        inner.receive(encrypt_request(universe as i32, 16));
+        inner.raise_connected().await;
+        inner.receive(encrypt_request(universe as i32, 16)).await;
 
         eventually("the response was sent", || inner.sent().len() == 1 || !inner.disconnect_calls().is_empty())
             .await;
@@ -253,8 +253,8 @@ async fn a_request_is_answered_in_every_universe() {
 #[tokio::test]
 async fn a_message_too_short_to_parse_during_setup_disconnects() {
     let fixture = fixture().await;
-    fixture.inner.raise_connected();
-    fixture.inner.receive(vec![1, 2, 3]);
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(vec![1, 2, 3]).await;
 
     eventually("the connection was closed", || fixture.inner.disconnect_calls() == vec![false]).await;
 }
@@ -264,20 +264,20 @@ async fn unexpected_messages_during_setup_are_ignored() {
     let fixture = fixture().await;
 
     // Before `Connected`, nothing is expected.
-    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16));
+    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16)).await;
     settle().await;
     assert!(fixture.inner.sent().is_empty());
 
     // After `Connected`, only a request is expected.
-    fixture.inner.raise_connected();
-    fixture.inner.receive(encrypt_result(EResult::OK));
-    fixture.inner.receive(msg_hdr(EMsg::ClientLogOnResponse));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(encrypt_result(EResult::OK)).await;
+    fixture.inner.receive(msg_hdr(EMsg::ClientLogOnResponse)).await;
     settle().await;
     assert!(fixture.inner.sent().is_empty());
     assert!(fixture.inner.disconnect_calls().is_empty());
 
     // And the handshake still works afterwards.
-    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16));
+    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16)).await;
     eventually("the response was sent", || fixture.inner.sent().len() == 1).await;
 }
 
@@ -302,8 +302,8 @@ async fn an_encrypted_packet_that_does_not_decrypt_disconnects() {
     let mut fixture = fixture().await;
     handshake(&mut fixture).await;
 
-    fixture.inner.receive(vec![0u8; 48]);
-    fixture.inner.receive(vec![0u8; 7]);
+    fixture.inner.receive(vec![0u8; 48]).await;
+    fixture.inner.receive(vec![0u8; 7]).await;
 
     eventually("the inner connection was disconnected", || {
         !fixture.inner.disconnect_calls().is_empty()
@@ -321,7 +321,7 @@ async fn a_short_encrypted_packet_disconnects() {
     let mut fixture = fixture().await;
     handshake(&mut fixture).await;
 
-    fixture.inner.receive(vec![0u8; 7]);
+    fixture.inner.receive(vec![0u8; 7]).await;
 
     eventually("the inner connection was disconnected", || {
         !fixture.inner.disconnect_calls().is_empty()
@@ -339,7 +339,7 @@ async fn packets_after_disconnect_are_ignored() {
     let mut fixture = fixture().await;
     handshake(&mut fixture).await;
 
-    fixture.inner.receive(vec![0u8; 48]);
+    fixture.inner.receive(vec![0u8; 48]).await;
     eventually("the inner connection was disconnected", || {
         !fixture.inner.disconnect_calls().is_empty()
     })
@@ -352,7 +352,8 @@ async fn packets_after_disconnect_are_ignored() {
     let sent_before = fixture.inner.sent().len();
     fixture
         .inner
-        .receive(encrypt_request(EUniverse::Public as i32, 16));
+        .receive(encrypt_request(EUniverse::Public as i32, 16))
+        .await;
 
     assert_no_event(&mut fixture.events).await;
     assert_eq!(sent_before, fixture.inner.sent().len());
@@ -363,7 +364,7 @@ async fn the_inner_disconnection_is_passed_on_and_resets_the_handshake() {
     let mut fixture = fixture().await;
     handshake(&mut fixture).await;
 
-    fixture.inner.server_disconnect();
+    fixture.inner.server_disconnect().await;
     assert_eq!(
         ConnectionEvent::Disconnected(DisconnectedEventArgs::new(false)),
         next(&mut fixture.events).await
@@ -375,10 +376,10 @@ async fn the_inner_disconnection_is_passed_on_and_resets_the_handshake() {
 
     // And a new handshake works on the same object.
     let sent_before = fixture.inner.sent().len();
-    fixture.inner.raise_connected();
-    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16));
+    fixture.inner.raise_connected().await;
+    fixture.inner.receive(encrypt_request(EUniverse::Public as i32, 16)).await;
     eventually("the second response was sent", || fixture.inner.sent().len() == sent_before + 1).await;
-    fixture.inner.receive(encrypt_result(EResult::OK));
+    fixture.inner.receive(encrypt_result(EResult::OK)).await;
     assert_eq!(ConnectionEvent::Connected, next(&mut fixture.events).await);
 }
 
@@ -414,7 +415,7 @@ async fn the_forwarding_task_ends_when_the_connection_is_dropped() {
 
     drop(fixture);
     // The task notices on the next event.
-    inner.raise_connected();
+    inner.raise_connected().await;
 
     eventually("the forwarding task let go of the inner connection", || inner.subscriber_count() == 0)
         .await;
@@ -449,10 +450,10 @@ async fn the_debug_listener_sees_the_handshake() {
     let mut events = envelope.events();
     envelope.connect(mock::default_end_point(), TIMEOUT).await.unwrap();
 
-    inner.raise_connected();
-    inner.receive(encrypt_request(EUniverse::Public as i32, 16));
+    inner.raise_connected().await;
+    inner.receive(encrypt_request(EUniverse::Public as i32, 16)).await;
     eventually("the response was sent", || inner.sent().len() == 1).await;
-    inner.receive(encrypt_result(EResult::OK));
+    inner.receive(encrypt_result(EResult::OK)).await;
     assert_eq!(ConnectionEvent::Connected, next(&mut events).await);
 
     assert_eq!(

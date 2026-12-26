@@ -5,9 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use steamkit::networking::steam3::web_socket_context::{
-    ReqwestWebSocketFactory, WebSocketFactory, WebSocketSocket,
-};
+use steamkit::networking::steam3::web_socket_context::{ReqwestWebSocketFactory, WebSocketFactory};
 use tokio::net::TcpListener;
 
 #[tokio::test]

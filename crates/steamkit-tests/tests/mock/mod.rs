@@ -85,21 +85,25 @@ impl MockConnection {
     }
 
     /// The server sends a message.
-    pub fn receive(&self, data: Vec<u8>) {
+    pub async fn receive(&self, data: Vec<u8>) {
         let end_point = self.end_point.lock().unwrap().unwrap_or_else(default_end_point);
-        self.events.emit_net_msg_received(NetMsgEventArgs::new(data, end_point));
+        self.events
+            .emit_net_msg_received(NetMsgEventArgs::new(data, end_point))
+            .await;
     }
 
     /// The connection is established.
-    pub fn raise_connected(&self) {
+    pub async fn raise_connected(&self) {
         self.disconnected.store(false, Ordering::SeqCst);
-        self.events.emit_connected();
+        self.events.emit_connected().await;
     }
 
     /// The server closes the connection.
-    pub fn server_disconnect(&self) {
+    pub async fn server_disconnect(&self) {
         if !self.disconnected.swap(true, Ordering::SeqCst) {
-            self.events.emit_disconnected(DisconnectedEventArgs::new(false));
+            self.events
+                .emit_disconnected(DisconnectedEventArgs::new(false))
+                .await;
         }
     }
 }
@@ -120,7 +124,7 @@ impl IConnection for MockConnection {
         match self.behaviour {
             ConnectBehaviour::Connected => {
                 *self.end_point.lock().unwrap() = Some(end_point);
-                self.raise_connected();
+                self.raise_connected().await;
                 Ok(())
             }
             ConnectBehaviour::Silent => {
@@ -129,7 +133,9 @@ impl IConnection for MockConnection {
             }
             ConnectBehaviour::Fail => Err(SteamError::Connection("refused".to_owned())),
             ConnectBehaviour::FailWithDisconnected => {
-                self.events.emit_disconnected(DisconnectedEventArgs::new(false));
+                self.events
+                    .emit_disconnected(DisconnectedEventArgs::new(false))
+                    .await;
                 Err(SteamError::Connection("refused".to_owned()))
             }
         }
@@ -138,7 +144,9 @@ impl IConnection for MockConnection {
     async fn disconnect(&self, user_initiated: bool) {
         self.disconnect_calls.lock().unwrap().push(user_initiated);
         if !self.disconnected.swap(true, Ordering::SeqCst) {
-            self.events.emit_disconnected(DisconnectedEventArgs::new(user_initiated));
+            self.events
+                .emit_disconnected(DisconnectedEventArgs::new(user_initiated))
+                .await;
         }
     }
 
@@ -153,7 +161,7 @@ impl IConnection for MockConnection {
 }
 
 impl ConnectionEvents for MockConnection {
-    fn events(&self) -> mpsc::UnboundedReceiver<ConnectionEvent> {
+    fn events(&self) -> mpsc::Receiver<ConnectionEvent> {
         self.events.subscribe_events()
     }
 

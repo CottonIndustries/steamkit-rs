@@ -123,21 +123,18 @@ where
         let header = MsgHdrProtoBuf::read(&mut reader)?;
         let body_offset = reader.position();
 
-        let mut body_bytes = data.get(body_offset..).ok_or_else(|| {
+        let body_bytes = data.get(body_offset..).ok_or_else(|| {
             SteamError::Malformed("protobuf body offset is outside of the packet".to_string())
         })?;
-        let body = TBody::decode(&mut body_bytes)?;
-
-        let mut payload = MsgBase::new(0);
-        if !body_bytes.is_empty() {
-            payload.write_bytes(body_bytes);
-            payload.seek(0);
-        }
+        let body = TBody::decode(body_bytes)?;
 
         Ok(ClientMsgProtobuf {
             header,
             body,
-            payload,
+            // The protobuf body extends to the end of the frame and prost
+            // consumes all of it, so there are no trailing payload bytes to
+            // keep and the raw body is not duplicated into `payload`.
+            payload: MsgBase::new(0),
         })
     }
 
@@ -293,12 +290,7 @@ where
         let header = ExtendedClientMsgHdr::read(&mut reader)?;
         let body = TBody::read(&mut reader)?;
 
-        let mut payload = MsgBase::new(0);
-        let remaining = reader.read_remaining();
-        if !remaining.is_empty() {
-            payload.write_bytes(remaining);
-            payload.seek(0);
-        }
+        let payload = MsgBase::from_bytes(reader.read_remaining());
 
         Ok(ClientMsg {
             header,
@@ -450,12 +442,7 @@ where
         let header = MsgHdr::read(&mut reader)?;
         let body = TBody::read(&mut reader)?;
 
-        let mut payload = MsgBase::new(0);
-        let remaining = reader.read_remaining();
-        if !remaining.is_empty() {
-            payload.write_bytes(remaining);
-            payload.seek(0);
-        }
+        let payload = MsgBase::from_bytes(reader.read_remaining());
 
         Ok(Msg {
             header,

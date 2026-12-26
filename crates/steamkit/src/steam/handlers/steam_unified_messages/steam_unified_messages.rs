@@ -147,8 +147,11 @@ impl UnifiedService {
         method_name: &str,
         message: &ServiceMessage,
     ) -> SteamResult<()> {
-        self.unified_messages()?
-            .handle_service_notification(&self.service_name, method_name, message)
+        self.unified_messages()?.handle_service_notification(
+            &self.service_name,
+            method_name,
+            message,
+        )
     }
 
     /// Calls a method of this service. The response comes as a
@@ -228,12 +231,15 @@ impl SteamUnifiedMessages {
         let client = self.client()?;
         let service_name = service_name.into();
 
-        let entry = self.services.entry(service_name.clone()).or_insert_with(|| {
-            Arc::new(UnifiedService {
-                service_name,
-                client: Arc::downgrade(&client),
-            })
-        });
+        let entry = self
+            .services
+            .entry(service_name.clone())
+            .or_insert_with(|| {
+                Arc::new(UnifiedService {
+                    service_name,
+                    client: Arc::downgrade(&client),
+                })
+            });
 
         Ok(Arc::clone(entry.value()))
     }
@@ -301,8 +307,25 @@ impl SteamUnifiedMessages {
         let decoder = Arc::clone(&entry.value().decoder);
         drop(entry);
 
+        let client = self.client()?;
+
+        // Only responses to requests this client actually sent are decoded
+        // and queued; unsolicited responses from the peer are dropped before
+        // they can allocate. Requests sent through `send_message` always
+        // register a pending job, including when their response is consumed
+        // through a `subscribe_service_response` subscription; server-pushed
+        // messages arrive as `ServiceMethod` notifications instead.
+        if !client.job_manager().is_job_pending(message.job_id) {
+            tracing::debug!(
+                job_id = message.job_id.value(),
+                job_name = %message.job_name,
+                "dropping unified message response for a job that is not pending"
+            );
+            return Ok(());
+        }
+
         let callback = decoder(message)?;
-        self.client()?.post_callback(callback);
+        client.post_callback(callback);
 
         Ok(())
     }
