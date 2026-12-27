@@ -145,7 +145,9 @@ pub async fn load_server_list_from_steam_directory(
 ) -> Result<Vec<ServerRecord>, SteamError> {
     let client = match http_client {
         Some(client) => client,
-        None => reqwest::Client::builder()
+        // Web API requests carry the API key in their URL query, so the
+        // default client never follows a redirect and never sends a Referer.
+        None => crate::steam::webapi::web_api::web_api_client_builder()
             .timeout(DIRECTORY_REQUEST_TIMEOUT)
             .build()
             .map_err(|error| SteamError::Connection(error.to_string()))?,

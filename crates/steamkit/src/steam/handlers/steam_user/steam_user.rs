@@ -414,7 +414,11 @@ impl ClientMsgHandler for SteamUser {
             EMsg::ClientLogOnResponse => Some(Box::new(LoggedOnCallback::from_packet(packet_msg)?)),
             EMsg::ClientLoggedOff => Some(Box::new(LoggedOffCallback::from_packet(packet_msg)?)),
             EMsg::ClientSessionToken => {
-                Some(Box::new(SessionTokenCallback::from_packet(packet_msg)?))
+                if client.cm_client().take_session_token_callback() {
+                    Some(Box::new(SessionTokenCallback::from_packet(packet_msg)?))
+                } else {
+                    None
+                }
             }
             EMsg::ClientAccountInfo => {
                 Some(Box::new(AccountInfoCallback::from_packet(packet_msg)?))

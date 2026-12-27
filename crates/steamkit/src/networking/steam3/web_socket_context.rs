@@ -66,9 +66,21 @@ pub struct WebSocketReceive {
 /// `ClientWebSocket.KeepAliveInterval` default.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// The same 16 MiB frame budget as the TCP transport, plus the envelope
-/// overhead (16-byte IV and up to one AES block of padding).
-pub(super) const WS_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024 + 32;
+/// The largest complete websocket message the transport accepts: the same
+/// 16 MiB frame budget as the TCP transport, plus the envelope overhead
+/// (16-byte IV and up to one AES block of padding).
+///
+/// [`WebSocketContext`] enforces this on every chunk and on the running total
+/// of a message reassembled from several chunks. A custom [`WebSocketFactory`]
+/// or [`WebSocketSocket`] that opens its own websocket should pass this value
+/// as the `max_message_size` and `max_frame_size` of its configuration.
+pub const WS_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024 + 32;
+
+/// The most continuation chunks accepted while reassembling one binary
+/// message. A shipped websocket delivers every message whole (one chunk), so
+/// this only bounds a custom [`WebSocketSocket`] that keeps a message open
+/// with empty or tiny chunks.
+pub(super) const MAX_WEBSOCKET_REASSEMBLY_CHUNKS: usize = 4096;
 
 /// The most bytes of a text frame that get written to the debug log.
 const MAX_LOGGED_TEXT_BYTES: usize = 256;
@@ -87,6 +99,13 @@ pub trait WebSocketSocket: Send + Sync {
     async fn send_binary(&self, data: Bytes) -> Result<(), SteamError>;
 
     /// Receives the next chunk of a message.
+    ///
+    /// Implementations must either return each whole message in one call with
+    /// `end_of_message = true`, or split messages into chunks while honouring
+    /// [`WS_MAX_MESSAGE_SIZE`]: [`WebSocketContext`] sums the chunks of a
+    /// message and disconnects when the total would exceed the limit or when
+    /// the message takes more than a bounded number of continuation chunks,
+    /// so a socket that keeps a message open past the budget is dropped.
     async fn receive(&self) -> Result<WebSocketReceive, SteamError>;
 
     /// Sends a keep-alive control frame.
@@ -219,6 +238,9 @@ impl WebSocketContext {
 
             match received.message_type {
                 WebSocketMessageType::Binary => {
+                    // The limit applies to the whole message, not to a single
+                    // chunk: this checks the first chunk and the running total
+                    // across the continuation chunks below.
                     if received.data.len() > WS_MAX_MESSAGE_SIZE {
                         self.notify_disconnected(false).await;
                         return;
@@ -235,9 +257,24 @@ impl WebSocketContext {
                     // reassembled and queued so it isn't held twice.
                     drop(data);
 
+                    let mut continuation_chunks = 0usize;
+
                     while !end_of_message {
                         if self.cancel.is_cancelled() {
                             break 'read;
+                        }
+
+                        // A socket that never finishes a message with empty or
+                        // tiny chunks would otherwise keep this loop busy
+                        // forever without ever crossing the byte budget.
+                        continuation_chunks += 1;
+                        if continuation_chunks > MAX_WEBSOCKET_REASSEMBLY_CHUNKS {
+                            tracing::debug!(
+                                "WebSocketContext: dropping a binary message with more than {} continuation chunks",
+                                MAX_WEBSOCKET_REASSEMBLY_CHUNKS
+                            );
+                            self.notify_disconnected(false).await;
+                            return;
                         }
 
                         let received = tokio::select! {
@@ -256,6 +293,9 @@ impl WebSocketContext {
                             return;
                         }
 
+                        // `message.len()` never exceeds `WS_MAX_MESSAGE_SIZE`,
+                        // so the subtraction cannot underflow; this refuses
+                        // the chunk that would push the total over the budget.
                         if next.data.len() > WS_MAX_MESSAGE_SIZE - message.len() {
                             self.notify_disconnected(false).await;
                             return;

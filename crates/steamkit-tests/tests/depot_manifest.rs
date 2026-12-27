@@ -300,6 +300,32 @@ fn rejects_a_manifest_whose_payload_does_not_match_its_crc() {
     }
 }
 
+/// The magic that starts the payload section of a manifest (`0x71F617D0`,
+/// little endian).
+const PAYLOAD_MAGIC: [u8; 4] = [0xD0, 0x17, 0xF6, 0x71];
+
+#[test]
+fn rejects_a_protobuf_manifest_with_too_many_mappings() {
+    // Each empty mapping is 2 wire bytes but would decode to a full FileData,
+    // so more mappings than the decoder allows must be rejected before decoding.
+    let mapping_count = 1_000_001usize;
+    let payload_len = mapping_count * 2;
+    let mut data = Vec::with_capacity(8 + payload_len);
+    data.extend_from_slice(&PAYLOAD_MAGIC);
+    data.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    for _ in 0..mapping_count {
+        data.push(0x0A); // Field 1 (mappings), length-delimited.
+        data.push(0x00); // An empty FileMapping.
+    }
+
+    match DepotManifest::deserialize(&data) {
+        Err(SteamError::Malformed(message)) => {
+            assert!(message.contains("file mappings"), "got: {message}")
+        }
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
+}
+
 #[test]
 fn roundtrip_serializes_manifest_byte_identical() {
     let manifest_data = read_manifest("depot_440_1118032470228587934_decrypted.manifest");

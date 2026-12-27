@@ -55,6 +55,17 @@ pub type MultiJobHandle<T> = AsyncJobMultiple<T>;
 /// The set of callback results of a multi-result job.
 pub type JobResultSet<T> = ResultSet<T>;
 
+/// What a multi-result job's finish condition decides for one callback.
+#[derive(Debug)]
+pub(crate) enum MultiResultAction {
+    /// Retain the callback and keep waiting for more results.
+    Continue,
+    /// Retain the callback and complete the job with the retained results.
+    Complete,
+    /// Fail the job with this error without cloning or retaining the callback.
+    Fail(SteamError),
+}
+
 /// The outcome a multi-result job delivers when it completes.
 enum MultiOutcome {
     /// The job completed with the accumulated results.
@@ -132,7 +143,8 @@ struct JobEntry {
     completer: Completer,
     timeout: Arc<Mutex<Duration>>,
     started: Instant,
-    finish_condition: Mutex<Option<Arc<dyn Fn(&dyn CallbackMsg) -> bool + Send + Sync>>>,
+    finish_condition:
+        Mutex<Option<Arc<dyn Fn(&dyn CallbackMsg) -> MultiResultAction + Send + Sync>>>,
     results: Mutex<Vec<Box<dyn CallbackMsg>>>,
     extensions: AtomicU32,
 }
@@ -281,7 +293,26 @@ impl AsyncJobManager {
     pub fn start_job_multiple<T>(
         &self,
         job_id: JobID,
-        finish_condition: impl FnMut(&T) -> bool + Send + Sync + 'static,
+        mut finish_condition: impl FnMut(&T) -> bool + Send + Sync + 'static,
+    ) -> MultiJobHandle<T>
+    where
+        T: CallbackMsg + Clone + 'static,
+    {
+        self.start_job_multiple_with_action(job_id, move |callback| {
+            if finish_condition(callback) {
+                MultiResultAction::Complete
+            } else {
+                MultiResultAction::Continue
+            }
+        })
+    }
+
+    /// Like [`Self::start_job_multiple`], but the finish condition can also
+    /// fail the job and reject the offending callback instead of retaining it.
+    pub(crate) fn start_job_multiple_with_action<T>(
+        &self,
+        job_id: JobID,
+        finish_condition: impl FnMut(&T) -> MultiResultAction + Send + Sync + 'static,
     ) -> MultiJobHandle<T>
     where
         T: CallbackMsg + Clone + 'static,
@@ -298,7 +329,7 @@ impl AsyncJobManager {
                         let condition = &mut *guard;
                         condition(typed)
                     }
-                    None => false,
+                    None => MultiResultAction::Continue,
                 }
             })
         };
@@ -309,7 +340,7 @@ impl AsyncJobManager {
             move |typed: &T| {
                 let mut guard = finish_condition.lock();
                 let condition = &mut *guard;
-                condition(typed)
+                matches!(condition(typed), MultiResultAction::Complete)
             }
         };
 
@@ -417,7 +448,17 @@ impl AsyncJobManager {
                     return false;
                 }
 
-                let finished = condition(callback);
+                let finished = match condition(callback) {
+                    MultiResultAction::Continue => false,
+                    MultiResultAction::Complete => true,
+                    MultiResultAction::Fail(error) => {
+                        // The callback that failed the job is neither cloned nor
+                        // added to the result set.
+                        entry.completer.fail(error);
+                        self.inner.jobs.remove(&job_id);
+                        return false;
+                    }
+                };
 
                 if let Some(copy) = (entry.clone_callback)(callback) {
                     let mut results = entry.results.lock();
@@ -595,6 +636,7 @@ fn downcast_box<T: CallbackMsg + 'static>(callback: Box<dyn CallbackMsg>) -> Opt
 #[cfg(test)]
 mod tests {
     use std::any::Any;
+    use std::sync::atomic::AtomicUsize;
 
     use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsgBase;
 
@@ -830,5 +872,109 @@ mod tests {
             .await
             .expect("the job still completes with the right callback");
         assert!(result.complete);
+    }
+
+    #[derive(Debug)]
+    struct TrackedCallback {
+        base: CallbackMsgBase,
+        clones: Arc<AtomicUsize>,
+    }
+
+    impl TrackedCallback {
+        fn new(job_id: JobID, clones: Arc<AtomicUsize>) -> Self {
+            Self {
+                base: CallbackMsgBase::with_job_id(job_id),
+                clones,
+            }
+        }
+    }
+
+    impl Clone for TrackedCallback {
+        fn clone(&self) -> Self {
+            self.clones.fetch_add(1, Ordering::Relaxed);
+            Self {
+                base: self.base.clone(),
+                clones: Arc::clone(&self.clones),
+            }
+        }
+    }
+
+    impl CallbackMsg for TrackedCallback {
+        fn job_id(&self) -> JobID {
+            self.base.job_id()
+        }
+
+        fn set_job_id(&mut self, id: JobID) {
+            self.base.set_job_id(id);
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_result_fail_action_fails_without_cloning_the_offending_callback() {
+        let clones = Arc::new(AtomicUsize::new(0));
+        let manager = AsyncJobManager::new();
+        let job_id = JobID::from_value(16);
+        let mut seen = 0usize;
+        let job = manager.start_job_multiple_with_action::<TrackedCallback>(job_id, move |_| {
+            seen += 1;
+            if seen == 3 {
+                MultiResultAction::Fail(SteamError::Malformed("offending callback".to_string()))
+            } else {
+                MultiResultAction::Continue
+            }
+        });
+        let task = job.to_task();
+
+        for _ in 0..2 {
+            let callback = TrackedCallback::new(job_id, Arc::clone(&clones));
+            assert!(!manager.try_complete_job(job_id, &callback));
+            assert!(manager.is_job_pending(job_id));
+        }
+        assert_eq!(2, clones.load(Ordering::Relaxed));
+
+        let offender = TrackedCallback::new(job_id, Arc::clone(&clones));
+        assert!(!manager.try_complete_job(job_id, &offender));
+        assert!(!manager.is_job_pending(job_id));
+        assert_eq!(
+            2,
+            clones.load(Ordering::Relaxed),
+            "the callback that fails the job must not be cloned into the result set"
+        );
+
+        match task.wait().await {
+            Err(SteamError::Malformed(message)) => {
+                assert_eq!("offending callback", message);
+            }
+            other => panic!("the job must fail with Malformed, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_result_complete_action_retains_the_final_callback() {
+        let clones = Arc::new(AtomicUsize::new(0));
+        let manager = AsyncJobManager::new();
+        let job_id = JobID::from_value(17);
+        let job = manager.start_job_multiple_with_action::<TrackedCallback>(job_id, |_| {
+            MultiResultAction::Complete
+        });
+        let task = job.to_task();
+
+        let callback = TrackedCallback::new(job_id, Arc::clone(&clones));
+        assert!(!manager.try_complete_job(job_id, &callback));
+        assert!(!manager.is_job_pending(job_id));
+        assert_eq!(1, clones.load(Ordering::Relaxed));
+
+        let result = task.wait().await.expect("the job completes");
+        assert!(result.complete);
+        assert!(!result.failed);
+        assert_eq!(1, result.results.expect("results are present").len());
     }
 }

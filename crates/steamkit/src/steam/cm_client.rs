@@ -20,6 +20,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::base::client_msg::{ClientMsgProtobuf, IClientMsg, SteamIDRaw};
 use crate::base::generated::steam_language::{EMsg, EResult};
+use crate::base::generated::steam_language_internal::{
+    ExtendedClientMsgHdr, MsgHdr, SteamSerializableDeserialize,
+};
+use crate::base::msg_base::Reader;
 use crate::base::packet_base::{IPacketMsg, PacketClientMsg, PacketClientMsgProtobuf, PacketMsg};
 use crate::error::SteamError;
 use crate::networking::steam3::envelope_encrypted_connection::EnvelopeEncryptedConnection;
@@ -34,6 +38,7 @@ use crate::steam::discovery::smart_cm_server_list::{ServerQuality, SmartCMServer
 use crate::steam::steam_client::configuration::steam_configuration::{
     HttpClientPurpose, SteamConfiguration,
 };
+use crate::types::job_id::JobID;
 use crate::types::steam_id::SteamID;
 use crate::util::debug_log::{format_with_args, DebugLog};
 use crate::util::debug_network_listener::IDebugNetworkListener;
@@ -228,7 +233,10 @@ pub struct CMClient {
     logon_pending: AtomicBool,
     /// `ClientLoggedOff` bookkeeping for the current session generation.
     logoff: Mutex<LogoffState>,
-    session_token: AtomicU64,
+    /// The session token and its one-shot acceptance/callback state.
+    session_token: Mutex<SessionTokenState>,
+    /// `ClientServerUnavailable` bookkeeping for the current generation.
+    server_unavailable: Mutex<ServerUnavailableState>,
     cell_id: RwLock<Option<u32>>,
     session_id: RwLock<Option<i32>>,
     steam_id: RwLock<Option<SteamID>>,
@@ -251,12 +259,71 @@ struct LogoffState {
     pending: bool,
 }
 
+/// How `handle_logged_off` wants the dispatch pipeline to continue.
+enum LogoffOutcome {
+    /// The logoff was recorded; let the handlers see it before the deferred
+    /// disconnect runs.
+    Accepted,
+    /// An unsolicited logoff without a logon; drop the packet and keep the
+    /// connection alive.
+    Ignored,
+    /// A duplicate or stale logoff; stop dispatching this session.
+    Stop,
+}
+
+/// `ClientServerUnavailable` notices already accepted for a generation.
+#[derive(Default)]
+struct ServerUnavailableState {
+    generation: u64,
+    accepted: u8,
+}
+
+/// Session-token state, updated and reset as one unit.
+#[derive(Default)]
+struct SessionTokenState {
+    token: u64,
+    accepted: bool,
+    callback_pending: bool,
+}
+
 /// A connection plus its event stream. The dispatch loop owns this so it can
 /// swap it out when the server asks us to move.
 struct ConnectionSession {
     connection: Arc<dyn Connection>,
     /// The connection's events, in order, none dropped.
     events: mpsc::Receiver<ConnectionEvent>,
+}
+
+/// A parsed view of a packet inside a `Multi` body. It borrows the body bytes
+/// instead of copying each sub-message into a new `Vec`.
+struct BorrowedPacketMsg<'a> {
+    data: &'a [u8],
+    msg_type: EMsg,
+    is_proto: bool,
+    target_job_id: JobID,
+    source_job_id: JobID,
+}
+
+impl IPacketMsg for BorrowedPacketMsg<'_> {
+    fn is_proto(&self) -> bool {
+        self.is_proto
+    }
+
+    fn msg_type(&self) -> EMsg {
+        self.msg_type
+    }
+
+    fn target_job_id(&self) -> JobID {
+        self.target_job_id
+    }
+
+    fn source_job_id(&self) -> JobID {
+        self.source_job_id
+    }
+
+    fn get_data(&self) -> &[u8] {
+        self.data
+    }
 }
 
 impl fmt::Debug for CMClient {
@@ -304,7 +371,8 @@ impl CMClient {
             connected_handled: AtomicBool::new(false),
             logon_pending: AtomicBool::new(false),
             logoff: Mutex::new(LogoffState::default()),
-            session_token: AtomicU64::new(0),
+            session_token: Mutex::new(SessionTokenState::default()),
+            server_unavailable: Mutex::new(ServerUnavailableState::default()),
             cell_id: RwLock::new(None),
             session_id: RwLock::new(None),
             steam_id: RwLock::new(None),
@@ -377,7 +445,16 @@ impl CMClient {
 
     /// The session token assigned by the server.
     pub fn session_token(&self) -> u64 {
-        self.session_token.load(Ordering::SeqCst)
+        self.session_token.lock().token
+    }
+
+    /// Consumes the pending `SessionTokenCallback` permission for the one
+    /// accepted token of the session.
+    pub(crate) fn take_session_token_callback(&self) -> bool {
+        let mut state = self.session_token.lock();
+        let pending = state.callback_pending;
+        state.callback_pending = false;
+        pending
     }
 
     /// The cell id Steam recommends for this client.
@@ -509,6 +586,8 @@ impl CMClient {
                 self.connected_handled.store(false, Ordering::SeqCst);
                 self.logon_pending.store(false, Ordering::SeqCst);
                 self.reset_logoff_state(generation);
+                self.reset_server_unavailable_state(generation);
+                self.reset_session_token_state();
             }
             ready
         };
@@ -896,6 +975,23 @@ impl CMClient {
         };
     }
 
+    /// Resets the per-connection `ClientServerUnavailable` notice count.
+    fn reset_server_unavailable_state(&self, generation: u64) {
+        let mut state = self.server_unavailable.lock();
+        if state.generation > generation {
+            return;
+        }
+        *state = ServerUnavailableState {
+            generation,
+            accepted: 0,
+        };
+    }
+
+    /// Clears the session token and its one-shot callback state.
+    fn reset_session_token_state(&self) {
+        *self.session_token.lock() = SessionTokenState::default();
+    }
+
     /// Whether a `ClientLoggedOff` was already handled in `generation`.
     fn logoff_already_handled(&self, generation: u64) -> bool {
         let state = self.logoff.lock();
@@ -1001,25 +1097,25 @@ impl CMClient {
             listener.on_outgoing_network_message(msg.msg_type(), &serialized);
         }
 
-        // Arm before queuing so a fast response can't beat the flag. Steam
-        // answers both logon requests with a `ClientLogOnResponse`.
         let is_logon = matches!(
             msg.msg_type(),
             EMsg::ClientLogon | EMsg::ClientLogonGameServer
         );
-        if is_logon {
-            self.logon_pending.store(true, Ordering::SeqCst);
-        }
 
         let outbound = self.outbound.read().clone();
         let Some(outbound) = outbound else {
-            if is_logon {
-                self.logon_pending.store(false, Ordering::SeqCst);
-            }
             return Err(SteamError::Connection(
                 "the client is not connected to Steam".to_owned(),
             ));
         };
+
+        // Arm before queuing so a fast response can't beat the flag. Steam
+        // answers both logon requests with a `ClientLogOnResponse`.
+        if is_logon {
+            // A new logon attempt starts a new session-token acceptance cycle.
+            self.reset_session_token_state();
+            self.logon_pending.store(true, Ordering::SeqCst);
+        }
 
         let result = outbound.send(Bytes::from(serialized)).map_err(|_| {
             SteamError::Connection("the connection to Steam has been closed".to_owned())
@@ -1222,6 +1318,18 @@ impl CMClient {
         multi_depth: u8,
         generation: u64,
     ) -> bool {
+        let mut multi_budget = MAX_MULTI_UNZIPPED_SIZE;
+        self.dispatch_client_msg_with_budget(packet, multi_depth, generation, &mut multi_budget)
+            .await
+    }
+
+    async fn dispatch_client_msg_with_budget(
+        self: &Arc<Self>,
+        packet: Option<&dyn IPacketMsg>,
+        multi_depth: u8,
+        generation: u64,
+        multi_budget: &mut usize,
+    ) -> bool {
         // A dispatch loop superseded by a newer `connect` must not touch the
         // client's state, including the deferred logoff disconnect below.
         if self.generation.load(Ordering::SeqCst) != generation {
@@ -1254,14 +1362,21 @@ impl CMClient {
         let accept_logon_response =
             logon_response && packet.is_proto() && self.logon_pending.load(Ordering::SeqCst);
 
+        let mut drop_packet = false;
         if !self
-            .on_client_msg_received(packet, multi_depth, generation)
+            .on_client_msg_received(
+                packet,
+                multi_depth,
+                generation,
+                multi_budget,
+                &mut drop_packet,
+            )
             .await
         {
             return false;
         }
 
-        if logon_response && !accept_logon_response {
+        if (logon_response && !accept_logon_response) || drop_packet {
             return true;
         }
 
@@ -1302,6 +1417,8 @@ impl CMClient {
         packet: &dyn IPacketMsg,
         multi_depth: u8,
         generation: u64,
+        multi_budget: &mut usize,
+        drop_packet: &mut bool,
     ) -> bool {
         // Multi messages are logged after they're unpacked.
         if packet.msg_type() != EMsg::Multi {
@@ -1311,13 +1428,29 @@ impl CMClient {
         }
 
         match packet.msg_type() {
-            EMsg::Multi => return self.handle_multi(packet, multi_depth, generation).await,
-            EMsg::ClientLogOnResponse => self.handle_logon_response(packet).await,
-            EMsg::ClientLoggedOff => return self.handle_logged_off(packet, generation).await,
-            EMsg::ClientServerUnavailable => {
-                return self.handle_server_unavailable(packet, generation).await
+            EMsg::Multi => {
+                return self
+                    .handle_multi_with_budget(packet, multi_depth, generation, multi_budget)
+                    .await
             }
-            EMsg::ClientSessionToken => self.handle_session_token(packet).await,
+            EMsg::ClientLogOnResponse => self.handle_logon_response(packet).await,
+            EMsg::ClientLoggedOff => match self.handle_logged_off(packet, generation).await {
+                LogoffOutcome::Accepted => {}
+                LogoffOutcome::Ignored => *drop_packet = true,
+                LogoffOutcome::Stop => return false,
+            },
+            EMsg::ClientServerUnavailable => {
+                if self.handle_server_unavailable(packet, generation).await {
+                    *drop_packet = true;
+                } else {
+                    return false;
+                }
+            }
+            EMsg::ClientSessionToken => {
+                if !self.handle_session_token(packet, generation).await {
+                    *drop_packet = true;
+                }
+            }
             _ => {}
         }
 
@@ -1331,8 +1464,20 @@ impl CMClient {
         multi_depth: u8,
         generation: u64,
     ) -> bool {
-        // A hostile peer can nest Multis indefinitely; each level copies and
-        // re-inflates the remaining body, so the depth must be bounded.
+        let mut multi_budget = MAX_MULTI_UNZIPPED_SIZE;
+        self.handle_multi_with_budget(packet, multi_depth, generation, &mut multi_budget)
+            .await
+    }
+
+    async fn handle_multi_with_budget(
+        self: &Arc<Self>,
+        packet: &dyn IPacketMsg,
+        multi_depth: u8,
+        generation: u64,
+        multi_budget: &mut usize,
+    ) -> bool {
+        // A hostile peer can nest Multis indefinitely and force each compressed
+        // level to re-inflate its remaining body, so the depth must be bounded.
         if multi_depth >= MAX_MULTI_DEPTH {
             self.log_debug("CMClient", "HandleMulti nested too deeply; dropping batch");
             return true;
@@ -1343,26 +1488,37 @@ impl CMClient {
             return true;
         }
 
-        let Ok(mut msg_multi) = ClientMsgProtobuf::<CMsgMulti>::from_packet(packet) else {
+        let Some((unzipped, payload)) = parse_multi_body(packet) else {
+            self.log_debug("CMClient", "HandleMulti got malformed MsgMulti!!");
             return true;
         };
 
-        // Take the body instead of cloning it so the compressed payload isn't
-        // kept alive while sub-messages are dispatched.
-        let payload = msg_multi.body_mut().message_body.take().unwrap_or_default();
-        let unzipped = msg_multi.body().size_unzipped.unwrap_or(0);
-
-        let data = if unzipped > 0 {
+        let data: std::borrow::Cow<'_, [u8]> = if unzipped > 0 {
             // The peer chooses `size_unzipped`; never let it drive an
             // unbounded allocation behind the frame cap.
             let Some(expected_len) = checked_multi_size(unzipped) else {
                 self.log_debug("CMClient", "HandleMulti got implausible size_unzipped");
-                return Box::pin(self.dispatch_client_msg(None, multi_depth, generation)).await;
+                return Box::pin(self.dispatch_client_msg_with_budget(
+                    None,
+                    multi_depth,
+                    generation,
+                    multi_budget,
+                ))
+                .await;
             };
-            let decompressed = decompress_gzip(&payload, expected_len);
-            drop(payload);
-            match decompressed {
-                Ok(data) => data,
+            if expected_len > *multi_budget {
+                self.log_debug(
+                    "CMClient",
+                    "HandleMulti decompressed body exceeds the unpack budget; dropping batch",
+                );
+                return true;
+            }
+            // Charge the announced output before inflating so a stream that
+            // errors after producing up to `expected_len` bytes cannot bypass
+            // the budget by making many failing sibling attempts.
+            *multi_budget -= expected_len;
+            match decompress_gzip(payload, expected_len) {
+                Ok(data) => std::borrow::Cow::Owned(data),
                 Err(error) => {
                     self.log_debug(
                         "CMClient",
@@ -1372,7 +1528,16 @@ impl CMClient {
                 }
             }
         } else {
-            payload
+            if payload.len() > MAX_MULTI_UNZIPPED_SIZE {
+                self.log_debug(
+                    "CMClient",
+                    "HandleMulti uncompressed body exceeds the size cap; dropping batch",
+                );
+                return true;
+            }
+            // Uncompressed batches are borrowed directly from the frame (or
+            // from the decompressed buffer of an enclosing Multi).
+            std::borrow::Cow::Borrowed(payload)
         };
 
         let mut offset = 0usize;
@@ -1390,21 +1555,25 @@ impl CMClient {
             }
 
             let sub_size = sub_size as usize;
-            if offset + sub_size > data.len() {
+            let Some(sub_end) = offset.checked_add(sub_size) else {
+                break;
+            };
+            if sub_end > data.len() {
                 break;
             }
 
-            let sub_data = data[offset..offset + sub_size].to_vec();
-            offset += sub_size;
+            let sub_data = &data[offset..sub_end];
+            offset = sub_end;
 
-            match self.get_packet_msg(sub_data) {
+            match parse_borrowed_packet(sub_data) {
                 Some(sub_packet) => {
                     // Boxed, or unpacking and dispatching would be an
                     // infinitely sized async recursion.
-                    if !Box::pin(self.dispatch_client_msg(
-                        Some(sub_packet.as_ref()),
+                    if !Box::pin(self.dispatch_client_msg_with_budget(
+                        Some(&sub_packet as &dyn IPacketMsg),
                         multi_depth + 1,
                         generation,
+                        multi_budget,
                     ))
                     .await
                     {
@@ -1415,7 +1584,13 @@ impl CMClient {
                 // returning `false` would end the dispatch loop and leave the
                 // connection open with nobody reading it.
                 None => {
-                    return Box::pin(self.dispatch_client_msg(None, multi_depth, generation)).await
+                    return Box::pin(self.dispatch_client_msg_with_budget(
+                        None,
+                        multi_depth,
+                        generation,
+                        multi_budget,
+                    ))
+                    .await
                 }
             }
         }
@@ -1475,32 +1650,39 @@ impl CMClient {
             ));
 
             // We're logged on, so the moves that got us here are done.
-        } else if logon_result == EResult::TryAnotherCM
-            || logon_result == EResult::ServiceUnavailable
-        {
-            let connection = self.connection.read().clone();
-            if let Some(connection) = connection {
-                if connection.current_end_point().is_some() {
-                    if let Some(record) = self.current_record.read().clone() {
-                        self.servers.try_mark(
-                            &record,
-                            connection.protocol_types(),
-                            ServerQuality::Bad,
-                        );
+        } else {
+            self.reset_session_token_state();
+            if logon_result == EResult::TryAnotherCM || logon_result == EResult::ServiceUnavailable
+            {
+                let connection = self.connection.read().clone();
+                if let Some(connection) = connection {
+                    if connection.current_end_point().is_some() {
+                        if let Some(record) = self.current_record.read().clone() {
+                            self.servers.try_mark(
+                                &record,
+                                connection.protocol_types(),
+                                ServerQuality::Bad,
+                            );
+                        }
                     }
                 }
-            }
 
-            // Move to another server ourselves; the connection this arrived on
-            // is still perfectly healthy.
-        } else {
-            // The logon was refused (wrong password, expired token, Steam Guard
-            // code needed). It would fail the same way on another server, and
-            // retrying a wrong password is how accounts get rate limited.
+                // Move to another server ourselves; the connection this arrived
+                // on is still perfectly healthy.
+            } else {
+                // The logon was refused (wrong password, expired token, Steam
+                // Guard code needed). It would fail the same way on another
+                // server, and retrying a wrong password is how accounts get
+                // rate limited.
+            }
         }
     }
 
-    async fn handle_logged_off(self: &Arc<Self>, packet: &dyn IPacketMsg, generation: u64) -> bool {
+    async fn handle_logged_off(
+        self: &Arc<Self>,
+        packet: &dyn IPacketMsg,
+        generation: u64,
+    ) -> LogoffOutcome {
         let mut mark_bad = false;
         if packet.is_proto() {
             if let Ok(logoff) = ClientMsgProtobuf::<CMsgClientLoggedOff>::from_packet(packet) {
@@ -1527,14 +1709,28 @@ impl CMClient {
             // logoff before the CM has been penalized.
             let _slot = self.connection.write();
             if self.generation.load(Ordering::SeqCst) != generation {
-                return false;
+                return LogoffOutcome::Stop;
+            }
+
+            // A logoff only makes sense for a session we asked for. Without a
+            // logon in flight or established, a hostile CM could forge a
+            // `LoggedOffCallback` and tear the connection down.
+            if !self.logon_pending.load(Ordering::SeqCst)
+                && self.session_id.read().is_none()
+                && self.steam_id.read().is_none()
+            {
+                self.log_debug(
+                    "CMClient",
+                    "Got unsolicited ClientLoggedOff without a logon session; ignoring.",
+                );
+                return LogoffOutcome::Ignored;
             }
 
             // The disconnect is deferred until the dispatcher has seen
             // `ClientLoggedOff` (see `dispatch_client_msg`), so
             // `LoggedOffCallback` precedes `DisconnectedCallback`.
             if !self.record_logoff(generation) {
-                return false;
+                return LogoffOutcome::Stop;
             }
 
             // An account-level logoff leaves the CM's quality alone; a CM that
@@ -1561,6 +1757,7 @@ impl CMClient {
 
             *self.session_id.write() = None;
             *self.steam_id.write() = None;
+            self.reset_session_token_state();
             *self.cell_id.write() = None;
             *self.public_ip.write() = None;
             *self.ip_country_code.write() = None;
@@ -1574,9 +1771,12 @@ impl CMClient {
         // after `LoggedInElsewhere`: logging back on would kick the other
         // session, which would then do the same to us.
 
-        true
+        LogoffOutcome::Accepted
     }
 
+    /// Returns `true` when the notice was ignored (keep dispatching, drop the
+    /// packet), or `false` when it was accepted and the session is closing (or
+    /// the generation is stale).
     async fn handle_server_unavailable(
         self: &Arc<Self>,
         packet: &dyn IPacketMsg,
@@ -1589,20 +1789,104 @@ impl CMClient {
                 packet.msg_type().value()
             ),
         );
-        self.disconnect_for_generation(Some(generation), false, None)
-            .await;
-        // The session is being dropped; don't forward the packet to the
-        // dispatcher.
+
+        let accepted = {
+            let slot = self.connection.write();
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return false;
+            }
+
+            let has_session = self.logon_pending.load(Ordering::SeqCst)
+                || self.session_id.read().is_some()
+                || self.steam_id.read().is_some();
+            if !has_session {
+                self.log_debug(
+                    "CMClient",
+                    "Ignoring ClientServerUnavailable without a logon session.",
+                );
+                return true;
+            }
+
+            let mut state = self.server_unavailable.lock();
+            if state.generation > generation {
+                return false;
+            }
+            if state.generation < generation {
+                *state = ServerUnavailableState {
+                    generation,
+                    accepted: 0,
+                };
+            }
+            if state.accepted >= MAX_SERVER_UNAVAILABLE_NOTICES_PER_SESSION {
+                self.log_debug(
+                    "CMClient",
+                    "Ignoring repeated ClientServerUnavailable notice for this session.",
+                );
+                return true;
+            }
+            state.accepted += 1;
+
+            if let Some(connection) = slot.as_ref() {
+                self.mark_server_bad_locked(connection);
+            } else if let Some(record) = self.current_record.read().clone() {
+                self.servers
+                    .try_mark(&record, record.protocol_types(), ServerQuality::Bad);
+            }
+            true
+        };
+
+        if accepted {
+            self.disconnect_for_generation(Some(generation), false, Some(false))
+                .await;
+        }
+        // The session is being dropped (or the generation was stale); don't
+        // forward the packet to the dispatcher.
         false
     }
 
-    async fn handle_session_token(self: &Arc<Self>, packet: &dyn IPacketMsg) {
-        let Ok(token) = ClientMsgProtobuf::<CMsgClientSessionToken>::from_packet(packet) else {
-            return;
-        };
+    async fn handle_session_token(
+        self: &Arc<Self>,
+        packet: &dyn IPacketMsg,
+        generation: u64,
+    ) -> bool {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
 
-        self.session_token
-            .store(token.body().token.unwrap_or(0), Ordering::SeqCst);
+        let has_live_logon = self.logon_pending.load(Ordering::SeqCst)
+            || self.session_id.read().is_some()
+            || self.steam_id.read().is_some();
+        if !has_live_logon {
+            self.log_debug(
+                "CMClient",
+                "Got unsolicited ClientSessionToken without a logon; ignoring.",
+            );
+            return false;
+        }
+        if self.session_token.lock().accepted {
+            self.log_debug(
+                "CMClient",
+                "Got repeated ClientSessionToken for this session; ignoring.",
+            );
+            return false;
+        }
+
+        let Ok(token) = ClientMsgProtobuf::<CMsgClientSessionToken>::from_packet(packet) else {
+            return false;
+        };
+        let mut state = self.session_token.lock();
+        if state.accepted {
+            drop(state);
+            self.log_debug(
+                "CMClient",
+                "Got repeated ClientSessionToken for this session; ignoring.",
+            );
+            return false;
+        }
+        state.token = token.body().token.unwrap_or(0);
+        state.accepted = true;
+        state.callback_pending = true;
+        true
     }
 
     /// Marks the current CM bad on the server list. Callers hold the
@@ -1657,6 +1941,7 @@ impl CMClient {
 
                 *self.session_id.write() = None;
                 *self.steam_id.write() = None;
+                self.reset_session_token_state();
                 self.logon_pending.store(false, Ordering::SeqCst);
 
                 self.stop_heart_beat();
@@ -1784,10 +2069,16 @@ fn stamp_identity(
 }
 
 /// Upper bound for a decompressed `CMsgMulti` body; mirrors the TCP frame cap.
+/// It is also the total gzip output budget for one outer frame: sub-messages
+/// borrow from the frame or a decompressed buffer instead of being copied.
 const MAX_MULTI_UNZIPPED_SIZE: usize = 16 * 1024 * 1024;
 
 /// Steam never nests `Multi` batches more than a couple of levels deep.
 const MAX_MULTI_DEPTH: u8 = 8;
+
+/// A session accepts one genuine `ClientServerUnavailable` notice; repeats are
+/// advisory peer noise and must not keep the client disconnected.
+const MAX_SERVER_UNAVAILABLE_NOTICES_PER_SESSION: u8 = 1;
 
 /// Fallback when the server's heartbeat interval is missing or non-positive.
 const DEFAULT_HEARTBEAT_SECONDS: u64 = 240;
@@ -1816,6 +2107,156 @@ fn checked_multi_size(unzipped: u32) -> Option<usize> {
     (size <= MAX_MULTI_UNZIPPED_SIZE).then_some(size)
 }
 
+fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *data.get(*pos)?;
+        *pos += 1;
+        let low = (byte & 0x7f) as u64;
+        if shift == 63 && low > 1 {
+            return None;
+        }
+        value |= low << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        if shift >= 63 {
+            return None;
+        }
+        shift += 7;
+    }
+}
+
+fn skip_bytes(data: &[u8], pos: &mut usize, len: usize) -> Option<()> {
+    let end = (*pos).checked_add(len)?;
+    if end > data.len() {
+        return None;
+    }
+    *pos = end;
+    Some(())
+}
+
+fn skip_wire_field(data: &[u8], pos: &mut usize, wire_type: u8) -> Option<()> {
+    match wire_type {
+        0 => {
+            read_varint(data, pos)?;
+            Some(())
+        }
+        1 => skip_bytes(data, pos, 8),
+        2 => {
+            let len = usize::try_from(read_varint(data, pos)?).ok()?;
+            skip_bytes(data, pos, len)
+        }
+        5 => skip_bytes(data, pos, 4),
+        _ => None,
+    }
+}
+
+/// Returns the body slice and the header's `(source_job_id, target_job_id)`.
+/// The header is validated with the real prost decoder, while the body stays
+/// borrowed.
+fn parse_proto_packet_parts(data: &[u8]) -> Option<(&[u8], JobID, JobID)> {
+    if data.len() < 8 {
+        return None;
+    }
+    let header_length = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    if header_length < 0 {
+        return None;
+    }
+    let header_len = usize::try_from(header_length).ok()?;
+    let body_start = 8usize.checked_add(header_len)?;
+    if body_start > data.len() {
+        return None;
+    }
+    let header = CMsgProtoBufHeader::decode(&data[8..body_start]).ok()?;
+    let source_job_id = JobID::from_value(header.jobid_source.unwrap_or(0));
+    let target_job_id = JobID::from_value(header.jobid_target.unwrap_or(0));
+    Some((&data[body_start..], source_job_id, target_job_id))
+}
+
+/// Parses `CMsgMulti`'s `size_unzipped` and `message_body` in place, borrowing
+/// the body slice from the packet or decompressed buffer.
+fn parse_multi_body<'a>(packet: &'a dyn IPacketMsg) -> Option<(u32, &'a [u8])> {
+    let (body, _, _) = parse_proto_packet_parts(packet.get_data())?;
+    let mut pos = 0usize;
+    let mut unzipped = 0u32;
+    let mut message_body: &[u8] = &[];
+    while pos < body.len() {
+        let key = read_varint(body, &mut pos)?;
+        let field = key >> 3;
+        let wire_type = (key & 0x7) as u8;
+        match field {
+            0 => return None,
+            1 => {
+                if wire_type != 0 {
+                    return None;
+                }
+                unzipped = u32::try_from(read_varint(body, &mut pos)?).ok()?;
+            }
+            2 => {
+                if wire_type != 2 {
+                    return None;
+                }
+                let len = usize::try_from(read_varint(body, &mut pos)?).ok()?;
+                let end = pos.checked_add(len)?;
+                if end > body.len() {
+                    return None;
+                }
+                message_body = &body[pos..end];
+                pos = end;
+            }
+            _ => skip_wire_field(body, &mut pos, wire_type)?,
+        }
+    }
+    Some((unzipped, message_body))
+}
+
+/// Parses a sub-message packet header from a borrowed `Multi` body slice.
+fn parse_borrowed_packet(data: &[u8]) -> Option<BorrowedPacketMsg<'_>> {
+    if data.len() < 4 {
+        return None;
+    }
+    let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let msg_type = EMsg::from_value((raw & !PROTO_MASK) as i32).unwrap_or(EMsg::Invalid);
+
+    if matches!(
+        msg_type,
+        EMsg::ChannelEncryptRequest | EMsg::ChannelEncryptResponse | EMsg::ChannelEncryptResult
+    ) {
+        let mut reader = Reader::new(data);
+        let header = MsgHdr::read(&mut reader).ok()?;
+        return Some(BorrowedPacketMsg {
+            data,
+            msg_type,
+            is_proto: false,
+            target_job_id: JobID::from_value(header.target_job_id),
+            source_job_id: JobID::from_value(header.source_job_id),
+        });
+    }
+
+    if raw & PROTO_MASK != 0 {
+        let (_, source_job_id, target_job_id) = parse_proto_packet_parts(data)?;
+        Some(BorrowedPacketMsg {
+            data,
+            msg_type,
+            is_proto: true,
+            target_job_id,
+            source_job_id,
+        })
+    } else {
+        let mut reader = Reader::new(data);
+        let header = ExtendedClientMsgHdr::read(&mut reader).ok()?;
+        Some(BorrowedPacketMsg {
+            data,
+            msg_type,
+            is_proto: false,
+            target_job_id: JobID::from_value(header.target_job_id),
+            source_job_id: JobID::from_value(header.source_job_id),
+        })
+    }
+}
+
 fn decompress_gzip(data: &[u8], expected_len: usize) -> Result<Vec<u8>, SteamError> {
     let decoder = flate2::read::GzDecoder::new(data);
     let mut decompressed = Vec::new();
@@ -1842,10 +2283,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    use steamkit_protos::steam::CMsgClientLogon;
+    use steamkit_protos::steam::{
+        CMsgClientLogon, CMsgClientSessionToken, CMsgClientTicketAuthComplete, CMsgGcClient,
+    };
 
-    use crate::base::client_msg::ClientMsg;
-    use crate::base::generated::steam_language::internal::MsgClientLogOnResponse;
+    use crate::base::client_msg::{ClientMsg, IClientMsg};
+    use crate::base::gc::packet_base_gc::IPacketGCMsg;
+    use crate::base::generated::steam_language::internal::{
+        MsgClientLogOnResponse, MsgClientLogon, MsgGCHdr,
+    };
+    use crate::base::generated::steam_language_internal::SteamSerializable;
     use crate::error::SteamResult;
     use crate::networking::steam3::disconnected_event_args::DisconnectedEventArgs;
     use crate::networking::steam3::i_connection::{
@@ -1853,11 +2300,23 @@ mod tests {
     };
     use crate::networking::steam3::net_msg_event_args::NetMsgEventArgs;
     use crate::steam::handlers::client_msg_handler::ClientMsgHandler;
-    use crate::steam::handlers::steam_user::callbacks::{LoggedOffCallback, LoggedOnCallback};
+    use crate::steam::handlers::steam_auth_ticket::steam_auth_ticket::SteamAuthTicket;
+    use crate::steam::handlers::steam_game_coordinator::callbacks::{
+        MessageCallback, MAX_GC_PAYLOAD_SIZE,
+    };
+    use crate::steam::handlers::steam_game_coordinator::steam_game_coordinator::SteamGameCoordinator;
+    use crate::steam::handlers::steam_game_server::callbacks::TicketAuthCallback;
+    use crate::steam::handlers::steam_game_server::steam_game_server::{
+        LogOnDetails as GameServerLogOnDetails, SteamGameServer,
+    };
+    use crate::steam::handlers::steam_user::callbacks::{
+        LoggedOffCallback, LoggedOnCallback, SessionTokenCallback,
+    };
     use crate::steam::steam_client::callbacks::DisconnectedCallback;
     use crate::steam::steam_client::configuration::i_steam_configuration_builder::ISteamConfigurationBuilder;
     use crate::steam::steam_client::steam_client::SteamClient;
     use crate::types::job_id::JobID;
+    use crate::util::msg_util::make_gc_msg;
 
     #[derive(Default)]
     struct CountingDispatcher {
@@ -1936,6 +2395,39 @@ mod tests {
         async fn on_client_disconnected(&self, _client: &CMClient, user_initiated: bool) {
             self.push(format!("disconnected:{user_initiated}"));
         }
+    }
+
+    /// Records each received packet's type, protocol flag and job ids.
+    #[derive(Default)]
+    struct PacketDetailsDispatcher {
+        packets: Mutex<Vec<(EMsg, bool, JobID, JobID)>>,
+    }
+
+    impl PacketDetailsDispatcher {
+        fn packets(&self) -> Vec<(EMsg, bool, JobID, JobID)> {
+            self.packets.lock().expect("packet lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl ClientMsgDispatcher for PacketDetailsDispatcher {
+        async fn on_client_msg_received(
+            &self,
+            _client: &CMClient,
+            packet: &dyn IPacketMsg,
+        ) -> bool {
+            self.packets.lock().expect("packet lock").push((
+                packet.msg_type(),
+                packet.is_proto(),
+                packet.target_job_id(),
+                packet.source_job_id(),
+            ));
+            true
+        }
+
+        async fn on_client_connected(&self, _client: &CMClient) {}
+
+        async fn on_client_disconnected(&self, _client: &CMClient, _user_initiated: bool) {}
     }
 
     /// Holds the first received message until released, and records the order
@@ -2104,6 +2596,15 @@ mod tests {
         ClientMsgProtobuf::<CMsgClientHeartBeat>::new(EMsg::ClientHeartBeat).serialize()
     }
 
+    fn proto_packet_with_header_bytes(e_msg: EMsg, header: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&((e_msg.value() as u32) | PROTO_MASK).to_le_bytes());
+        data.extend_from_slice(&(header.len() as i32).to_le_bytes());
+        data.extend_from_slice(header);
+        data.extend_from_slice(body);
+        data
+    }
+
     fn heartbeat_packet() -> PacketClientMsgProtobuf {
         PacketClientMsgProtobuf::new(EMsg::ClientHeartBeat, heartbeat_bytes())
             .expect("a serialized heartbeat message is a valid packet")
@@ -2117,6 +2618,60 @@ mod tests {
             current = multi_bytes(gzip(&body), body.len() as u32);
         }
         current
+    }
+
+    /// Builds an uncompressed `Multi` nested `levels` times around `innermost`.
+    fn nested_uncompressed_multi_bytes(levels: usize, innermost: Vec<u8>) -> Vec<u8> {
+        let mut current = innermost;
+        for _ in 0..levels {
+            let body = sub_messages(&[current]);
+            current = multi_bytes(body, 0);
+        }
+        current
+    }
+
+    fn session_token_packet(token: u64) -> PacketClientMsgProtobuf {
+        let mut message =
+            ClientMsgProtobuf::<CMsgClientSessionToken>::new(EMsg::ClientSessionToken);
+        message.body_mut().token = Some(token);
+        PacketClientMsgProtobuf::new(EMsg::ClientSessionToken, message.serialize())
+            .expect("a serialized session token message is a valid packet")
+    }
+
+    fn server_unavailable_packet() -> PacketClientMsgProtobuf {
+        PacketClientMsgProtobuf::new(
+            EMsg::ClientServerUnavailable,
+            ClientMsgProtobuf::<CMsgClientHeartBeat>::new(EMsg::ClientServerUnavailable)
+                .serialize(),
+        )
+        .expect("a serialized server unavailable message is a valid packet")
+    }
+
+    fn client_from_gc_packet(
+        app_id: u32,
+        inner_msg_type: u32,
+        inner_payload: Vec<u8>,
+    ) -> PacketClientMsgProtobuf {
+        let mut message = ClientMsgProtobuf::<CMsgGcClient>::new(EMsg::ClientFromGC);
+        message.body = CMsgGcClient {
+            appid: Some(app_id),
+            msgtype: Some(inner_msg_type),
+            payload: Some(inner_payload),
+            ..Default::default()
+        };
+        PacketClientMsgProtobuf::new(EMsg::ClientFromGC, message.serialize())
+            .expect("a serialized ClientFromGC message is a valid packet")
+    }
+
+    fn plain_gc_message(target_job_id: u64) -> Vec<u8> {
+        let header = MsgGCHdr {
+            target_job_id,
+            ..MsgGCHdr::default()
+        };
+        let mut bytes = Vec::new();
+        header.write(&mut bytes);
+        bytes.extend_from_slice(&[0xAA, 0xBB]);
+        bytes
     }
 
     fn logon_ok_packet() -> PacketClientMsgProtobuf {
@@ -2164,6 +2719,16 @@ mod tests {
         bytes.extend_from_slice(&[0x80]);
         PacketClientMsgProtobuf::new(EMsg::ClientLoggedOff, bytes)
             .expect("a serialized logged off message is a valid packet")
+    }
+
+    fn ticket_auth_complete_packet(ticket_crc: u32, steam_id: SteamID) -> PacketClientMsgProtobuf {
+        let mut message =
+            ClientMsgProtobuf::<CMsgClientTicketAuthComplete>::new(EMsg::ClientTicketAuthComplete);
+        message.body_mut().steam_id = Some(steam_id.value());
+        message.body_mut().ticket_crc = Some(ticket_crc);
+        message.body_mut().ticket_sequence = Some(9);
+        PacketClientMsgProtobuf::new(EMsg::ClientTicketAuthComplete, message.serialize())
+            .expect("a serialized ticket auth complete message is a valid packet")
     }
 
     fn socket_record(ip: [u8; 4], port: u16) -> ServerRecord {
@@ -2307,6 +2872,200 @@ mod tests {
             MAX_MULTI_DEPTH as usize,
             dispatcher.received.load(Ordering::SeqCst)
         );
+    }
+
+    #[tokio::test]
+    async fn handle_multi_borrows_nested_uncompressed_levels_without_copying() {
+        let recording = Arc::new(RecordingDispatcher::default());
+        let recording_client = Arc::new(CMClient::new(
+            Arc::new(SteamConfiguration::create_default()),
+            "test",
+            recording.clone(),
+        ));
+
+        // Each level is ~3 MiB; nested uncompressed Multi packets borrow their
+        // sub-messages from the original frame instead of copying each level.
+        let mut inner = heartbeat_bytes();
+        inner.resize(3 * 1024 * 1024, 0);
+        let nested = nested_uncompressed_multi_bytes(MAX_MULTI_DEPTH as usize, inner);
+        let packet = PacketClientMsgProtobuf::new(EMsg::Multi, nested)
+            .expect("a serialized multi message is a valid packet");
+
+        let mut budget = MAX_MULTI_UNZIPPED_SIZE;
+        assert!(
+            recording_client
+                .handle_multi_with_budget(&packet, 0, 0, &mut budget)
+                .await
+        );
+        assert_eq!(
+            MAX_MULTI_UNZIPPED_SIZE, budget,
+            "uncompressed nesting must borrow from the frame, not allocate copies"
+        );
+        let events = recording.events();
+        assert_eq!(MAX_MULTI_DEPTH as usize, events.len(), "{events:?}");
+        assert!(
+            events.iter().any(|event| event == "msg:ClientHeartBeat"),
+            "the innermost message is still reached through the borrowed levels"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_multi_dispatches_a_max_size_compressed_batch() {
+        let dispatcher = Arc::new(CountingDispatcher::default());
+        let client = client(dispatcher.clone());
+
+        let mut body = sub_messages(&[heartbeat_bytes()]);
+        body.resize(MAX_MULTI_UNZIPPED_SIZE, 0);
+        let packet = multi_packet(gzip(&body), MAX_MULTI_UNZIPPED_SIZE as u32);
+
+        let mut budget = MAX_MULTI_UNZIPPED_SIZE;
+        assert!(
+            client
+                .handle_multi_with_budget(&packet, 0, 0, &mut budget)
+                .await
+        );
+        assert_eq!(0, budget);
+        assert_eq!(1, dispatcher.received.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn handle_multi_charges_failed_gzip_attempts_against_the_budget() {
+        let dispatcher = Arc::new(CountingDispatcher::default());
+        let client = client(dispatcher);
+
+        let expected_len = 9 * 1024 * 1024;
+        let failing = multi_bytes(gzip(&vec![0u8; expected_len - 1]), expected_len as u32);
+        let outer_body = sub_messages(&[failing.clone(), failing]);
+        let packet = multi_packet(outer_body, 0);
+
+        let mut budget = MAX_MULTI_UNZIPPED_SIZE;
+        assert!(
+            client
+                .handle_multi_with_budget(&packet, 0, 0, &mut budget)
+                .await
+        );
+        assert_eq!(
+            MAX_MULTI_UNZIPPED_SIZE - expected_len,
+            budget,
+            "the first failed gzip attempt consumes the budget; the second is not attempted"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_multi_charges_nested_gzip_outputs_against_the_budget() {
+        let recording = Arc::new(RecordingDispatcher::default());
+        let client = Arc::new(CMClient::new(
+            Arc::new(SteamConfiguration::create_default()),
+            "test",
+            recording.clone(),
+        ));
+
+        let mut current = heartbeat_bytes();
+        for _ in 0..MAX_MULTI_DEPTH {
+            let mut body = sub_messages(&[current]);
+            body.resize(3 * 1024 * 1024, 0);
+            current = multi_bytes(gzip(&body), body.len() as u32);
+        }
+        let packet = PacketClientMsgProtobuf::new(EMsg::Multi, current)
+            .expect("a serialized multi message is a valid packet");
+
+        let mut budget = MAX_MULTI_UNZIPPED_SIZE;
+        assert!(
+            client
+                .handle_multi_with_budget(&packet, 0, 0, &mut budget)
+                .await
+        );
+        assert!(
+            budget < 3 * 1024 * 1024,
+            "nested gzip outputs must consume the shared unpack budget"
+        );
+        let events = recording.events();
+        assert!(
+            !events.iter().any(|event| event == "msg:ClientHeartBeat"),
+            "dispatch must stop once the cumulative gzip output budget is exhausted"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_multi_preserves_borrowed_sub_packet_headers() {
+        let dispatcher = Arc::new(PacketDetailsDispatcher::default());
+        let client = Arc::new(CMClient::new(
+            Arc::new(SteamConfiguration::create_default()),
+            "test",
+            dispatcher.clone(),
+        ));
+
+        let mut proto_msg = ClientMsgProtobuf::<CMsgClientHeartBeat>::new(EMsg::ClientHeartBeat);
+        proto_msg.proto_header_mut().jobid_source = Some(0x1111);
+        proto_msg.proto_header_mut().jobid_target = Some(0x2222);
+        let proto_bytes = proto_msg.serialize();
+
+        let mut legacy_msg = ClientMsg::<MsgClientLogon>::new(EMsg::ClientLogon);
+        legacy_msg.set_target_job_id(JobID::from_value(0x3333));
+        legacy_msg.set_source_job_id(JobID::from_value(0x4444));
+        let legacy_bytes = legacy_msg.serialize();
+
+        let body = sub_messages(&[proto_bytes, legacy_bytes]);
+        let packet = multi_packet(gzip(&body), body.len() as u32);
+        assert!(client.handle_multi(&packet, 0, 0).await);
+
+        assert_eq!(
+            vec![
+                (
+                    EMsg::ClientHeartBeat,
+                    true,
+                    JobID::from_value(0x2222),
+                    JobID::from_value(0x1111)
+                ),
+                (
+                    EMsg::ClientLogon,
+                    false,
+                    JobID::from_value(0x3333),
+                    JobID::from_value(0x4444)
+                ),
+            ],
+            dispatcher.packets()
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_multi_rejects_malformed_proto_sub_packet_headers() {
+        // Invalid UTF-8 in the string field `debug_source` (34), and a wire
+        // type mismatch on the fixed64 `steamid` field (1).
+        let malformed_headers: [&[u8]; 2] = [&[0x92, 0x02, 0x01, 0xFF], &[0x08, 0x00]];
+        for header in malformed_headers {
+            let raw = proto_packet_with_header_bytes(EMsg::ClientHeartBeat, header, &[]);
+            let owned_probe = client(Arc::new(CountingDispatcher::default()));
+            assert!(
+                owned_probe.get_packet_msg(raw.clone()).is_none(),
+                "the owned parser must reject the malformed header"
+            );
+            assert!(
+                parse_borrowed_packet(&raw).is_none(),
+                "the borrowed parser must reject the malformed header too"
+            );
+
+            let dispatcher = Arc::new(CountingDispatcher::default());
+            let client = client(dispatcher.clone());
+            let body = sub_messages(&[raw]);
+            let packet = multi_packet(body, 0);
+            assert!(
+                !client.handle_multi(&packet, 0, 0).await,
+                "a malformed sub-packet header disconnects like get_packet_msg"
+            );
+            assert_eq!(0, dispatcher.received.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_multi_rejects_an_uncompressed_body_over_the_size_cap() {
+        let dispatcher = Arc::new(CountingDispatcher::default());
+        let client = client(dispatcher.clone());
+        let payload = vec![0u8; MAX_MULTI_UNZIPPED_SIZE + 1];
+        let packet = multi_packet(payload, 0);
+
+        assert!(client.handle_multi(&packet, 0, 0).await);
+        assert_eq!(0, dispatcher.received.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -2538,6 +3297,218 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsolicited_session_token_is_ignored_and_first_logon_token_is_accepted_once() {
+        let steam_client = SteamClient::new();
+        let client = steam_client.cm_client().clone();
+        let record = socket_record([127, 0, 0, 1], 27017);
+        let connection =
+            TestConnection::new(record.end_point().expect("socket server has an address"));
+        attach_connection(&client, &connection, record);
+
+        // No logon was sent: an unsolicited token neither stores nor posts.
+        let unsolicited = session_token_packet(111);
+        assert!(
+            client
+                .dispatch_client_msg(Some(&unsolicited as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(0, client.session_token());
+        assert!(steam_client.get_callback().is_none());
+
+        let (outbound, _queued) = mpsc::unbounded_channel();
+        *client.outbound.write() = Some(outbound);
+        let logon = ClientMsgProtobuf::<CMsgClientLogon>::new(EMsg::ClientLogon);
+        client.send(&logon).expect("a queued logon sends");
+
+        // The first token after the logon is accepted and posts one callback.
+        assert!(
+            client
+                .dispatch_client_msg(Some(&unsolicited as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(111, client.session_token());
+        let callback = steam_client
+            .get_callback()
+            .expect("the accepted token posts SessionTokenCallback");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<SessionTokenCallback>()
+            .expect("the callback is a SessionTokenCallback");
+        assert_eq!(111, callback.session_token());
+
+        // A repeated/replayed token is ignored and posts nothing.
+        let replay = session_token_packet(222);
+        assert!(
+            client
+                .dispatch_client_msg(Some(&replay as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(111, client.session_token());
+        assert!(steam_client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn session_token_flood_in_a_multi_posts_one_callback() {
+        let steam_client = SteamClient::new();
+        let client = steam_client.cm_client().clone();
+        let record = socket_record([127, 0, 0, 1], 27017);
+        let connection =
+            TestConnection::new(record.end_point().expect("socket server has an address"));
+        attach_connection(&client, &connection, record);
+        client.logon_pending.store(true, Ordering::SeqCst);
+
+        let tokened = sub_messages(
+            &(0..8u64)
+                .map(|index| session_token_packet(1000 + index).get_data().to_vec())
+                .collect::<Vec<_>>(),
+        );
+        let packet = multi_packet(gzip(&tokened), tokened.len() as u32);
+        assert!(
+            client
+                .dispatch_client_msg(Some(&packet as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+
+        assert_eq!(1000, client.session_token());
+        let mut tokens = Vec::new();
+        while let Some(callback) = steam_client.get_callback() {
+            if let Some(callback) = callback.as_any().downcast_ref::<SessionTokenCallback>() {
+                tokens.push(callback.session_token());
+            }
+        }
+        assert_eq!(vec![1000], tokens);
+    }
+
+    #[tokio::test]
+    async fn session_token_clears_on_logoff_and_teardown() {
+        let steam_client = SteamClient::new();
+        let client = steam_client.cm_client().clone();
+        let record = socket_record([127, 0, 0, 1], 27017);
+        let connection =
+            TestConnection::new(record.end_point().expect("socket server has an address"));
+        attach_connection(&client, &connection, record);
+
+        let (outbound, _queued) = mpsc::unbounded_channel();
+        *client.outbound.write() = Some(outbound);
+        let logon = ClientMsgProtobuf::<CMsgClientLogon>::new(EMsg::ClientLogon);
+        client.send(&logon).expect("a queued logon sends");
+        let token = session_token_packet(333);
+        assert!(
+            client
+                .dispatch_client_msg(Some(&token as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(333, client.session_token());
+
+        let logoff = logged_off_packet(EResult::OK);
+        assert!(
+            !client
+                .dispatch_client_msg(Some(&logoff as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(0, client.session_token());
+        assert!(!client.session_token.lock().accepted);
+
+        // The teardown path resets it too.
+        let steam_client = SteamClient::new();
+        let client = steam_client.cm_client().clone();
+        let record = socket_record([127, 0, 0, 1], 27017);
+        let connection =
+            TestConnection::new(record.end_point().expect("socket server has an address"));
+        attach_connection(&client, &connection, record);
+        let (outbound, _queued) = mpsc::unbounded_channel();
+        *client.outbound.write() = Some(outbound);
+        let logon = ClientMsgProtobuf::<CMsgClientLogon>::new(EMsg::ClientLogon);
+        client.send(&logon).expect("a queued logon sends");
+        assert!(
+            client
+                .dispatch_client_msg(Some(&token as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(333, client.session_token());
+        client.disconnect_with(false).await;
+        assert_eq!(0, client.session_token());
+        assert!(!client.session_token.lock().accepted);
+    }
+
+    #[tokio::test]
+    async fn a_new_logon_in_the_same_generation_rearms_session_token_acceptance() {
+        let steam_client = SteamClient::new();
+        let client = steam_client.cm_client().clone();
+        let record = socket_record([127, 0, 0, 1], 27017);
+        let connection =
+            TestConnection::new(record.end_point().expect("socket server has an address"));
+        attach_connection(&client, &connection, record);
+
+        let (outbound, _queued) = mpsc::unbounded_channel();
+        *client.outbound.write() = Some(outbound);
+        let logon = ClientMsgProtobuf::<CMsgClientLogon>::new(EMsg::ClientLogon);
+
+        client.send(&logon).expect("a queued logon sends");
+        let first = session_token_packet(111);
+        assert!(
+            client
+                .dispatch_client_msg(Some(&first as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(111, client.session_token());
+        assert!(steam_client.get_callback().is_some());
+
+        // Arming another logon starts a fresh token acceptance cycle.
+        client.send(&logon).expect("a second queued logon sends");
+        assert_eq!(0, client.session_token());
+        assert!(!client.session_token.lock().accepted);
+
+        let second = session_token_packet(222);
+        assert!(
+            client
+                .dispatch_client_msg(Some(&second as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(222, client.session_token());
+        let callback = steam_client
+            .get_callback()
+            .expect("the second logon's token posts a callback");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<SessionTokenCallback>()
+            .expect("the callback is a SessionTokenCallback");
+        assert_eq!(222, callback.session_token());
+    }
+
+    #[tokio::test]
+    async fn failed_logon_without_outbound_preserves_session_token_state() {
+        let dispatcher = Arc::new(CountingDispatcher::default());
+        let client = client(dispatcher);
+        let record = socket_record([127, 0, 0, 1], 27017);
+        let connection =
+            TestConnection::new(record.end_point().expect("socket server has an address"));
+        attach_connection(&client, &connection, record);
+
+        let (outbound, _queued) = mpsc::unbounded_channel();
+        *client.outbound.write() = Some(outbound);
+        let logon = ClientMsgProtobuf::<CMsgClientLogon>::new(EMsg::ClientLogon);
+        client.send(&logon).expect("a queued logon sends");
+        let token = session_token_packet(444);
+        assert!(
+            client
+                .dispatch_client_msg(Some(&token as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(444, client.session_token());
+
+        *client.outbound.write() = None;
+        assert!(matches!(
+            client.send(&logon),
+            Err(SteamError::Connection(_))
+        ));
+        assert_eq!(444, client.session_token());
+        let state = client.session_token.lock();
+        assert!(state.accepted);
+        assert!(state.callback_pending);
+    }
+
+    #[tokio::test]
     async fn logged_off_clears_the_session_and_closes_the_connection() {
         let dispatcher = Arc::new(CountingDispatcher::default());
         let client = client(dispatcher.clone());
@@ -2561,6 +3532,54 @@ mod tests {
         assert!(client.session_id().is_none());
         assert!(client.steam_id().is_none());
         assert!(client.cell_id().is_none());
+        assert!(!client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn unsolicited_logoff_without_logon_posts_no_callback_and_keeps_the_connection() {
+        let steam_client = SteamClient::new();
+        let client = steam_client.cm_client().clone();
+        let record = socket_record([127, 0, 0, 1], 27017);
+        let connection =
+            TestConnection::new(record.end_point().expect("socket server has an address"));
+        attach_connection(&client, &connection, record);
+
+        let packet = logged_off_packet(EResult::LoggedInElsewhere);
+        assert!(
+            client
+                .dispatch_client_msg(Some(&packet as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+
+        assert!(steam_client.get_callback().is_none());
+        assert!(connection.disconnects().is_empty());
+        assert!(client.is_connected());
+        assert!(client.session_id().is_none());
+        assert!(client.steam_id().is_none());
+        assert!(!client.logon_pending.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn logged_off_accepts_a_logon_that_is_only_pending() {
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let (client, connection, _first, _second) = client_with_two_servers(dispatcher.clone());
+        client.logon_pending.store(true, Ordering::SeqCst);
+
+        let packet = logged_off_packet(EResult::OK);
+        assert!(
+            !client
+                .dispatch_client_msg(Some(&packet as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+
+        assert_eq!(
+            vec![
+                "msg:ClientLoggedOff".to_owned(),
+                "disconnected:false".to_owned()
+            ],
+            dispatcher.events()
+        );
+        assert_eq!(vec![false], connection.disconnects());
         assert!(!client.is_connected());
     }
 
@@ -2612,6 +3631,7 @@ mod tests {
         ] {
             let dispatcher = Arc::new(RecordingDispatcher::default());
             let (client, _connection, first, _second) = client_with_two_servers(dispatcher);
+            client.logon_pending.store(true, Ordering::SeqCst);
 
             let packet = logged_off_packet(result);
             assert!(
@@ -2638,6 +3658,7 @@ mod tests {
         for result in [EResult::TryAnotherCM, EResult::ServiceUnavailable] {
             let dispatcher = Arc::new(RecordingDispatcher::default());
             let (client, _connection, _first, second) = client_with_two_servers(dispatcher);
+            client.logon_pending.store(true, Ordering::SeqCst);
 
             let packet = logged_off_packet(result);
             assert!(
@@ -2688,6 +3709,7 @@ mod tests {
         let connection =
             TestConnection::new(record.end_point().expect("socket server has an address"));
         attach_connection(&client, &connection, record);
+        client.logon_pending.store(true, Ordering::SeqCst);
 
         let body = sub_messages(&[
             logged_off_packet(EResult::OK).get_data().to_vec(),
@@ -2724,6 +3746,7 @@ mod tests {
         let connection =
             TestConnection::new(record.end_point().expect("socket server has an address"));
         attach_connection(&client, &connection, record);
+        client.logon_pending.store(true, Ordering::SeqCst);
 
         let body = sub_messages(&[
             logged_off_packet(EResult::LoggedInElsewhere)
@@ -3194,7 +4217,8 @@ mod tests {
     #[tokio::test]
     async fn server_unavailable_disconnects_without_forwarding_the_packet() {
         let dispatcher = Arc::new(RecordingDispatcher::default());
-        let (client, connection, _first, _second) = client_with_two_servers(dispatcher.clone());
+        let (client, connection, _first, second) = client_with_two_servers(dispatcher.clone());
+        client.logon_pending.store(true, Ordering::SeqCst);
 
         let packet = PacketClientMsgProtobuf::new(
             EMsg::ClientServerUnavailable,
@@ -3212,6 +4236,77 @@ mod tests {
         assert_eq!(vec!["disconnected:false".to_owned()], dispatcher.events());
         assert_eq!(vec![false], connection.disconnects());
         assert!(!client.is_connected());
+        assert_eq!(
+            Some(ServerRecord::new(
+                second.endpoint().clone(),
+                ProtocolTypes::TCP
+            )),
+            client
+                .servers()
+                .get_next_server_candidate(ProtocolTypes::TCP),
+            "an accepted server-unavailable notice must mark the CM bad"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_unavailable_before_logon_is_ignored() {
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let (client, connection, first, _second) = client_with_two_servers(dispatcher.clone());
+        let packet = server_unavailable_packet();
+
+        assert!(
+            client
+                .dispatch_client_msg(Some(&packet as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+
+        assert!(dispatcher.events().is_empty());
+        assert!(connection.disconnects().is_empty());
+        assert!(client.is_connected());
+        assert_eq!(0, client.server_unavailable.lock().accepted);
+        assert_eq!(
+            Some(ServerRecord::new(
+                first.endpoint().clone(),
+                ProtocolTypes::TCP
+            )),
+            client
+                .servers()
+                .get_next_server_candidate(ProtocolTypes::TCP),
+            "an unsolicited notice before logon must not penalize the CM"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_server_unavailable_notices_are_ignored_per_session() {
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let (client, connection, _first, second) = client_with_two_servers(dispatcher.clone());
+        client.logon_pending.store(true, Ordering::SeqCst);
+        let packet = server_unavailable_packet();
+
+        assert!(
+            !client
+                .dispatch_client_msg(Some(&packet as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert_eq!(vec![false], connection.disconnects());
+        assert_eq!(1, client.server_unavailable.lock().accepted);
+
+        // Even if a session-looking state is present again in the same
+        // generation, a repeat notice must not disconnect again.
+        client.logon_pending.store(true, Ordering::SeqCst);
+        *client.session_id.write() = Some(42);
+        assert!(client.handle_server_unavailable(&packet, 1).await);
+        assert_eq!(vec![false], connection.disconnects());
+        assert_eq!(1, client.server_unavailable.lock().accepted);
+        assert_eq!(
+            Some(ServerRecord::new(
+                second.endpoint().clone(),
+                ProtocolTypes::TCP
+            )),
+            client
+                .servers()
+                .get_next_server_candidate(ProtocolTypes::TCP)
+        );
     }
 
     #[tokio::test]
@@ -4458,5 +5553,176 @@ mod tests {
         // The retry from the callback installed generation 2.
         assert_eq!(2, client.generation.load(Ordering::SeqCst));
         assert!(client.connection.read().is_some());
+    }
+
+    fn connected_steam_client() -> (Arc<SteamClient>, Arc<TestConnection>) {
+        let steam_client = SteamClient::new();
+        let record = socket_record([127, 0, 0, 1], 27017);
+        let connection =
+            TestConnection::new(record.end_point().expect("socket server has an address"));
+        attach_connection(steam_client.cm_client(), &connection, record);
+        (steam_client, connection)
+    }
+
+    #[tokio::test]
+    async fn gc_oversized_payload_is_dropped_without_a_callback() {
+        let client = SteamClient::new();
+        let packet = client_from_gc_packet(
+            570,
+            make_gc_msg(77, false),
+            vec![0u8; MAX_GC_PAYLOAD_SIZE + 1],
+        );
+
+        assert!(client.receive_test_packet_msg(&packet).await);
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn gc_orphan_job_reply_is_dropped_for_a_connected_client() {
+        let (client, _connection) = connected_steam_client();
+        let orphan_job = JobID::from_value(0x4444);
+        let packet = client_from_gc_packet(
+            570,
+            make_gc_msg(77, false),
+            plain_gc_message(orphan_job.value()),
+        );
+
+        assert!(client.receive_test_packet_msg(&packet).await);
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn gc_registered_app_push_is_delivered_and_unregistered_push_is_dropped() {
+        let (client, _connection) = connected_steam_client();
+        let gc = client
+            .get_handler::<SteamGameCoordinator>()
+            .expect("SteamGameCoordinator is registered by default");
+        gc.register_app(570);
+
+        let push = client_from_gc_packet(
+            570,
+            make_gc_msg(77, false),
+            plain_gc_message(JobID::INVALID.value()),
+        );
+        assert!(client.receive_test_packet_msg(&push).await);
+        let callback = client
+            .get_callback()
+            .expect("a registered app's GC push posts MessageCallback");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<MessageCallback>()
+            .expect("the callback is a MessageCallback");
+        assert_eq!(570, callback.app_id());
+        assert_eq!(JobID::INVALID, callback.message().target_job_id());
+
+        let unregistered = client_from_gc_packet(
+            999,
+            make_gc_msg(77, false),
+            plain_gc_message(JobID::INVALID.value()),
+        );
+        assert!(client.receive_test_packet_msg(&unregistered).await);
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn gc_pending_job_reply_is_still_delivered() {
+        let (client, _connection) = connected_steam_client();
+        let job_id = JobID::from_value(0x5555);
+        let _job = client
+            .job_manager()
+            .start_job::<DisconnectedCallback>(job_id);
+        assert!(client.job_manager().is_job_pending(job_id));
+
+        let packet = client_from_gc_packet(
+            570,
+            make_gc_msg(77, false),
+            plain_gc_message(job_id.value()),
+        );
+        assert!(client.receive_test_packet_msg(&packet).await);
+        let callback = client
+            .get_callback()
+            .expect("a reply to a pending job posts MessageCallback");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<MessageCallback>()
+            .expect("the callback is a MessageCallback");
+        assert_eq!(job_id, callback.message().target_job_id());
+    }
+
+    #[tokio::test]
+    async fn game_server_ticket_auth_flow_requires_logon_and_registered_ticket() {
+        let (client, _connection) = connected_steam_client();
+        assert!(client.remove_handler_type::<SteamAuthTicket>());
+        let cm = client.cm_client().clone();
+        let (outbound, mut queued) = mpsc::unbounded_channel();
+        *cm.outbound.write() = Some(outbound);
+        let handler = client
+            .get_handler::<SteamGameServer>()
+            .expect("SteamGameServer is registered by default");
+        let steam_id = SteamID::from_id(76561198000000123);
+
+        // Before a game-server logon, a ticket-auth verdict is ignored.
+        let before_logon = ticket_auth_complete_packet(77, steam_id);
+        assert!(
+            cm.dispatch_client_msg(Some(&before_logon as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert!(client.get_callback().is_none());
+
+        // Drive the real log_on path through a proto OK logon response.
+        let details = GameServerLogOnDetails {
+            token: Some("game-server-token".to_owned()),
+            app_id: 480,
+        };
+        handler
+            .log_on(&details)
+            .expect("the game server logon is queued");
+        let queued_bytes = queued
+            .try_recv()
+            .expect("the game server logon frame is queued");
+        let queued_packet = cm
+            .get_packet_msg(queued_bytes.to_vec())
+            .expect("the queued logon frame parses");
+        assert_eq!(EMsg::ClientLogonGameServer, queued_packet.msg_type());
+        assert!(queued_packet.is_proto());
+        let logon_response = logon_ok_packet();
+        assert!(
+            cm.dispatch_client_msg(Some(&logon_response as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        let mut logged_on = false;
+        while let Some(callback) = client.get_callback() {
+            if callback.as_any().is::<LoggedOnCallback>() {
+                logged_on = true;
+            }
+        }
+        assert!(
+            logged_on,
+            "the logon response reaches SteamUser/SteamGameServer"
+        );
+
+        // Correlated ticket auth is accepted after registration; a replay is
+        // not posted a second time.
+        handler.register_ticket_auth(77, steam_id);
+        let after_logon = ticket_auth_complete_packet(77, steam_id);
+        assert!(
+            cm.dispatch_client_msg(Some(&after_logon as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        let callback = client
+            .get_callback()
+            .expect("the registered ticket auth posts TicketAuthCallback");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<TicketAuthCallback>()
+            .expect("the callback is a TicketAuthCallback");
+        assert_eq!(77, callback.ticket_crc());
+        assert_eq!(steam_id, callback.steam_id());
+
+        assert!(
+            cm.dispatch_client_msg(Some(&after_logon as &dyn IPacketMsg), 0, 1)
+                .await
+        );
+        assert!(client.get_callback().is_none());
     }
 }

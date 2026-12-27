@@ -6,7 +6,7 @@ A Rust port of [SteamKit2](https://github.com/SteamRE/SteamKit), the .NET librar
 
 **Complete.** This is a full port of SteamKit2 **4.0.0-Beta.1** (commit `94812dc3`), including the post-Beta.1 fixes through `3fd5b411` (`4.0.0-Beta.3` + 1): every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, with no known behavioural gaps. The crate is **1.3.0**.
 
-- 855 tests pass (`cargo test --workspace --no-fail-fast`); the 4 live tests are `#[ignore]`d. v1.2.0 shipped with 575; 1.3.0 adds 280.
+- 981 tests pass (`cargo test --workspace --no-fail-fast`); the 4 live tests are `#[ignore]`d. v1.2.0 shipped with 575 and v1.3.0 with 855.
 - Protocol pins: SteamKit2 `94812dc3` (base) + fixes through `3fd5b411`, Protobufs `bdb3957d`.
 - Port includes the Steam mobile-app enum sync (EOSType/OS/EResult renames and new TVOS values), the 1.1.0 dependency refresh (prost 0.14.6, windows 0.101.0, zstd 0.14.5 with zstd 1.6.0 CVE fix) and the 1.1.1 refresh (serde 1.0.230, serde_json 1.0.157, chrono 0.4.46, rand 0.10.5, tracing 0.1.45) and later bumps (tokio 1.55.0, thiserror 2.0.24, zstd 0.14.6).
 
@@ -59,7 +59,7 @@ Windows, macOS and Linux. The library is pure Rust and forbids `unsafe`.
 cargo run -p steamkit-samples --bin 001_authentication_with_qr_code
 ```
 
-Scan the code with the Steam mobile app. The code is also written to `%TEMP%\steamkit-qr-login.svg`, which is handy if your console font has no block-drawing glyphs.
+Scan the code with the Steam mobile app. The code is also written to a private, randomly named SVG under your temp directory (owner-only on Unix), which is handy if your console font has no block-drawing glyphs; refreshed codes replace the previous file, and the sample deletes the final one when the login ends (including a timed-out or failed QR scan in the live checks).
 
 Three more samples run PASS/FAIL checks against live Steam:
 

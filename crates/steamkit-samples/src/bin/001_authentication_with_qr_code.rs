@@ -17,14 +17,15 @@ use tokio_util::sync::CancellationToken;
 
 mod qr_code;
 
-/// Draws the challenge URL of a QR authentication session as ASCII art.
-fn draw_qr_code(challenge_url: &str) {
+/// Draws the challenge URL of a QR authentication session as ASCII art and
+/// writes it as an SVG. The returned SVG file is deleted when dropped.
+fn draw_qr_code(challenge_url: &str) -> Option<qr_code::LoginSvg> {
     println!("Challenge URL: {challenge_url}");
     println!();
 
     let Ok(code) = qr_code::QrCode::encode(challenge_url) else {
         println!("The challenge URL is too long to be rendered as a QR code.");
-        return;
+        return None;
     };
 
     println!("Use the Steam Mobile App to sign in via QR code:");
@@ -32,10 +33,13 @@ fn draw_qr_code(challenge_url: &str) {
 
     // The art above needs a console font that has the block-drawing glyphs.
     // The SVG works regardless of the font, so it is always written.
-    let path = std::env::temp_dir().join("steamkit-qr-login.svg");
-    if std::fs::write(&path, code.to_svg()).is_ok() {
-        println!("Or open this in a browser and scan it from there:");
-        println!("  {}", path.display());
+    match qr_code::write_login_svg(&code.to_svg()) {
+        Ok(svg) => {
+            println!("Or open this in a browser and scan it from there:");
+            println!("  {}", svg.path().display());
+            Some(svg)
+        }
+        Err(_) => None,
     }
 }
 
@@ -95,7 +99,14 @@ async fn on_connected(
     let mut challenge_url_changed = auth_session.challenge_url_changed();
     let refresh_cancellation = cancellation.clone();
 
+    // Draw current qr right away. The SVG is handed to the refresh task, which
+    // drops (deletes) it when a refreshed code replaces it or when the session
+    // ends.
+    let initial_svg = draw_qr_code(&auth_session.challenge_url());
+
     tokio::spawn(async move {
+        let mut qr_svg = initial_svg;
+
         loop {
             tokio::select! {
                 _ = refresh_cancellation.cancelled() => break,
@@ -105,14 +116,15 @@ async fn on_connected(
                     println!();
                     println!("Steam has refreshed the challenge url");
 
-                    draw_qr_code(&challenge_url);
+                    // Dropping the previous SVG deletes its file.
+                    if let Some(previous) = qr_svg.take() {
+                        drop(previous);
+                    }
+                    qr_svg = draw_qr_code(&challenge_url);
                 }
             }
         }
     });
-
-    // Draw current qr right away
-    draw_qr_code(&auth_session.challenge_url());
 
     // Start polling Steam for authentication response
     // This response is later used to logon to Steam after connecting

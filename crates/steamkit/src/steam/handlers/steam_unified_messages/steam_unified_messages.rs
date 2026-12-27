@@ -35,6 +35,10 @@ use super::callbacks::{ServiceMethodNotification, ServiceMethodResponse};
 /// The version of the service methods.
 pub const SERVICE_METHOD_VERSION: u32 = 1;
 
+/// The most characters of a peer-supplied job name that are written to the
+/// debug log, so an oversized name from a hostile peer cannot slow logging.
+const MAX_LOGGED_JOB_NAME_CHARS: usize = 128;
+
 /// Builds the name of a service method, `Service.Method#Version`. That's what
 /// Steam expects in the `target_job_name` field of the protobuf header.
 pub fn service_method_name(service: &str, method: &str) -> String {
@@ -316,9 +320,11 @@ impl SteamUnifiedMessages {
         // through a `subscribe_service_response` subscription; server-pushed
         // messages arrive as `ServiceMethod` notifications instead.
         if !client.job_manager().is_job_pending(message.job_id) {
+            let job_name_len = message.job_name.len();
             tracing::debug!(
                 job_id = message.job_id.value(),
-                job_name = %message.job_name,
+                job_name = %truncate_job_name_for_log(&message.job_name),
+                job_name_len,
                 "dropping unified message response for a job that is not pending"
             );
             return Ok(());
@@ -464,6 +470,12 @@ fn read_service_message(packet_msg: &dyn IPacketMsg) -> SteamResult<ServiceMessa
     })
 }
 
+/// Truncates a peer-supplied job name to `MAX_LOGGED_JOB_NAME_CHARS`
+/// characters on a character boundary for logging.
+fn truncate_job_name_for_log(job_name: &str) -> String {
+    job_name.chars().take(MAX_LOGGED_JOB_NAME_CHARS).collect()
+}
+
 /// Splits a `Service.Method#Version` job name into service and method.
 fn split_job_name(job_name: &str) -> Option<(String, String)> {
     let dot = job_name.find('.')?;
@@ -504,5 +516,37 @@ impl ClientMsgHandler for SteamUnifiedMessages {
             // Not a message we handle.
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_a_long_job_name_for_the_log() {
+        let name = "a".repeat(MAX_LOGGED_JOB_NAME_CHARS + 50);
+        let truncated = truncate_job_name_for_log(&name);
+
+        assert_eq!(MAX_LOGGED_JOB_NAME_CHARS, truncated.len());
+        assert_eq!(&name[..MAX_LOGGED_JOB_NAME_CHARS], truncated);
+    }
+
+    #[test]
+    fn truncates_a_multibyte_job_name_on_a_character_boundary() {
+        // Every character is three bytes, so a 128-byte slice would split one.
+        let name = "€".repeat(200);
+        let truncated = truncate_job_name_for_log(&name);
+
+        assert_eq!(MAX_LOGGED_JOB_NAME_CHARS, truncated.chars().count());
+        assert_eq!(MAX_LOGGED_JOB_NAME_CHARS * 3, truncated.len());
+        assert!(name.starts_with(&truncated));
+    }
+
+    #[test]
+    fn keeps_a_short_job_name_unchanged() {
+        let name = "Player.GetGameBadgeLevels#1";
+
+        assert_eq!(name, truncate_job_name_for_log(name));
     }
 }

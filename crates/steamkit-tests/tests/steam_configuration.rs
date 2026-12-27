@@ -379,9 +379,9 @@ mod steam_configuration_configured_object {
     }
 }
 
-/// CDN-purpose clients built by [`default_http_client_factory`] must not leak
-/// the token-bearing URL through redirects or the Referer header, while the
-/// other purposes keep reqwest's defaults.
+/// CDN- and Web API-purpose clients built by [`default_http_client_factory`]
+/// must not leak a credential-bearing URL through redirects or the Referer
+/// header, while the CM WebSocket purpose keeps reqwest's defaults.
 mod http_client_factory_redirects {
     use super::*;
 
@@ -553,14 +553,70 @@ mod http_client_factory_redirects {
     }
 
     #[tokio::test]
-    async fn web_api_purpose_client_keeps_reqwest_redirect_defaults() {
-        let client = default_http_client_factory()(HttpClientPurpose::WebAPI);
-        let (status, second_request) = follow_same_origin_redirect(&client).await;
+    async fn web_api_purpose_client_refuses_a_cross_origin_redirect() {
+        let (origin_listener, origin_address) = listener().await;
+        let (collector_listener, collector_address) = listener().await;
 
-        assert_eq!(reqwest::StatusCode::OK, status);
-        assert!(
-            header_value(&second_request, "referer").is_some(),
-            "non-CDN clients keep reqwest's Referer default, got request: {second_request}"
+        let origin = tokio::spawn(async move {
+            let (mut socket, _) = origin_listener
+                .accept()
+                .await
+                .expect("the Web API request arrives");
+            let _ = read_request_head(&mut socket).await;
+
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{collector_address}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let collector = tokio::spawn(async move {
+            let accepted =
+                tokio::time::timeout(Duration::from_millis(500), collector_listener.accept()).await;
+
+            match accepted {
+                Ok(Ok((mut socket, _))) => {
+                    let request = read_request_head(&mut socket).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    Some(request)
+                }
+                _ => None,
+            }
+        });
+
+        let client = default_http_client_factory()(HttpClientPurpose::WebAPI);
+        let result = client
+            .get(format!(
+                "http://{origin_address}/ISteamDirectory/GetCMListForConnect/v1/?key=secret&format=json"
+            ))
+            .send()
+            .await;
+
+        // `Policy::none()` returns the redirect response itself without
+        // following it: the caller sees the 3xx status.
+        let status = match result {
+            Ok(response) => response.status(),
+            Err(error) => panic!(
+                "the Web API client must return the redirect response without following it, got error: {error}"
+            ),
+        };
+        assert_eq!(
+            reqwest::StatusCode::FOUND,
+            status,
+            "the Web API client must not follow a redirect to another origin"
         );
+
+        let collected = collector.await.expect("the collector task completes");
+        assert!(
+            collected.is_none(),
+            "the key-bearing request must not reach the redirect target, got: {collected:?}"
+        );
+
+        origin.await.expect("the origin task completes");
     }
 }

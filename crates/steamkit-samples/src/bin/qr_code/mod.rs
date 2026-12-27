@@ -5,6 +5,8 @@
 //! error correction level `L`, versions 1 to 10. The output follows
 //! ISO/IEC 18004 and scans with any QR reader.
 
+use std::path::{Path, PathBuf};
+
 /// The properties of a QR code version with the error correction level `L`.
 struct VersionInfo {
     /// The total number of codewords of the version.
@@ -747,4 +749,196 @@ fn version_information(version: u32) -> u32 {
 /// Reads a single bit of a bit field.
 fn bit_of(bits: u32, index: usize) -> bool {
     (bits >> index) & 1 == 1
+}
+
+/// A QR login SVG written to disk. The file (and its private directory, on
+/// Unix) is deleted when this is dropped.
+#[derive(Debug)]
+pub struct LoginSvg {
+    /// The path of the SVG file.
+    path: PathBuf,
+}
+
+impl LoginSvg {
+    /// The path of the SVG file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for LoginSvg {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        #[cfg(unix)]
+        {
+            if let Some(parent) = self.path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+/// Writes the QR login SVG to a new private file and returns it.
+///
+/// The QR code encodes the pending Steam login authorisation URL, so the file
+/// must not be readable by other local accounts and must never overwrite or
+/// follow a pre-planted path. The name carries a random token and the file is
+/// created with `create_new` (which never follows a symlink); on Unix it lives
+/// in a freshly created owner-only directory and is itself owner-only.
+pub fn write_login_svg(svg: &str) -> std::io::Result<LoginSvg> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let directory = std::env::temp_dir().join(format!("steamkit-qr-login-{}", random_token()));
+        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+
+        let path = directory.join("login.svg");
+        if let Err(error) = write_new_file(&path, svg.as_bytes()) {
+            let _ = std::fs::remove_dir(&directory);
+            return Err(error);
+        }
+
+        Ok(LoginSvg { path })
+    }
+
+    #[cfg(not(unix))]
+    {
+        let path = std::env::temp_dir().join(format!("steamkit-qr-login-{}.svg", random_token()));
+        write_new_file(&path, svg.as_bytes())?;
+        Ok(LoginSvg { path })
+    }
+}
+
+/// Writes `data` to a brand-new file at `path`, refusing an existing path
+/// (including a symlink) and using owner-only permissions on Unix.
+fn write_new_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(path)?;
+    std::io::Write::write_all(&mut file, data)
+}
+
+/// A token that is hard for another local account to guess: the process id and
+/// time only narrow it down, the `RandomState` hashes add random seeds.
+fn random_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::fmt::Write as _;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut token = String::with_capacity(32);
+
+    for round in 0..2u8 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u8(round);
+        if let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            hasher.write_u128(elapsed.as_nanos());
+        }
+        let _ = write!(token, "{:016x}", hasher.finish());
+    }
+
+    token
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_a_new_owner_only_file() {
+        let svg = write_login_svg("<svg/>").expect("the SVG is written");
+
+        assert_eq!(
+            "<svg/>",
+            std::fs::read_to_string(svg.path()).expect("the SVG is readable")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let file_mode = std::fs::metadata(svg.path())
+                .expect("the SVG metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(0o600, file_mode, "the SVG must be owner-only");
+
+            let directory = svg.path().parent().expect("the SVG has a directory");
+            let directory_mode = std::fs::metadata(directory)
+                .expect("the directory metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(0o700, directory_mode, "the directory must be owner-only");
+        }
+
+        let path = svg.path().to_path_buf();
+        drop(svg);
+        assert!(!path.exists(), "the SVG must be deleted when dropped");
+        #[cfg(unix)]
+        assert!(
+            !path.parent().expect("the SVG has a directory").exists(),
+            "the private directory must be deleted when dropped"
+        );
+    }
+
+    #[test]
+    fn refuses_an_existing_file() {
+        let path = std::env::temp_dir().join(format!(
+            "steamkit-qr-login-test-{}-existing.svg",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"original").expect("the existing file is created");
+
+        let error = write_new_file(&path, b"replacement").expect_err("an existing file is refused");
+
+        assert_eq!(std::io::ErrorKind::AlreadyExists, error.kind());
+        assert_eq!(
+            b"original",
+            std::fs::read(&path)
+                .expect("the existing file is readable")
+                .as_slice()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_nanos();
+        let suffix = format!("{}-{unique}", std::process::id());
+        let victim = std::env::temp_dir().join(format!("steamkit-qr-victim-{suffix}"));
+        let link = std::env::temp_dir().join(format!("steamkit-qr-link-{suffix}"));
+        std::fs::write(&victim, b"untouched").expect("the victim file is created");
+        symlink(&victim, &link).expect("the symlink is created");
+
+        let error = write_new_file(&link, b"overwritten").expect_err("a symlink is refused");
+
+        assert_eq!(std::io::ErrorKind::AlreadyExists, error.kind());
+        assert_eq!(
+            b"untouched",
+            std::fs::read(&victim)
+                .expect("the victim file is readable")
+                .as_slice(),
+            "the symlink target must not be written through"
+        );
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&victim);
+    }
 }

@@ -23,7 +23,10 @@ use crate::base::generated::steam_language::{
     EClanPermission, EClientPersonaStateFlag, EFriendRelationship, EPersonaState,
     EPersonaStateFlag, EResult, EUniverse,
 };
-use crate::base::msg_base::MsgBase;
+use crate::base::generated::steam_language_internal::{
+    ExtendedClientMsgHdr, SteamSerializableDeserialize,
+};
+use crate::base::msg_base::{MsgBase, Reader};
 use crate::base::packet_base::IPacketMsg;
 use crate::error::SteamResult;
 use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
@@ -38,6 +41,12 @@ use super::steam_friends::{
     truncate_str, MAX_AVATAR_HASH_LEN, MAX_FRIENDS_LIST_ENTRIES, MAX_GAME_DATA_BLOB_LEN,
     MAX_GAME_NAME_LEN, MAX_PERSONA_NAME_LEN,
 };
+
+/// The most chat members decoded from one `ClientChatEnter` message.
+const MAX_CHAT_MEMBERS: usize = 1024;
+
+/// The most payload bytes one `ChatMemberInfo` may consume.
+const MAX_CHAT_MEMBER_INFO_BYTES: usize = 64 * 1024;
 
 /// Converts a Unix timestamp to a UTC date time.
 fn date_time_from_unix_time(seconds: u64) -> DateTime<Utc> {
@@ -178,6 +187,25 @@ fn account_flags_from_bits(bits: u32) -> EAccountFlags {
     })
 }
 
+/// A reader that hands out one byte at a time, so the binary decoder cannot
+/// read ahead past the end of the message object it is parsing.
+struct OneByteReader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl std::io::Read for OneByteReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.position >= self.bytes.len() {
+            return Ok(0);
+        }
+
+        buf[0] = self.bytes[self.position];
+        self.position += 1;
+        Ok(1)
+    }
+}
+
 /// A member of a chat room.
 #[derive(Clone, Debug)]
 pub struct ChatMemberInfo {
@@ -202,14 +230,17 @@ impl ChatMemberInfo {
     /// Fills this in from the payload. Returns `false` if it couldn't be read.
     pub(crate) fn read_from_stream(&mut self, payload: &mut MsgBase) -> bool {
         let start = (payload.position as usize).min(payload.payload.len());
+        let end = start
+            .saturating_add(MAX_CHAT_MEMBER_INFO_BYTES)
+            .min(payload.payload.len());
 
-        let (result, consumed) = {
-            let mut cursor = std::io::Cursor::new(&payload.payload[start..]);
-            let result = self.message_object.read_from_stream(&mut cursor);
-            (result, cursor.position())
+        let mut reader = OneByteReader {
+            bytes: &payload.payload[start..end],
+            position: 0,
         };
+        let result = self.message_object.read_from_stream(&mut reader);
 
-        payload.position = start as u64 + consumed;
+        payload.position = start as u64 + reader.position as u64;
 
         result
     }
@@ -274,10 +305,7 @@ pub struct PersonaStateCallback {
 
 impl PersonaStateCallback {
     /// Builds the callback from a persona state entry sent by the server.
-    pub(crate) fn new(
-        friend: &c_msg_client_persona_state::Friend,
-        status_flags: u32,
-    ) -> Self {
+    pub(crate) fn new(friend: &c_msg_client_persona_state::Friend, status_flags: u32) -> Self {
         // The peer controls these strings; the cache copy is truncated in
         // handle_persona_state, so the announced copy must be bounded too.
         let bounded = |value: &Option<Vec<u8>>, max: usize| {
@@ -1047,6 +1075,16 @@ pub struct ChatEnterCallback {
 }
 
 impl ChatEnterCallback {
+    /// The chat room id of a received `ClientChatEnter` message, read from the
+    /// header without copying the payload or decoding the member list.
+    pub(crate) fn chat_id_from_packet(packet_msg: &dyn IPacketMsg) -> SteamResult<SteamID> {
+        let data = packet_msg.get_data();
+        let mut reader = Reader::new(data);
+        let _header = ExtendedClientMsgHdr::read(&mut reader)?;
+        let body = MsgClientChatEnter::read(&mut reader)?;
+        Ok(SteamID::from_id(body.steam_id_chat))
+    }
+
     /// Builds the callback from a received `ClientChatEnter` message.
     pub(crate) fn from_packet(packet_msg: &dyn IPacketMsg) -> SteamResult<Self> {
         let chat_enter = ClientMsg::<MsgClientChatEnter>::from_packet(packet_msg)?;
@@ -1082,11 +1120,13 @@ impl ChatEnterCallback {
         let mut chat_members = None;
         if enter_response == EChatRoomEnterResponse::Success {
             // The rest of the payload is only there if entering succeeded.
-            // `num_members` is peer-controlled, so the loop is bounded by the
-            // payload instead: it stops when the payload is exhausted, when a
-            // member fails to parse, or when an iteration consumes nothing.
+            // `num_members` is peer-controlled, so the loop is capped and
+            // bounded by the payload: it stops when the payload is exhausted,
+            // when a member fails to parse, or when an iteration consumes
+            // nothing.
             let mut members = Vec::new();
-            for _ in 0..num_members.max(0) {
+            let max_members = num_members.max(0).min(MAX_CHAT_MEMBERS as i32);
+            for _ in 0..max_members {
                 if payload.position >= payload.payload.len() as u64 {
                     break;
                 }
@@ -1854,5 +1894,136 @@ mod tests {
             .expect("a state change message has state change details");
 
         assert!(state_change.member_info().is_none());
+    }
+
+    fn chat_member_blob(steam_id: u64) -> Vec<u8> {
+        let mut key_values = KeyValue::with_name("MessageObject");
+        key_values
+            .children_mut()
+            .push(KeyValue::with_name_and_value(
+                "SteamID",
+                steam_id.to_string(),
+            ));
+
+        let mut blob = Vec::new();
+        MessageObject::with_key_values(key_values)
+            .write_to_stream(&mut blob)
+            .expect("a message object writes as binary");
+        blob
+    }
+
+    #[test]
+    fn chat_enter_caps_parsed_members() {
+        const BASE_ID: u64 = 76561197960265728;
+
+        let mut msg = ClientMsg::<MsgClientChatEnter>::new(EMsg::ClientChatEnter);
+        msg.body.enter_response = EChatRoomEnterResponse::Success;
+        msg.body.num_members = i32::MAX;
+        msg.payload.write_null_term_string("room");
+
+        for index in 0..MAX_CHAT_MEMBERS + 10 {
+            msg.payload
+                .write_bytes(&chat_member_blob(BASE_ID + index as u64));
+        }
+
+        let packet = PacketClientMsg::new(EMsg::ClientChatEnter, msg.serialize())
+            .expect("the crafted chat enter message must serialize into a packet");
+
+        let callback =
+            ChatEnterCallback::from_packet(&packet).expect("the chat enter callback must parse");
+        let members = callback
+            .chat_members()
+            .expect("a successful enter has a member list");
+
+        assert_eq!(members.len(), MAX_CHAT_MEMBERS);
+        assert_eq!(members[0].steam_id(), SteamID::from_id(BASE_ID));
+        assert_eq!(members[1].steam_id(), SteamID::from_id(BASE_ID + 1));
+        assert_eq!(
+            members[MAX_CHAT_MEMBERS - 1].steam_id(),
+            SteamID::from_id(BASE_ID + MAX_CHAT_MEMBERS as u64 - 1)
+        );
+    }
+
+    #[test]
+    fn chat_member_info_callback_parses_an_entered_member() {
+        let steam_id = 76561197960265728u64;
+        let blob = chat_member_blob(steam_id);
+
+        let mut msg = ClientMsg::<MsgClientChatMemberInfo>::new(EMsg::ClientChatMemberInfo);
+        msg.body.r#type = EChatInfoType::StateChange;
+        msg.payload.write_u64(steam_id);
+        msg.payload
+            .write_i32(EChatMemberStateChange::Entered.value());
+        msg.payload.write_u64(steam_id);
+        msg.payload.write_bytes(&blob);
+
+        let packet = PacketClientMsg::new(EMsg::ClientChatMemberInfo, msg.serialize())
+            .expect("the crafted member info message must serialize into a packet");
+
+        let callback = ChatMemberInfoCallback::from_packet(&packet)
+            .expect("the member info callback must parse");
+        let member = callback
+            .state_change_info()
+            .and_then(|info| info.member_info())
+            .expect("the entered member is parsed");
+        assert_eq!(member.steam_id(), SteamID::from_id(steam_id));
+    }
+
+    #[test]
+    fn chat_member_info_is_bounded_by_its_slice() {
+        let mut key_values = KeyValue::with_name("MessageObject");
+        key_values
+            .children_mut()
+            .push(KeyValue::with_name_and_value(
+                "SteamID",
+                "a".repeat(MAX_CHAT_MEMBER_INFO_BYTES + 1024),
+            ));
+
+        let mut blob = Vec::new();
+        MessageObject::with_key_values(key_values)
+            .write_to_stream(&mut blob)
+            .expect("a message object writes as binary");
+        assert!(blob.len() > MAX_CHAT_MEMBER_INFO_BYTES);
+
+        let mut msg = ClientMsg::<MsgClientChatMemberInfo>::new(EMsg::ClientChatMemberInfo);
+        msg.body.r#type = EChatInfoType::StateChange;
+        msg.payload.write_u64(1);
+        msg.payload
+            .write_i32(EChatMemberStateChange::Entered.value());
+        msg.payload.write_u64(2);
+        msg.payload.write_bytes(&blob);
+
+        let packet = PacketClientMsg::new(EMsg::ClientChatMemberInfo, msg.serialize())
+            .expect("the crafted member info message must serialize into a packet");
+
+        let callback = ChatMemberInfoCallback::from_packet(&packet)
+            .expect("the member info callback must parse");
+        let state_change = callback
+            .state_change_info()
+            .expect("a state change message has state change details");
+
+        assert!(state_change.member_info().is_none());
+    }
+
+    #[test]
+    fn chat_enter_chat_id_is_read_without_decoding_members() {
+        let chat_id = 76561198000000123u64;
+
+        let mut msg = ClientMsg::<MsgClientChatEnter>::new(EMsg::ClientChatEnter);
+        msg.body.steam_id_chat = chat_id;
+        msg.body.enter_response = EChatRoomEnterResponse::Success;
+        msg.body.num_members = i32::MAX;
+        msg.payload.write_null_term_string("room");
+        // Junk in the member section must not matter to the header-only read.
+        msg.payload.write_bytes(&[0x00; 32 * 1024]);
+
+        let packet = PacketClientMsg::new(EMsg::ClientChatEnter, msg.serialize())
+            .expect("the crafted chat enter message must serialize into a packet");
+
+        assert_eq!(
+            ChatEnterCallback::chat_id_from_packet(&packet)
+                .expect("the chat id is read from the header"),
+            SteamID::from_id(chat_id)
+        );
     }
 }

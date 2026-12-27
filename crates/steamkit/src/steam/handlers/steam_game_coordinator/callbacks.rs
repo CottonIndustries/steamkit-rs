@@ -91,6 +91,10 @@ fn get_packet_gc_msg(e_msg: u32, data: Vec<u8>) -> SteamResult<PacketGCMsg> {
     }
 }
 
+/// No real GC message approaches this; it bounds what an unsolicited
+/// `ClientFromGC` can make the callback queue retain.
+pub(crate) const MAX_GC_PAYLOAD_SIZE: usize = 1024 * 1024;
+
 /// Posted when a game coordinator message arrives.
 #[derive(Debug)]
 pub struct MessageCallback {
@@ -98,29 +102,48 @@ pub struct MessageCallback {
     /// The raw message type, with the protobuf flag if there is one.
     e_msg: u32,
     app_id: u32,
+    routing_app_id: Option<u32>,
     message: PacketGCMsg,
 }
 
 impl MessageCallback {
     /// Builds the callback from a received `ClientFromGC` message.
     pub(crate) fn from_packet(packet_msg: &dyn IPacketMsg) -> SteamResult<Self> {
+        Self::from_packet_with_limit(packet_msg, usize::MAX)?.ok_or_else(|| {
+            crate::error::SteamError::Malformed(
+                "the game coordinator payload exceeds the size limit".to_string(),
+            )
+        })
+    }
+
+    /// Builds the callback from a received `ClientFromGC` message, dropping a
+    /// payload larger than `max_payload` before constructing the GC packet.
+    pub(crate) fn from_packet_with_limit(
+        packet_msg: &dyn IPacketMsg,
+        max_payload: usize,
+    ) -> SteamResult<Option<Self>> {
         let msg = ClientMsgProtobuf::<CMsgGcClient>::from_packet(packet_msg)?;
+        let routing_app_id = msg.header.proto.routing_appid;
         let gc_msg = msg.body;
 
         let e_msg = gc_msg.msgtype.unwrap_or_default();
         let app_id = gc_msg.appid.unwrap_or_default();
         let payload = gc_msg.payload.unwrap_or_default();
+        if payload.len() > max_payload {
+            return Ok(None);
+        }
 
         // The payload is moved into the packet; there is no second copy.
         let message = get_packet_gc_msg(e_msg, payload)?;
         let job_id = message.target_job_id();
 
-        Ok(Self {
+        Ok(Some(Self {
             job_id,
             e_msg,
             app_id,
+            routing_app_id,
             message,
-        })
+        }))
     }
 
     /// The game coordinator message type.
@@ -131,6 +154,11 @@ impl MessageCallback {
     /// The app id of the game coordinator the message is from.
     pub fn app_id(&self) -> u32 {
         self.app_id
+    }
+
+    /// The outer routing app id, when the CM header set one.
+    pub fn routing_app_id(&self) -> Option<u32> {
+        self.routing_app_id
     }
 
     /// Whether the message is protobuf-backed.

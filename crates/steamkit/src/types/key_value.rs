@@ -53,6 +53,15 @@ const ESCAPED_MAPPING: [(char, char); 4] = [('\\', '\\'), ('n', '\n'), ('r', '\r
 /// The maximum nesting depth the recursive readers accept.
 const MAX_DEPTH: usize = 256;
 
+/// Upper bound on entries produced by one binary `KeyValue` document.
+const MAX_BINARY_ENTRIES: usize = 65_536;
+
+/// Upper bound on the total name/value bytes decoded from one document.
+const MAX_BINARY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Upper bound on the length of one NUL-terminated binary string.
+const MAX_BINARY_STRING_LEN: usize = MAX_BINARY_BYTES;
+
 /// A tree of string keys to values or child nodes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyValue {
@@ -466,7 +475,10 @@ impl KeyValue {
 
     /// Reads this node from a text `KeyValue` file. The encoding is detected
     /// like in [`KeyValue::read_as_text`].
-    pub async fn read_file_as_text(&mut self, filename: impl AsRef<Path>) -> Result<(), SteamError> {
+    pub async fn read_file_as_text(
+        &mut self,
+        filename: impl AsRef<Path>,
+    ) -> Result<(), SteamError> {
         let bytes = tokio::fs::read(filename).await?;
         let mut cursor = Cursor::new(bytes);
         self.read_as_text(&mut cursor)
@@ -512,7 +524,7 @@ impl KeyValue {
             children: Vec::new(),
         };
 
-        match try_read_as_binary_core(&mut reader, carrier, None, 0) {
+        match try_read_as_binary_core(&mut reader, carrier, None, 0, &mut 0, &mut 0) {
             Ok(filled) => {
                 *self = filled;
                 true
@@ -533,11 +545,15 @@ impl KeyValue {
 
         loop {
             let Some((name, was_quoted, _was_conditional)) = reader.read_token() else {
-                return Err(malformed("RecursiveLoadFromBuffer: got EOF or empty keyname"));
+                return Err(malformed(
+                    "RecursiveLoadFromBuffer: got EOF or empty keyname",
+                ));
             };
 
             if name.is_empty() {
-                return Err(malformed("RecursiveLoadFromBuffer: got EOF or empty keyname"));
+                return Err(malformed(
+                    "RecursiveLoadFromBuffer: got EOF or empty keyname",
+                ));
             }
 
             // Top level closed, stop reading.
@@ -719,6 +735,8 @@ fn try_read_as_binary_core(
     mut current: KeyValue,
     mut parent: Option<&mut Vec<KeyValue>>,
     depth: usize,
+    entries: &mut usize,
+    bytes: &mut usize,
 ) -> Result<KeyValue, ()> {
     if depth > MAX_DEPTH {
         return Err(());
@@ -742,7 +760,18 @@ fn try_read_as_binary_core(
             break;
         }
 
+        // A hostile peer must not be able to inflate a small message into an
+        // unbounded tree: bound both the node count and the decoded bytes.
+        *entries += 1;
+        if *entries > MAX_BINARY_ENTRIES {
+            return Err(());
+        }
+
         current.name = Some(read_null_term_string(reader).map_err(|_| ())?);
+        *bytes = (*bytes).saturating_add(current.name.as_ref().map_or(0, String::len));
+        if *bytes > MAX_BINARY_BYTES {
+            return Err(());
+        }
 
         match value_type {
             KeyValueType::None => {
@@ -751,6 +780,8 @@ fn try_read_as_binary_core(
                     KeyValue::new(),
                     Some(&mut current.children),
                     depth + 1,
+                    entries,
+                    bytes,
                 )?;
             }
             KeyValueType::String => {
@@ -775,6 +806,11 @@ fn try_read_as_binary_core(
                 current.value = Some(reader.read_i64().map_err(|_| ())?.to_string());
             }
             KeyValueType::End | KeyValueType::AlternateEnd => break,
+        }
+
+        *bytes = (*bytes).saturating_add(current.value.as_ref().map_or(0, String::len));
+        if *bytes > MAX_BINARY_BYTES {
+            return Err(());
         }
 
         match parent.as_deref_mut() {
@@ -864,6 +900,13 @@ impl<'a> ByteReader<'a> {
         while let Some(byte) = self.read_byte()? {
             if byte == 0 {
                 break;
+            }
+
+            if bytes.len() >= MAX_BINARY_STRING_LEN {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "binary KeyValue string is too long",
+                ));
             }
 
             bytes.push(byte);
@@ -1153,5 +1196,105 @@ impl KvTextReader {
         }
 
         Some((token, was_quoted, was_conditional))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// Builds a binary root node with `children` tiny string entries.
+    fn binary_document(children: usize) -> Vec<u8> {
+        let mut data = vec![KeyValueType::None as u8];
+        data.extend_from_slice(b"root\0");
+
+        for _ in 0..children {
+            data.push(KeyValueType::String as u8);
+            data.extend_from_slice(b"k\0v\0");
+        }
+
+        data.push(KeyValueType::End as u8);
+        data.push(KeyValueType::End as u8);
+        data
+    }
+
+    #[test]
+    fn binary_reader_accepts_a_normal_document() {
+        let data = binary_document(3);
+        let mut kv = KeyValue::new();
+
+        assert!(kv.try_read_as_binary(&mut Cursor::new(data)));
+        assert_eq!(kv.name(), Some("root"));
+        assert_eq!(kv.children().len(), 3);
+        assert_eq!(kv.children()[0].name(), Some("k"));
+        assert_eq!(kv.children()[0].value(), Some("v"));
+    }
+
+    #[test]
+    fn binary_reader_accepts_exactly_the_entry_cap() {
+        // The root node itself counts as one entry.
+        let data = binary_document(MAX_BINARY_ENTRIES - 1);
+        let mut kv = KeyValue::new();
+
+        assert!(kv.try_read_as_binary(&mut Cursor::new(data)));
+        assert_eq!(kv.children().len(), MAX_BINARY_ENTRIES - 1);
+    }
+
+    #[test]
+    fn binary_reader_rejects_more_entries_than_the_cap() {
+        let data = binary_document(MAX_BINARY_ENTRIES);
+        let mut kv = KeyValue::new();
+
+        assert!(!kv.try_read_as_binary(&mut Cursor::new(data)));
+    }
+
+    #[test]
+    fn binary_reader_rejects_a_sixteen_megabyte_tiny_node_flood() {
+        // A 16 MiB stream of five-byte leaves would otherwise yield millions
+        // of nodes; the entry cap must stop it long before the end.
+        let mut data = Vec::with_capacity(MAX_BINARY_BYTES + 8);
+        data.push(KeyValueType::None as u8);
+        data.extend_from_slice(b"root\0");
+
+        let leaf = [KeyValueType::String as u8, b'k', 0, b'v', 0];
+        while data.len() + leaf.len() <= MAX_BINARY_BYTES {
+            data.extend_from_slice(&leaf);
+        }
+        data.push(KeyValueType::End as u8);
+
+        let mut kv = KeyValue::new();
+        assert!(!kv.try_read_as_binary(&mut Cursor::new(data)));
+        assert!(kv.children().is_empty());
+    }
+
+    #[test]
+    fn binary_reader_rejects_more_bytes_than_the_cap() {
+        // Few entries, but their values add up to more than 16 MiB.
+        let mut data = vec![KeyValueType::None as u8];
+        data.extend_from_slice(b"root\0");
+
+        let value = vec![b'a'; 1024 * 1024];
+        for _ in 0..17 {
+            data.push(KeyValueType::String as u8);
+            data.extend_from_slice(b"k\0");
+            data.extend_from_slice(&value);
+            data.push(0);
+        }
+        data.push(KeyValueType::End as u8);
+
+        let mut kv = KeyValue::new();
+        assert!(!kv.try_read_as_binary(&mut Cursor::new(data)));
+    }
+
+    #[test]
+    fn binary_reader_rejects_an_oversized_string() {
+        let mut data = vec![KeyValueType::String as u8];
+        data.extend_from_slice(b"k\0");
+        data.resize(data.len() + MAX_BINARY_STRING_LEN + 1, b'a');
+        data.push(0);
+
+        let mut kv = KeyValue::new();
+        assert!(!kv.try_read_as_binary(&mut Cursor::new(data)));
     }
 }

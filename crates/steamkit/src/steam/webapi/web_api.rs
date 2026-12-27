@@ -166,6 +166,12 @@ impl<TResponse> WebAPIResponse<TResponse> {
 }
 
 /// Calling the Steam Web API.
+///
+/// The interfaces from the `get_*` constructors use an HTTP client that does
+/// not follow redirects and does not send a `Referer` header, because the API
+/// key is part of the request URL. A client passed to [`AsyncInterface::new`]
+/// or [`Interface::new`] directly (for example from a custom
+/// `HttpClientFactory`) should be configured the same way.
 pub struct WebAPI;
 
 impl WebAPI {
@@ -221,12 +227,23 @@ impl WebAPI {
     }
 }
 
+/// A `reqwest::ClientBuilder` with the Web API protections applied.
+///
+/// Web API requests carry the API key in their URL query string, so the client
+/// never follows redirects (a redirect could hand the key-bearing URL to
+/// another host) and never echoes the URL in a `Referer` header.
+pub(crate) fn web_api_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+}
+
 /// The default HTTP client for Web API interfaces.
 fn create_default_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    web_api_client_builder()
         .timeout(DEFAULT_TIMEOUT)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("the default Web API HTTP client builds")
 }
 
 /// One interface of the Web API. Wraps an [`AsyncInterface`].
@@ -307,6 +324,10 @@ pub struct AsyncInterface {
 
 impl AsyncInterface {
     /// Creates an interface for the given Web API interface.
+    ///
+    /// The API key travels in the URL query string, so `http_client` should be
+    /// built without redirects (or with a same-origin redirect policy) and
+    /// with `referer(false)`.
     pub fn new(
         http_client: reqwest::Client,
         base_address: reqwest::Url,
@@ -868,5 +889,124 @@ mod tests {
             .expect("a chunked body within the cap is read");
 
         assert_eq!(b"abc", body.as_slice());
+    }
+
+    /// Reads an HTTP request head (through the blank line) from `socket`.
+    async fn read_request_head(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+
+        while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            }
+        }
+
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    /// An interface from the default `WebAPI` constructor pointed at `address`.
+    fn default_interface(address: std::net::SocketAddr) -> AsyncInterface {
+        let base_address = reqwest::Url::parse(&format!("http://{address}/"))
+            .expect("the loopback base address is a valid URL");
+
+        WebAPI::get_async_interface_with_base_address(base_address, "ITest", "SECRET_API_KEY")
+    }
+
+    async fn assert_redirect_not_followed(interface: &AsyncInterface) {
+        match interface.call("GetFoo", 1, &[]).await {
+            Err(SteamError::WebApi { status: 302, .. }) => {}
+            Err(error) => panic!("the redirect must fail with the redirect status, got: {error}"),
+            Ok(_) => panic!("a redirect answer must not be treated as success"),
+        }
+    }
+
+    #[tokio::test]
+    async fn default_client_refuses_a_cross_origin_redirect() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the origin listener binds");
+        let origin_address = origin.local_addr().expect("the origin address");
+        let collector = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the collector listener binds");
+        let collector_address = collector.local_addr().expect("the collector address");
+
+        let origin_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("the request arrives");
+            let _ = read_request_head(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{collector_address}/collect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let collector_task = tokio::spawn(async move {
+            match tokio::time::timeout(Duration::from_millis(500), collector.accept()).await {
+                Ok(Ok((mut socket, _))) => {
+                    let request = read_request_head(&mut socket).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    Some(request)
+                }
+                _ => None,
+            }
+        });
+
+        let interface = default_interface(origin_address);
+        assert_redirect_not_followed(&interface).await;
+        origin_task.await.expect("the origin task completes");
+
+        let collected = collector_task.await.expect("the collector task completes");
+        assert!(
+            collected.is_none(),
+            "the key-bearing request must not reach the redirect target, got: {collected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_client_refuses_a_same_origin_redirect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the listener binds");
+        let address = listener.local_addr().expect("the listener address");
+
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.expect("the first request arrives");
+            let _ = read_request_head(&mut first).await;
+            let _ = first
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = first.shutdown().await;
+
+            match tokio::time::timeout(Duration::from_millis(500), listener.accept()).await {
+                Ok(Ok((mut second, _))) => {
+                    let request = read_request_head(&mut second).await;
+                    let _ = second
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    Some(request)
+                }
+                _ => None,
+            }
+        });
+
+        let interface = default_interface(address);
+        assert_redirect_not_followed(&interface).await;
+
+        let followed = server.await.expect("the server task completes");
+        assert!(
+            followed.is_none(),
+            "the default Web API client must not follow any redirect, got: {followed:?}"
+        );
     }
 }

@@ -728,6 +728,36 @@ impl SteamClient {
         self.on_client_msg_received(packet).await
     }
 
+    /// Fails a pending job only when a `DestJobFailed` notice plausibly
+    /// answers one of our requests.
+    fn handle_dest_job_failed(&self, packet: &dyn IPacketMsg) {
+        let job_id = packet.target_job_id();
+        if job_id == JobID::INVALID || !self.job_manager.is_job_pending(job_id) {
+            tracing::debug!(
+                job_id = job_id.value(),
+                "ignoring DestJobFailed for an unknown or invalid job"
+            );
+            return;
+        }
+
+        // Upstream SteamKit2 fails the target job regardless of `jobid_source`
+        // (a CM-generated source id can legitimately differ from INVALID/0/the
+        // target), so only log unusual sources and keep the pending-target gate.
+        let source_job_id = packet.source_job_id();
+        if source_job_id != JobID::INVALID
+            && source_job_id != JobID::from_value(0)
+            && source_job_id != job_id
+        {
+            tracing::debug!(
+                job_id = job_id.value(),
+                source_job_id = source_job_id.value(),
+                "DestJobFailed has an unusual source job id; failing the target job anyway"
+            );
+        }
+
+        self.job_manager.fail_job(job_id);
+    }
+
     /// Handles a received client message, after the [`CMClient`] has had its
     /// turn.
     async fn on_client_msg_received(&self, packet: &dyn IPacketMsg) -> bool {
@@ -735,7 +765,7 @@ impl SteamClient {
         // them.
         match packet.msg_type() {
             EMsg::JobHeartbeat => self.job_manager.heartbeat_job(packet.target_job_id()),
-            EMsg::DestJobFailed => self.job_manager.fail_job(packet.target_job_id()),
+            EMsg::DestJobFailed => self.handle_dest_job_failed(packet),
             _ => {}
         }
 
@@ -786,6 +816,9 @@ impl SteamClient {
     fn clear_handler_caches(&self) {
         if let Some(handler) = self.get_handler::<SteamMatchmaking>() {
             handler.clear_lobby_cache();
+        }
+        if let Some(handler) = self.get_handler::<SteamGameServer>() {
+            handler.clear_auth_state();
         }
         if let Some(handler) = self.get_handler::<SteamAuthTicket>() {
             handler.clear_game_connect_tokens();
@@ -859,9 +892,10 @@ mod tests {
 
     use steamkit_protos::steam::CMsgClientLoggedOff;
 
-    use crate::base::client_msg::ClientMsgProtobuf;
+    use crate::base::client_msg::{ClientMsgProtobuf, SteamProtobufHeaderOnly};
     use crate::base::generated::steam_language::EResult;
-    use crate::base::packet_base::PacketClientMsgProtobuf;
+    use crate::base::generated::steam_language_internal::{MsgHdr, SteamSerializable};
+    use crate::base::packet_base::{PacketClientMsgProtobuf, PacketMsg};
     use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsgBase;
 
     use super::*;
@@ -1076,5 +1110,80 @@ mod tests {
         client.post_callback(Box::new(TestCallback::new(pending_id)));
         let completed = task.wait().await.expect("the pending job still completes");
         assert_eq!(pending_id, completed.job_id());
+    }
+
+    fn dest_job_failed_packet(target: JobID, source: JobID) -> PacketMsg {
+        let header = MsgHdr {
+            msg: EMsg::DestJobFailed,
+            target_job_id: target.value(),
+            source_job_id: source.value(),
+        };
+        let mut data = Vec::new();
+        header.write(&mut data);
+        PacketMsg::new(EMsg::DestJobFailed, data).expect("a DestJobFailed header is a valid packet")
+    }
+
+    fn dest_job_failed_proto_packet(target: JobID) -> PacketClientMsgProtobuf {
+        let mut message = ClientMsgProtobuf::<SteamProtobufHeaderOnly>::new(EMsg::DestJobFailed);
+        message.proto_header_mut().jobid_target = Some(target.value());
+        PacketClientMsgProtobuf::new(EMsg::DestJobFailed, message.serialize())
+            .expect("a proto DestJobFailed header is a valid packet")
+    }
+
+    #[tokio::test]
+    async fn dest_job_failed_requires_a_matching_pending_job_and_consistent_source() {
+        let client = SteamClient::new();
+        let unknown_target = JobID::from_value(0x9999);
+        let pending_id = JobID::from_value(0x3333);
+        let other_id = JobID::from_value(0x4444);
+        let task = client
+            .job_manager()
+            .start_job::<TestCallback>(pending_id)
+            .to_task();
+
+        let unknown = dest_job_failed_packet(unknown_target, JobID::INVALID);
+        assert!(client.receive_test_packet_msg(&unknown).await);
+        assert!(
+            client.job_manager().is_job_pending(pending_id),
+            "an unknown target job id must not fail a pending job"
+        );
+
+        // The pending target is authoritative regardless of the source header;
+        // a CM-generated or contradictory source still fails the job.
+        let arbitrary = dest_job_failed_packet(pending_id, other_id);
+        assert!(client.receive_test_packet_msg(&arbitrary).await);
+        match task.wait().await {
+            Err(SteamError::JobFailed) => {}
+            other => panic!("the pending job must fail with JobFailed, got: {other:?}"),
+        }
+        assert!(!client.job_manager().is_job_pending(pending_id));
+
+        let dead_source_id = JobID::from_value(0x5555);
+        let dead_task = client
+            .job_manager()
+            .start_job::<OtherCallback>(dead_source_id)
+            .to_task();
+        let dead_source = dest_job_failed_packet(dead_source_id, JobID::from_value(0xDEAD));
+        assert!(client.receive_test_packet_msg(&dead_source).await);
+        match dead_task.wait().await {
+            Err(SteamError::JobFailed) => {}
+            other => panic!("the pending job must fail with JobFailed, got: {other:?}"),
+        }
+
+        // The proto path has an absent source id (parsed as 0) and must fail a
+        // pending target the same way.
+        let proto_id = JobID::from_value(0x6666);
+        let proto_task = client
+            .job_manager()
+            .start_job::<OtherCallback>(proto_id)
+            .to_task();
+        let proto_packet = dest_job_failed_proto_packet(proto_id);
+        assert!(proto_packet.is_proto());
+        assert_eq!(JobID::from_value(0), proto_packet.source_job_id());
+        assert!(client.receive_test_packet_msg(&proto_packet).await);
+        match proto_task.wait().await {
+            Err(SteamError::JobFailed) => {}
+            other => panic!("the pending proto job must fail with JobFailed, got: {other:?}"),
+        }
     }
 }

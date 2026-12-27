@@ -8,8 +8,8 @@
 > |---|---|
 > | C# source | `SteamKit2` 4.0.0-Beta.1, commit `94812dc3` (2026-11-02), plus the post-Beta.1 fixes through `3fd5b411` (`4.0.0-Beta.3` + 1); **still pre-`ProtoClient`** — it uses `CMClient` + `AsyncJobManager` + `CallbackMgr`, *not* `ProtoClient`/`ProtoHandler` |
 > | Valve protobuf source | commit `bdb3957d`, vendored at `vendor/Protobufs/` |
-> | Crates | 6 · **264** source files · **103,694** lines (all crates' `src/`, including unit tests and generated enums) |
-> | Tests | **855 passed, 0 failed**; 4 ignored entries |
+> | Crates | 6 · **264** source files · **109,773** lines (all crates' `src/`, including unit tests and generated enums) |
+> | Tests | **981 passed, 0 failed**; 4 ignored entries |
 > | Unsafe | forbidden in the library (`#![forbid(unsafe_code)]`); only `steamkit-nethook` uses it |
 > | Status | over **TCP** the port completes the whole CM flow and the server answers the logon; **a credentialed login (QR flow) succeeded on 2026-10-22**, and a logged-on session passed 9 of 9 live checks on 2026-10-23 |
 
@@ -43,11 +43,11 @@
   - [5.1 crates/steamkit/src/types/ — the value types](#51-cratessteamkitsrctypes--the-value-types)
   - [5.2 crates/steamkit/src/base/ — message framing and the wire format](#52-cratessteamkitsrcbase--message-framing-and-the-wire-format)
     - [crates/steamkit/src/types/ — directory overview](#cratessteamkitsrctypes--directory-overview)
-    - [crates/steamkit/src/types/depot_manifest.rs — 736 lines](#cratessteamkitsrctypesdepot_manifestrs--736-lines)
+    - [crates/steamkit/src/types/depot_manifest.rs — 1209 lines](#cratessteamkitsrctypesdepot_manifestrs--1209-lines)
     - [crates/steamkit/src/types/game_id.rs — 179 lines](#cratessteamkitsrctypesgame_idrs--179-lines)
     - [crates/steamkit/src/types/global_id.rs — 168 lines](#cratessteamkitsrctypesglobal_idrs--168-lines)
     - [crates/steamkit/src/types/job_id.rs — 515 lines](#cratessteamkitsrctypesjob_idrs--515-lines)
-    - [crates/steamkit/src/types/key_value.rs — 1157 lines](#cratessteamkitsrctypeskey_valuers--1157-lines)
+    - [crates/steamkit/src/types/key_value.rs — 1300 lines](#cratessteamkitsrctypeskey_valuers--1300-lines)
     - [crates/steamkit/src/types/manifest.rs — 387 lines](#cratessteamkitsrctypesmanifestrs--387-lines)
     - [crates/steamkit/src/types/message_object.rs — 52 lines](#cratessteamkitsrctypesmessage_objectrs--52-lines)
     - [crates/steamkit/src/types/pub_file.rs — 56 lines](#cratessteamkitsrctypespub_filers--56-lines)
@@ -110,7 +110,7 @@
     - [crates/steamkit-samples/src/lib.rs — 6 lines](#cratessteamkit-samplessrclibrs--6-lines)
     - [crates/steamkit/src/lib.rs — 33 lines](#cratessteamkitsrclibrs--33-lines)
     - [crates/steamkit/src/error.rs — 105 lines](#cratessteamkitsrcerrorrs--105-lines)
-    - [crates/steamkit/src/steam/cm_client.rs — 4462 lines](#cratessteamkitsrcsteamcm_clientrs--4462-lines)
+    - [crates/steamkit/src/steam/cm_client.rs — 5728 lines](#cratessteamkitsrcsteamcm_clientrs--5728-lines)
   - [5.5 crates/steamkit/src/networking/steam3/ — the Steam3 transports](#55-cratessteamkitsrcnetworkingsteam3--the-steam3-transports)
   - [5.6 crates/steamkit/src/steam/steam_client/ — the client, the jobs, the callbacks](#56-cratessteamkitsrcsteamsteam_client--the-client-the-jobs-the-callbacks)
     - [crates/steamkit/src/networking/steam3/ — the Steam3 transport layer](#cratessteamkitsrcnetworkingsteam3--the-steam3-transport-layer)
@@ -125,12 +125,12 @@
     - [crates/steamkit/src/networking/steam3/tcp_connection.rs — 341 lines](#cratessteamkitsrcnetworkingsteam3tcp_connectionrs--341-lines)
     - [crates/steamkit/src/networking/steam3/udp_packet.rs — 415 lines](#cratessteamkitsrcnetworkingsteam3udp_packetrs--415-lines)
     - [crates/steamkit/src/networking/steam3/udp_connection.rs — 1118 lines](#cratessteamkitsrcnetworkingsteam3udp_connectionrs--1118-lines)
-    - [crates/steamkit/src/networking/steam3/web_socket_context.rs — 646 lines](#cratessteamkitsrcnetworkingsteam3web_socket_contextrs--646-lines)
-    - [crates/steamkit/src/networking/steam3/web_socket_connection.rs — 681 lines](#cratessteamkitsrcnetworkingsteam3web_socket_connectionrs--681-lines)
+    - [crates/steamkit/src/networking/steam3/web_socket_context.rs — 686 lines](#cratessteamkitsrcnetworkingsteam3web_socket_contextrs--686-lines)
+    - [crates/steamkit/src/networking/steam3/web_socket_connection.rs — 786 lines](#cratessteamkitsrcnetworkingsteam3web_socket_connectionrs--786-lines)
     - [crates/steamkit/src/steam/steam_client/ — the client facade, jobs, callbacks and configuration](#cratessteamkitsrcsteamsteam_client--the-client-facade-jobs-callbacks-and-configuration)
     - [crates/steamkit/src/steam/steam_client/mod.rs — 6 lines](#cratessteamkitsrcsteamsteam_clientmodrs--6-lines)
-    - [crates/steamkit/src/steam/steam_client/steam_client.rs — 1080 lines](#cratessteamkitsrcsteamsteam_clientsteam_clientrs--1080-lines)
-    - [crates/steamkit/src/steam/steam_client/async_job_manager.rs — 834 lines](#cratessteamkitsrcsteamsteam_clientasync_job_managerrs--834-lines)
+    - [crates/steamkit/src/steam/steam_client/steam_client.rs — 1189 lines](#cratessteamkitsrcsteamsteam_clientsteam_clientrs--1189-lines)
+    - [crates/steamkit/src/steam/steam_client/async_job_manager.rs — 980 lines](#cratessteamkitsrcsteamsteam_clientasync_job_managerrs--980-lines)
     - [crates/steamkit/src/steam/steam_client/async_job_failed_exception.rs — 74 lines](#cratessteamkitsrcsteamsteam_clientasync_job_failed_exceptionrs--74-lines)
     - [crates/steamkit/src/steam/steam_client/callback_mgr/mod.rs — 3 lines](#cratessteamkitsrcsteamsteam_clientcallback_mgrmodrs--3-lines)
     - [crates/steamkit/src/steam/steam_client/callback_mgr/callback_msg.rs — 74 lines](#cratessteamkitsrcsteamsteam_clientcallback_mgrcallback_msgrs--74-lines)
@@ -142,7 +142,7 @@
     - [crates/steamkit/src/steam/steam_client/configuration/i_steam_configuration_builder.rs — 49 lines](#cratessteamkitsrcsteamsteam_clientconfigurationi_steam_configuration_builderrs--49-lines)
     - [crates/steamkit/src/steam/steam_client/configuration/steam_configuration_state.rs — 139 lines](#cratessteamkitsrcsteamsteam_clientconfigurationsteam_configuration_staters--139-lines)
     - [crates/steamkit/src/steam/steam_client/configuration/steam_configuration_builder.rs — 112 lines](#cratessteamkitsrcsteamsteam_clientconfigurationsteam_configuration_builderrs--112-lines)
-    - [crates/steamkit/src/steam/steam_client/configuration/steam_configuration.rs — 183 lines](#cratessteamkitsrcsteamsteam_clientconfigurationsteam_configurationrs--183-lines)
+    - [crates/steamkit/src/steam/steam_client/configuration/steam_configuration.rs — 193 lines](#cratessteamkitsrcsteamsteam_clientconfigurationsteam_configurationrs--193-lines)
   - [5.7 crates/steamkit/src/steam/handlers/ — the 15 protocol handlers](#57-cratessteamkitsrcsteamhandlers--the-15-protocol-handlers)
     - [The handler pattern](#the-handler-pattern)
     - [The trait](#the-trait)
@@ -155,35 +155,35 @@
     - [The JobID correlation](#the-jobid-correlation)
     - [The C# class versus the Rust trait + struct pair](#the-c-class-versus-the-rust-trait--struct-pair)
     - [crates/steamkit/src/steam/handlers/client_msg_handler.rs — 26 lines](#cratessteamkitsrcsteamhandlersclient_msg_handlerrs--26-lines)
-    - [crates/steamkit/src/steam/handlers/steam_apps/callbacks.rs — 2281 lines](#cratessteamkitsrcsteamhandlerssteam_appscallbacksrs--2281-lines)
-    - [crates/steamkit/src/steam/handlers/steam_apps/steam_apps.rs — 932 lines](#cratessteamkitsrcsteamhandlerssteam_appssteam_appsrs--932-lines)
+    - [crates/steamkit/src/steam/handlers/steam_apps/callbacks.rs — 2891 lines](#cratessteamkitsrcsteamhandlerssteam_appscallbacksrs--2891-lines)
+    - [crates/steamkit/src/steam/handlers/steam_apps/steam_apps.rs — 1326 lines](#cratessteamkitsrcsteamhandlerssteam_appssteam_appsrs--1326-lines)
     - [crates/steamkit/src/steam/handlers/steam_auth_ticket/callbacks.rs — 206 lines](#cratessteamkitsrcsteamhandlerssteam_auth_ticketcallbacksrs--206-lines)
-    - [crates/steamkit/src/steam/handlers/steam_auth_ticket/steam_auth_ticket.rs — 511 lines](#cratessteamkitsrcsteamhandlerssteam_auth_ticketsteam_auth_ticketrs--511-lines)
-    - [crates/steamkit/src/steam/handlers/steam_auth_ticket/ticket_info.rs — 72 lines](#cratessteamkitsrcsteamhandlerssteam_auth_ticketticket_infors--72-lines)
+    - [crates/steamkit/src/steam/handlers/steam_auth_ticket/steam_auth_ticket.rs — 777 lines](#cratessteamkitsrcsteamhandlerssteam_auth_ticketsteam_auth_ticketrs--777-lines)
+    - [crates/steamkit/src/steam/handlers/steam_auth_ticket/ticket_info.rs — 78 lines](#cratessteamkitsrcsteamhandlerssteam_auth_ticketticket_infors--78-lines)
     - [crates/steamkit/src/steam/handlers/steam_cloud/callbacks.rs — 314 lines](#cratessteamkitsrcsteamhandlerssteam_cloudcallbacksrs--314-lines)
     - [crates/steamkit/src/steam/handlers/steam_cloud/steam_cloud.rs — 157 lines](#cratessteamkitsrcsteamhandlerssteam_cloudsteam_cloudrs--157-lines)
     - [crates/steamkit/src/steam/handlers/steam_content/steam_content.rs — 240 lines](#cratessteamkitsrcsteamhandlerssteam_contentsteam_contentrs--240-lines)
-    - [crates/steamkit/src/steam/handlers/steam_friends/callbacks.rs — 1858 lines](#cratessteamkitsrcsteamhandlerssteam_friendscallbacksrs--1858-lines)
+    - [crates/steamkit/src/steam/handlers/steam_friends/callbacks.rs — 2029 lines](#cratessteamkitsrcsteamhandlerssteam_friendscallbacksrs--2029-lines)
     - [crates/steamkit/src/steam/handlers/steam_friends/friend_cache.rs — 220 lines](#cratessteamkitsrcsteamhandlerssteam_friendsfriend_cachers--220-lines)
-    - [crates/steamkit/src/steam/handlers/steam_friends/steam_friends.rs — 1307 lines](#cratessteamkitsrcsteamhandlerssteam_friendssteam_friendsrs--1307-lines)
-    - [crates/steamkit/src/steam/handlers/steam_game_coordinator/callbacks.rs — 235 lines](#cratessteamkitsrcsteamhandlerssteam_game_coordinatorcallbacksrs--235-lines)
-    - [crates/steamkit/src/steam/handlers/steam_game_coordinator/steam_game_coordinator.rs — 77 lines](#cratessteamkitsrcsteamhandlerssteam_game_coordinatorsteam_game_coordinatorrs--77-lines)
-    - [crates/steamkit/src/steam/handlers/steam_game_server/callbacks.rs — 141 lines](#cratessteamkitsrcsteamhandlerssteam_game_servercallbacksrs--141-lines)
-    - [crates/steamkit/src/steam/handlers/steam_game_server/steam_game_server.rs — 258 lines](#cratessteamkitsrcsteamhandlerssteam_game_serversteam_game_serverrs--258-lines)
+    - [crates/steamkit/src/steam/handlers/steam_friends/steam_friends.rs — 1442 lines](#cratessteamkitsrcsteamhandlerssteam_friendssteam_friendsrs--1442-lines)
+    - [crates/steamkit/src/steam/handlers/steam_game_coordinator/callbacks.rs — 263 lines](#cratessteamkitsrcsteamhandlerssteam_game_coordinatorcallbacksrs--263-lines)
+    - [crates/steamkit/src/steam/handlers/steam_game_coordinator/steam_game_coordinator.rs — 133 lines](#cratessteamkitsrcsteamhandlerssteam_game_coordinatorsteam_game_coordinatorrs--133-lines)
+    - [crates/steamkit/src/steam/handlers/steam_game_server/callbacks.rs — 145 lines](#cratessteamkitsrcsteamhandlerssteam_game_servercallbacksrs--145-lines)
+    - [crates/steamkit/src/steam/handlers/steam_game_server/steam_game_server.rs — 520 lines](#cratessteamkitsrcsteamhandlerssteam_game_serversteam_game_serverrs--520-lines)
     - [crates/steamkit/src/steam/handlers/steam_master_server/callbacks.rs — 170 lines](#cratessteamkitsrcsteamhandlerssteam_master_servercallbacksrs--170-lines)
     - [crates/steamkit/src/steam/handlers/steam_master_server/steam_master_server.rs — 128 lines](#cratessteamkitsrcsteamhandlerssteam_master_serversteam_master_serverrs--128-lines)
     - [crates/steamkit/src/steam/handlers/steam_matchmaking/callbacks.rs — 516 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakingcallbacksrs--516-lines)
-    - [crates/steamkit/src/steam/handlers/steam_matchmaking/lobby_cache.rs — 272 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakinglobby_cachers--272-lines)
-    - [crates/steamkit/src/steam/handlers/steam_matchmaking/lobby.rs — 480 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakinglobbyrs--480-lines)
-    - [crates/steamkit/src/steam/handlers/steam_matchmaking/steam_matchmaking.rs — 1953 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakingsteam_matchmakingrs--1953-lines)
+    - [crates/steamkit/src/steam/handlers/steam_matchmaking/lobby_cache.rs — 345 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakinglobby_cachers--345-lines)
+    - [crates/steamkit/src/steam/handlers/steam_matchmaking/lobby.rs — 598 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakinglobbyrs--598-lines)
+    - [crates/steamkit/src/steam/handlers/steam_matchmaking/steam_matchmaking.rs — 2666 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakingsteam_matchmakingrs--2666-lines)
     - [crates/steamkit/src/steam/handlers/steam_networking/callbacks.rs — 138 lines](#cratessteamkitsrcsteamhandlerssteam_networkingcallbacksrs--138-lines)
     - [crates/steamkit/src/steam/handlers/steam_networking/steam_networking.rs — 85 lines](#cratessteamkitsrcsteamhandlerssteam_networkingsteam_networkingrs--85-lines)
     - [crates/steamkit/src/steam/handlers/steam_screenshots/callbacks.rs — 64 lines](#cratessteamkitsrcsteamhandlerssteam_screenshotscallbacksrs--64-lines)
     - [crates/steamkit/src/steam/handlers/steam_screenshots/steam_screenshots.rs — 157 lines](#cratessteamkitsrcsteamhandlerssteam_screenshotssteam_screenshotsrs--157-lines)
     - [crates/steamkit/src/steam/handlers/steam_unified_messages/callbacks.rs — 152 lines](#cratessteamkitsrcsteamhandlerssteam_unified_messagescallbacksrs--152-lines)
-    - [crates/steamkit/src/steam/handlers/steam_unified_messages/steam_unified_messages.rs — 508 lines](#cratessteamkitsrcsteamhandlerssteam_unified_messagessteam_unified_messagesrs--508-lines)
+    - [crates/steamkit/src/steam/handlers/steam_unified_messages/steam_unified_messages.rs — 552 lines](#cratessteamkitsrcsteamhandlerssteam_unified_messagessteam_unified_messagesrs--552-lines)
     - [crates/steamkit/src/steam/handlers/steam_user/callbacks.rs — 1154 lines](#cratessteamkitsrcsteamhandlerssteam_usercallbacksrs--1154-lines)
-    - [crates/steamkit/src/steam/handlers/steam_user/steam_user.rs — 450 lines](#cratessteamkitsrcsteamhandlerssteam_usersteam_userrs--450-lines)
+    - [crates/steamkit/src/steam/handlers/steam_user/steam_user.rs — 454 lines](#cratessteamkitsrcsteamhandlerssteam_usersteam_userrs--454-lines)
     - [crates/steamkit/src/steam/handlers/steam_user_stats/callbacks.rs — 399 lines](#cratessteamkitsrcsteamhandlerssteam_user_statscallbacksrs--399-lines)
     - [crates/steamkit/src/steam/handlers/steam_user_stats/steam_user_stats.rs — 216 lines](#cratessteamkitsrcsteamhandlerssteam_user_statssteam_user_statsrs--216-lines)
     - [crates/steamkit/src/steam/handlers/steam_workshop/callbacks.rs — 201 lines](#cratessteamkitsrcsteamhandlerssteam_workshopcallbacksrs--201-lines)
@@ -194,24 +194,24 @@
   - [5.11 crates/steamkit/src/steam/authentication/ — logging on](#511-cratessteamkitsrcsteamauthentication--logging-on)
     - [5.1 discovery/ — the CM server list](#51-discovery--the-cm-server-list)
     - [crates/steamkit/src/steam/discovery/mod.rs — 9 lines](#cratessteamkitsrcsteamdiscoverymodrs--9-lines)
-    - [crates/steamkit/src/steam/discovery/smart_cm_server_list.rs — 972 lines](#cratessteamkitsrcsteamdiscoverysmart_cm_server_listrs--972-lines)
+    - [crates/steamkit/src/steam/discovery/smart_cm_server_list.rs — 974 lines](#cratessteamkitsrcsteamdiscoverysmart_cm_server_listrs--974-lines)
     - [crates/steamkit/src/steam/discovery/server_record.rs — 322 lines](#cratessteamkitsrcsteamdiscoveryserver_recordrs--322-lines)
     - [crates/steamkit/src/steam/discovery/basic_server_list.rs — 142 lines](#cratessteamkitsrcsteamdiscoverybasic_server_listrs--142-lines)
     - [crates/steamkit/src/steam/discovery/basic_server_list_proto.rs — 313 lines](#cratessteamkitsrcsteamdiscoverybasic_server_list_protors--313-lines)
     - [crates/steamkit/src/steam/discovery/i_server_list_provider.rs — 39 lines](#cratessteamkitsrcsteamdiscoveryi_server_list_providerrs--39-lines)
     - [crates/steamkit/src/steam/discovery/file_storage_server_list_provider.rs — 136 lines](#cratessteamkitsrcsteamdiscoveryfile_storage_server_list_providerrs--136-lines)
-    - [crates/steamkit/src/steam/discovery/isolated_storage_server_list_provider.rs — 372 lines](#cratessteamkitsrcsteamdiscoveryisolated_storage_server_list_providerrs--372-lines)
+    - [crates/steamkit/src/steam/discovery/isolated_storage_server_list_provider.rs — 766 lines](#cratessteamkitsrcsteamdiscoveryisolated_storage_server_list_providerrs--766-lines)
     - [crates/steamkit/src/steam/discovery/memory_server_list_provider.rs — 50 lines](#cratessteamkitsrcsteamdiscoverymemory_server_list_providerrs--50-lines)
     - [crates/steamkit/src/steam/discovery/null_server_list_provider.rs — 40 lines](#cratessteamkitsrcsteamdiscoverynull_server_list_providerrs--40-lines)
     - [5.2 cdn/ — content servers, manifests and chunks](#52-cdn--content-servers-manifests-and-chunks)
     - [crates/steamkit/src/steam/cdn/mod.rs — 4 lines](#cratessteamkitsrcsteamcdnmodrs--4-lines)
     - [crates/steamkit/src/steam/cdn/server.rs — 180 lines](#cratessteamkitsrcsteamcdnserverrs--180-lines)
-    - [crates/steamkit/src/steam/cdn/depot_chunk.rs — 699 lines](#cratessteamkitsrcsteamcdndepot_chunkrs--699-lines)
+    - [crates/steamkit/src/steam/cdn/depot_chunk.rs — 804 lines](#cratessteamkitsrcsteamcdndepot_chunkrs--804-lines)
     - [crates/steamkit/src/steam/cdn/client.rs — 1055 lines](#cratessteamkitsrcsteamcdnclientrs--1055-lines)
     - [crates/steamkit/src/steam/cdn/client_lancache.rs — 121 lines](#cratessteamkitsrcsteamcdnclient_lancachers--121-lines)
     - [5.3 webapi/ — the Steam Web API client](#53-webapi--the-steam-web-api-client)
     - [crates/steamkit/src/steam/webapi/mod.rs — 5 lines](#cratessteamkitsrcsteamwebapimodrs--5-lines)
-    - [crates/steamkit/src/steam/webapi/web_api.rs — 872 lines](#cratessteamkitsrcsteamwebapiweb_apirs--872-lines)
+    - [crates/steamkit/src/steam/webapi/web_api.rs — 1012 lines](#cratessteamkitsrcsteamwebapiweb_apirs--1012-lines)
     - [crates/steamkit/src/steam/webapi/steam_configuration_web_api_extensions.rs — 71 lines](#cratessteamkitsrcsteamwebapisteam_configuration_web_api_extensionsrs--71-lines)
     - [crates/steamkit/src/steam/webapi/web_api_request_exception.rs — 54 lines](#cratessteamkitsrcsteamwebapiweb_api_request_exceptionrs--54-lines)
     - [crates/steamkit/src/steam/webapi/steam_directory.rs — 223 lines](#cratessteamkitsrcsteamwebapisteam_directoryrs--223-lines)
@@ -853,7 +853,7 @@ by duplication (`GlobalID` and `JobID` share a field layout but are unrelated ty
 every C# property becomes an accessor method pair (`name()`/`set_name()`), because Rust
 has no properties (the porting notes §1.4).
 
-#### `crates/steamkit/src/types/depot_manifest.rs` — 736 lines
+#### `crates/steamkit/src/types/depot_manifest.rs` — 1209 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Types/DepotManifest.cs` (the legacy v4 binary
 manifest it also parses lives in `Types/Manifest.cs`, ported to `types/manifest.rs`)
 **Purpose:** Models a Steam3 depot manifest — the description of the file and chunk layout
@@ -929,7 +929,7 @@ reuses the bytes; the C# serialises it twice (once for the CRC, once for the wir
 same result here, but the Rust cannot desynchronise the two. `unique_chunks` uses a
 `HashSet<Vec<u8>>`; the C# uses a `HashSet<byte[]>` with a comparer that hashes only the
 first four bytes of the SHA-1 (a speed optimisation) but compares the whole array — same
-result, different hash function. *Every file's chunk layout is validated* — `parse_binary_manifest` and `parse_protobuf_manifest_payload` now return `Result`, and each file goes through `validate_chunk_layout`: chunks must be in ascending, non-overlapping order, `offset + uncompressed_length` must not overflow (`checked_add`) and must stay within `total_size`, and the chunk lengths must add up to it exactly; a violation is `SteamError::Malformed` naming the file (and the chunk index where one is responsible). *The payload CRC is verified against the metadata* when the matching field is non-zero: `crc32fast` over the `u32` length prefix and the payload bytes (the same input `serialize` hashes) is compared with `crc_encrypted` for encrypted names or `crc_clear` otherwise (`verify_payload_crc`), and a mismatch is `Malformed`.
+result, different hash function. *Every file's chunk layout is validated* — `parse_binary_manifest` and `parse_protobuf_manifest_payload` now return `Result`, and each file goes through `validate_chunk_layout`: chunks must be in ascending, non-overlapping order, `offset + uncompressed_length` must not overflow (`checked_add`) and must stay within `total_size`, and the chunk lengths must add up to it exactly; a violation is `SteamError::Malformed` naming the file (and the chunk index where one is responsible). *The payload CRC is verified against the metadata* when the matching field is non-zero: `crc32fast` over the `u32` length prefix and the payload bytes (the same input `serialize` hashes) is compared with `crc_encrypted` for encrypted names or `crc_clear` otherwise (`verify_payload_crc`), and a mismatch is `Malformed`. *Manifest decode budgets* — before `prost` materialises the payload, `validate_protobuf_manifest_payload` walks the raw wire bytes (varints, field numbers `1..=2^29-1`, matching groups up to `PROTOBUF_MAX_GROUP_DEPTH = 100`, unknown fields skipped by `skip_protobuf_field`) and counts mappings and chunks while `check_manifest_budget` enforces `MAX_MANIFEST_FILE_MAPPINGS = 1_000_000`, `MAX_MANIFEST_CHUNKS = 10_000_000` and an estimated decoded-size cap of `MAX_MANIFEST_DECODED_SIZE = 256 MiB` (the larger of wire and decoded record sizes plus the serialized payload). `parse_binary_manifest` applies the same budget to legacy v4 manifests; any violation is `SteamError::Malformed`.
 
 #### `crates/steamkit/src/types/game_id.rs` — 179 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Types/GameID.cs`
@@ -1084,7 +1084,7 @@ property. `ResultSet.results` is an `Option<Vec<T>>` because the C# collection i
 nullable. `SteamError::Cancelled` (sender dropped) has no direct C# equivalent — in C#
 the `Task` would simply never complete.
 
-#### `crates/steamkit/src/types/key_value.rs` — 1157 lines
+#### `crates/steamkit/src/types/key_value.rs` — 1300 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Types/KeyValue.cs` (the same C# file also declares
 the private `KVTextReader`)
 **Purpose:** `KeyValue` — the recursive string-keyed container Valve uses for app info,
@@ -1179,7 +1179,7 @@ as a line comment, matching Valve's own reference implementation (the C# comment
 explicitly). The C# text reader caps an unquoted token at 1024 characters and throws
 "ReadToken overflow"; the Rust has no cap. `read_null_term_string` uses
 `String::from_utf8_lossy`, so invalid UTF-8 becomes `U+FFFD` instead of failing the
-parse — the same as the C# `Encoding.UTF8` decoder. *Nesting is depth-bounded*: both recursive readers enforce `MAX_DEPTH = 256`, the text reader returning `SteamError::Malformed("RecursiveLoadFromBuffer: nesting too deep")` and the binary reader failing (`false`), so a hostile document cannot exhaust the stack.
+parse — the same as the C# `Encoding.UTF8` decoder. *Nesting is depth-bounded*: both recursive readers enforce `MAX_DEPTH = 256`, the text reader returning `SteamError::Malformed("RecursiveLoadFromBuffer: nesting too deep")` and the binary reader failing (`false`), so a hostile document cannot exhaust the stack. Binary documents are additionally bounded by `MAX_BINARY_ENTRIES` (65,536 entries), `MAX_BINARY_BYTES` (16 MiB of decoded name/value bytes) and `MAX_BINARY_STRING_LEN` (16 MiB per NUL-terminated string); `ByteReader::read_null_term_string` fails the parse at the string cap and any cap violation makes `try_read_as_binary` return `false`.
 
 #### `crates/steamkit/src/types/manifest.rs` — 387 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Types/Manifest.cs` (the `internal sealed class
@@ -3681,7 +3681,7 @@ A few concrete differences from the C# are worth flagging. **`Connection` is not
 
 One small documentation artefact: the doc comment on `SteamResult` is a verbatim copy of the one on the enum ("Every fallible public API in this crate returns `Result<T, SteamError>`"), so the alias's rustdoc describes the enum rather than the alias. The same comment is therefore rendered twice in the generated docs.
 
-#### `crates/steamkit/src/steam/cm_client.rs` — 4462 lines
+#### `crates/steamkit/src/steam/cm_client.rs` — 5728 lines
 
 > **Note.** The automatic CM failover and the connection-factory seam described in this
 > section were removed for parity; see the porting notes §20. The client now behaves like C#:
@@ -3777,7 +3777,7 @@ session after a minute or two while a TCP session stays up, so
 
 One deviation survives all of this and is still open: the `CMWebSocket` HTTP-client purpose does not reach the transport. The C# drives a `ClientWebSocket` through an `HttpMessageInvoker`, so the user's HTTP client — its proxy, its TLS configuration, its headers — applies to the CM websocket; the Rust port opens the socket with `tokio_tungstenite::connect_async`, which performs its own handshake, so `HttpClientPurpose::CMWebSocket` exists but is unused by the default factory.
 
-*The `CMClient` struct and its state.* Thirty fields:
+*The `CMClient` struct and its state.* Thirty-one fields:
 
 *Configuration and identity.* `configuration: Arc<SteamConfiguration>`, `id: String` (the per-instance identifier), `servers: Arc<SmartCMServerList>` (the bootstrap list, cloned from the configuration), `dispatcher: Arc<dyn ClientMsgDispatcher>`.
 
@@ -3786,6 +3786,7 @@ One deviation survives all of this and is still open: the `CMWebSocket` HTTP-cli
 *Flags.* `expect_disconnection: AtomicBool` (the C# `ExpectDisconnection` — the caller expects the server to close the connection, so the teardown must not blame the server), `disconnect_requested: AtomicBool` (the flag behind `request_disconnect()` / `take_disconnect_request()`; `request_disconnect` is kept for API compatibility — a pending request is taken and acted on by the dispatcher the next time a packet is received, i.e. `SteamClient::on_client_msg_received` returns `false`, but nothing in the crate sets it), `is_connected: AtomicBool`, `connected_handled: AtomicBool` (guards against a duplicate `Connected` event), `logon_pending: AtomicBool` (armed by `send` for `ClientLogon` or `ClientLogonGameServer`, cleared on a send failure, a logon response, logoff, teardown and `connect`; a logon response is accepted only while it is set).
 
 *Logoff bookkeeping.* `logoff: Mutex<LogoffState>` where `LogoffState { generation: u64, handled: bool, pending: bool }` (`Default` = all zeros). The generation tag keeps a superseded dispatch loop from clobbering a newer session's state. `reset_logoff_state(generation)` (called by `connect_reserved` inside its locked readiness block) starts a fresh state for the new generation; `record_logoff(generation)` accepts only the first `ClientLoggedOff` of the generation (it resets a state left by an older generation and returns `false` for a superseded generation or a duplicate) and sets `handled` and `pending`; `logoff_already_handled(generation)` gates duplicate `ClientLoggedOff` packets before the handlers run; `logoff_pending(generation)` and `take_pending_logoff(generation)` drive the deferred disconnect, which consumes `pending` exactly once. `reset_logoff_state(generation)` ignores an older generation (`if state.generation > generation { return; }`), so a stale `connect` cannot wipe a newer session's logoff state.
+*Gated-notice bookkeeping.* `session_token: Mutex<SessionTokenState>` (`SessionTokenState { token: u64, accepted: bool, callback_pending: bool }`) covers token, acceptance and callback permission atomically and makes `ClientSessionToken` one-shot per logon: only the first valid proto token while a logon is pending or established (`logon_pending || session_id.is_some() || steam_id.is_some()`) is stored; `session_token()` reads the token under the lock and `take_session_token_callback()` reads and clears `callback_pending`, the one-shot permission `SteamUser` needs to post `SessionTokenCallback`. `reset_session_token_state()` resets the whole state on connect, logoff, teardown, a non-OK logon response and a logon send that reaches the queuing block; a logon `send` with no outbound channel returns before that reset/arm block and preserves existing token state (`failed_logon_without_outbound_preserves_session_token_state`). `server_unavailable: Mutex<ServerUnavailableState>` counts accepted `ClientServerUnavailable` notices per generation (`MAX_SERVER_UNAVAILABLE_NOTICES_PER_SESSION = 1`), reset on connect. `handle_logged_off` returns `LogoffOutcome::{Accepted, Ignored, Stop}`.
 
 
 
@@ -3793,7 +3794,7 @@ One deviation survives all of this and is still open: the `CMWebSocket` HTTP-cli
 
 *Connect reservation.* `connecting: AtomicBool` serialises connects. `reserve_connect(self: &Arc<Self>) -> Option<ConnectReservation>` is a `compare_exchange(false, true)` that returns `pub(crate) struct ConnectReservation { client: Arc<CMClient> }`, whose `Drop` clears `connecting`. `CMClient::connect(cm_server)` is `reserve_connect()` or `Err(SteamError::InvalidArgument("a connection is already in progress"))`, then `connect_reserved(reservation, cm_server)` (both `pub(crate)`, the reservation passed by value and held across the whole async connect so it is released on every exit path). `connect_reserved` drops the reservation explicitly (`drop(reservation)`) **immediately before** the announcement/cleanup on every error path — not-ready readiness block, server-list fetch error, no candidate, `current_record` not stored, DNS resolve error, `open_session` error, transport connect error and post-connect stale — so a task woken by the failed connect's `DisconnectedCallback` can call `connect` immediately instead of getting a transient `InvalidArgument("a connection is already in progress")`; the success path drops it at return. `SteamClient::connect` takes the same reservation, so the "already in progress" guard now covers a connect that is still being established as well as an established connection.
 
-*Session state.* `session_token: AtomicU64` (the AM session token), `cell_id: RwLock<Option<u32>>`, `session_id: RwLock<Option<i32>>`, `steam_id: RwLock<Option<SteamID>>`, `public_ip: RwLock<Option<IpAddr>>`, `ip_country_code: RwLock<Option<String>>`, `user_country_code: RwLock<Option<String>>`.
+*Session state.* `session_token: Mutex<SessionTokenState>` (the AM session token plus its one-shot acceptance/callback flags; see above), `cell_id: RwLock<Option<u32>>`, `session_id: RwLock<Option<i32>>`, `steam_id: RwLock<Option<SteamID>>`, `public_ip: RwLock<Option<IpAddr>>`, `ip_country_code: RwLock<Option<String>>`, `user_country_code: RwLock<Option<String>>`.
 
 *Diagnostics and the heartbeat.* `debug_network_listener: RwLock<Option<Arc<dyn IDebugNetworkListener>>>`, `heart_beat: RwLock<Option<HeartBeat>>`.
 
@@ -3864,7 +3865,7 @@ async fn open_session(self: &Arc<Self>, record: ServerRecord, generation: u64) -
 
 `end_session(generation, connection, user_initiated)` is the C#'s `Disconnected` handler. It takes `connection.write()`, returns early if `generation` is stale, takes the current connection, drops the outbound queue, loads `expect_disconnection`, and calls `claim_teardown_locked(generation)` plus `take_pending_logoff(generation)` under the same lock; a pending logoff makes it `(false, Some(false))`, otherwise `(user_initiated, None)`. Without a guard it returns; with one it calls `teardown(generation, ...)` with the guard held. The announcement does not depend on the connection being in its slot: during a server switch it is not, and the session is still live. The C# `Disconnect(bool)` additionally waits for the connection-setup task to complete before it touches the connection, so that a `Connect` still resolving a server record cannot race the teardown.
 
-*Sending.* `pub fn send(&self, msg: &dyn IClientMsg) -> Result<(), SteamError>` is **synchronous**: it only serialises the message and pushes it onto the outbound queue; the actual write happens in the writer task. It logs the message — `CM: --> {:?}` with the message type — notifies the debug listener (`on_outgoing_network_message(msg.msg_type(), &serialized)`) and then pushes the bytes. When the message is a `ClientLogon` or `ClientLogonGameServer` it arms `logon_pending` **before** queuing, so a fast response cannot beat the flag; if the send fails (no outbound channel or a closed one) the flag is cleared again. With no outbound channel it returns `Err(SteamError::Connection("the client is not connected to Steam".to_owned()))`; with a closed channel, `Err(SteamError::Connection("the connection to Steam has been closed".to_owned()))`.
+*Sending.* `pub fn send(&self, msg: &dyn IClientMsg) -> Result<(), SteamError>` is **synchronous**: it only serialises the message and pushes it onto the outbound queue; the actual write happens in the writer task. It logs the message — `CM: --> {:?}` with the message type — notifies the debug listener (`on_outgoing_network_message(msg.msg_type(), &serialized)`), then checks the outbound channel. With no outbound channel it returns `Err(SteamError::Connection("the client is not connected to Steam".to_owned()))` **before** touching `logon_pending` or the session-token state, so a failed logon with no outbound channel preserves any token state (`failed_logon_without_outbound_preserves_session_token_state`). Once a channel exists and the message is a `ClientLogon`/`ClientLogonGameServer`, it resets the session-token state and arms `logon_pending` **before** queuing, so a fast response cannot beat the flag; if `outbound.send` fails (closed channel) it clears only `logon_pending` and returns `Err(SteamError::Connection("the connection to Steam has been closed".to_owned()))`.
 
 
 
@@ -3905,26 +3906,26 @@ Then:
 
 `end_session(generation, connection, user_initiated)` is the C#'s `Disconnected` handler: it claims the announcement and adopts a pending logoff under `connection.write()`, then calls `teardown` (see *Disconnecting*). A loop that a later `connect` has superseded does nothing.
 
-*The dispatch pipeline.* `dispatch_client_msg(&Arc<Self>, packet: Option<&dyn IPacketMsg>, multi_depth: u8, generation: u64) -> bool` is generation-aware:
+*The dispatch pipeline.* `dispatch_client_msg(&Arc<Self>, packet: Option<&dyn IPacketMsg>, multi_depth: u8, generation: u64) -> bool` creates a fresh `multi_budget = MAX_MULTI_UNZIPPED_SIZE` and delegates to `dispatch_client_msg_with_budget(..., &mut multi_budget)`, which is generation-aware:
 
 1. At entry, a stale `generation` (a newer `connect` has superseded this loop) returns `false` immediately — it cannot touch the client's state, including the deferred logoff disconnect.
 2. A `None` packet logs "Packet message failed to parse, shutting down connection", calls `disconnect_for_generation(Some(generation), false, None).await` (generation-scoped) and returns `false`.
 3. A duplicate `ClientLoggedOff` is dropped: `logged_off && logoff_already_handled(generation)` returns `false` without reaching the handlers. Only the first `ClientLoggedOff` of a session is dispatched — `LoggedOffCallback` is a lifecycle callback exempt from the queue cap, so forwarding duplicates (for example packed into one `Multi`) would bypass the cap.
-4. The base handling runs **first** — `on_client_msg_received(packet, multi_depth, generation).await` — and only then the message is handed to the concrete client: `self.dispatcher.on_client_msg_received(self, packet).await`. This mirrors the C# `base.OnClientMsgReceived( packetMsg )` that `SteamClient.OnClientMsgReceived` starts with. A `ClientLogOnResponse` is gated before the dispatcher: it is accepted only when it is a protobuf response **and** `logon_pending` is set (`accept_logon_response = logon_response && packet.is_proto() && logon_pending`); when the packet is a logon response that is not accepted, the base handling has already dropped it and `dispatch_client_msg` returns `true` without calling the dispatcher (or the handlers). After the base handling the generation is checked again; if a handler called `connect()` in the meantime, the function returns `false` and the superseded loop stops.
+4. The base handling runs **first** — `on_client_msg_received(packet, multi_depth, generation, multi_budget, &mut drop_packet).await` — and only then the message is handed to the concrete client: `self.dispatcher.on_client_msg_received(self, packet).await`. This mirrors the C# `base.OnClientMsgReceived( packetMsg )` that `SteamClient.OnClientMsgReceived` starts with. A `ClientLogOnResponse` is gated before the dispatcher: it is accepted only when it is a protobuf response **and** `logon_pending` is set (`accept_logon_response = logon_response && packet.is_proto() && logon_pending`); when the packet is a logon response that is not accepted, the base handling has already dropped it and `dispatch_client_msg` returns `true` without calling the dispatcher (or the handlers). An unsolicited `ClientLoggedOff`/`ClientSessionToken` or an ignored `ClientServerUnavailable` sets `drop_packet`, so it is dropped before the dispatcher as well. After the base handling the generation is checked again; if a handler called `connect()` in the meantime, the function returns `false` and the superseded loop stops.
 5. After the dispatcher returns, a pending logoff wins: `if logoff_pending(generation) { disconnect_after_logoff(generation).await; return false; }` — the handlers have queued `LoggedOffCallback`, the deferred disconnect closes only that generation, and returning `false` stops a `Multi` from dispatching further packets on the torn-down session.
 6. Otherwise `if !keep_going` (the dispatcher returned `false` — a handler error or a pending disconnect request) the client calls `disconnect_for_generation(Some(generation), false, None).await` itself and returns `false`. The `ClientMsgDispatcher` trait is unchanged (it still returns `bool`); performing the disconnect here keeps it generation-scoped, so a stale loop cannot tear down a newer connection. The generation is checked once more before returning `keep_going`.
 
 Note that a `false` from the **base** handling (step 4) returns immediately without forwarding the packet: `handle_server_unavailable` returns `false` after its scoped disconnect, so the `ClientServerUnavailable` packet is never handed to the dispatcher (or the handlers).
 
-*The base handling.* `on_client_msg_received(packet, multi_depth, generation)` notifies the debug network listener for every message **except** `EMsg::Multi` — a multi is logged after it has been decompressed and unpacked, which is what the C# comment says — and then dispatches on the message type: `Multi` → `handle_multi(packet, multi_depth, generation)`, `ClientLogOnResponse` → `handle_logon_response`, `ClientLoggedOff` → `handle_logged_off(packet, generation)` (its `bool` becomes the return value), `ClientServerUnavailable` → `handle_server_unavailable(packet, generation)` (its `false` becomes the return value), `ClientSessionToken` → `handle_session_token`. Everything else falls through and the method returns `true`.
+*The base handling.* `on_client_msg_received(packet, multi_depth, generation, multi_budget, drop_packet)` notifies the debug network listener for every message **except** `EMsg::Multi` — a multi is logged after it has been decompressed and unpacked, which is what the C# comment says — and then dispatches on the message type: `Multi` → `handle_multi_with_budget(packet, multi_depth, generation, multi_budget)`; `ClientLogOnResponse` → `handle_logon_response`; `ClientLoggedOff` → `handle_logged_off(packet, generation)` (`Accepted` continues to the dispatcher, `Ignored` sets `drop_packet` and keeps the connection, `Stop` returns `false`); `ClientServerUnavailable` → `handle_server_unavailable(packet, generation)` (`true` sets `drop_packet`, `false` stops); `ClientSessionToken` → `handle_session_token` (`false` sets `drop_packet`). Everything else falls through and the method returns `true`.
 
 *The handlers.*
 
-* `handle_multi(packet, multi_depth, generation)` — unpacks a `Multi` message. A `multi_depth` at or above `MAX_MULTI_DEPTH` (8) is logged ("HandleMulti nested too deeply; dropping batch") and the nested multi is dropped; `handle_multi` returns `true`, so the connection stays alive. A non-proto multi is logged ("HandleMulti got non-proto MsgMulti!!") and ignored. The payload is taken out of `CMsgMulti.message_body` with `body_mut().message_body.take()` (no clone, so the compressed payload is not kept alive while sub-messages are dispatched); `size_unzipped` is peer-supplied: a value above `MAX_MULTI_UNZIPPED_SIZE` (16 MiB) is logged ("HandleMulti got implausible size_unzipped") and routed through `Box::pin(self.dispatch_client_msg(None, multi_depth, generation)).await` — a generation-scoped disconnect plus `false`, so only this loop's own session is torn down; otherwise, if `size_unzipped > 0`, the payload is gunzipped with `flate2` (`decompress_gzip(data, expected_len)`), which reads through `Read::take(expected_len + 1)` and requires the output length to equal `size_unzipped`; the compressed `payload` is dropped as soon as the decompression returns, and a decompression failure or a size mismatch is logged and the multi is dropped — the connection survives. The unpacked data is a sequence of length-prefixed sub-messages: a 4-byte little-endian length, then that many bytes. Each sub-message is parsed with `get_packet_msg` and dispatched recursively with `multi_depth + 1` and `generation`; a `None` from `get_packet_msg` is handed to `Box::pin(self.dispatch_client_msg(None, multi_depth, generation)).await` — the C#'s `OnClientMsgReceived( null )` — which disconnects (scoped to this generation). (It used to just return `false`, which ended the dispatch loop and left the connection open with nobody reading it.) Like the C#, the `Multi` itself is then handed to the handlers too, after the messages inside it. The recursion is **boxed** — `Box::pin(self.dispatch_client_msg(...))` — because "without it the multi unpacking and the message dispatch form an infinitely sized async recursion": the size of an `async fn`'s future must be known at compile time, and the mutual recursion between the two functions would otherwise have no finite type. The C# recursion is ordinary synchronous recursion and needs no such treatment. The port also adds two bounds checks the C# does not have: a non-positive `sub_size` ends the loop, and a `sub_size` that would run past the end of the buffer ends the loop.
+* `handle_multi_with_budget(packet, multi_depth, generation, multi_budget)` — unpacks a `Multi` message through `dispatch_client_msg_with_budget`; one outer frame starts with a single `MAX_MULTI_UNZIPPED_SIZE` (16 MiB) budget shared by every nested gzip output. A `multi_depth` at or above `MAX_MULTI_DEPTH` (8) is logged ("HandleMulti nested too deeply; dropping batch") and the nested multi is dropped; a non-proto multi ("HandleMulti got non-proto MsgMulti!!") or malformed one ("HandleMulti got malformed MsgMulti!!") is ignored; all three return `true`, so the connection stays alive. `parse_multi_body` scans `CMsgMulti` in place and borrows `message_body` from the frame (no clone). A peer-supplied `size_unzipped` above the cap ("HandleMulti got implausible size_unzipped") still routes through `dispatch_client_msg_with_budget(None, ...)`, a generation-scoped disconnect plus `false`. With `size_unzipped > 0` the announced output is charged against `multi_budget` **before** inflating: a charge above the remaining budget logs "HandleMulti decompressed body exceeds the unpack budget; dropping batch" and drops only the batch (`true`); otherwise the budget is decremented and `decompress_gzip(payload, expected_len)` runs through `Read::take(expected_len + 1)` requiring the exact size, with a failed inflate keeping its charge and a decompression failure or size mismatch dropping the multi while the connection survives. An uncompressed body larger than `MAX_MULTI_UNZIPPED_SIZE` is logged ("HandleMulti uncompressed body exceeds the size cap; dropping batch") and dropped. The unpacked data is a sequence of length-prefixed sub-messages (4-byte little-endian length then bytes); each slice is parsed by `parse_borrowed_packet` into a `BorrowedPacketMsg` (borrowing the frame or decompressed buffer, not copying). For protobuf sub-messages `parse_proto_packet_parts` validates the header slice with the real `CMsgProtoBufHeader::decode` (rejecting invalid UTF-8, wire-type mismatches and truncated headers like `get_packet_msg`), and the borrowed packet preserves `target_job_id`/`source_job_id` for both protobuf and legacy `MsgHdr`/`ExtendedClientMsgHdr` headers (`handle_multi_preserves_borrowed_sub_packet_headers`, `handle_multi_rejects_malformed_proto_sub_packet_headers`); it is dispatched recursively with `multi_depth + 1`, the same `generation` and the same `multi_budget`; a `None` from `parse_borrowed_packet` dispatches `None` (the C# `OnClientMsgReceived(null)`) and disconnects that generation. A non-positive `sub_size` and a length past the buffer end both stop the loop. The recursion is boxed (`Box::pin(self.dispatch_client_msg_with_budget(...))`) to break the infinitely sized async recursion; after the sub-messages the original `Multi` is still handed to the handlers by the outer dispatch.
 * `handle_logon_response` — a logon response is honoured only while a logon is pending. A non-proto logon response is logged ("Got non-proto logon response, this crate never sends legacy logons; ignoring.") and dropped **without** settling `logon_pending`, so a forged legacy reply cannot block the genuine proto answer. A proto response when `logon_pending.swap(false)` is false is logged ("Got unsolicited proto logon response; ignoring.") and dropped: a hostile CM cannot install a session (SteamID, cell, heartbeat) without a logon in flight. Otherwise the proto response is decoded as `CMsgClientLogonResponse` and its `eresult` read as an `EResult` (defaulting to `EResult::Invalid`). On `EResult::OK` the client stores the session id and the SteamID **from the protobuf header** as `Some(0)` when absent (`unwrap_or(0)`), like the C# value types, plus `cell_id`, `public_ip` (via `NetHelpers::get_ip_address_from_msg`), `ip_country_code` and `user_country_code` from the body, and restarts the heartbeat with `heartbeat_interval_duration(legacy_out_of_game_heartbeat_seconds)`: a missing, zero or negative value means `DEFAULT_HEARTBEAT_SECONDS` (240 s), and a positive value is clamped to `MIN_HEARTBEAT_SECONDS..=MAX_HEARTBEAT_SECONDS` (30..=600 s), so a hostile CM can neither drive a 1 Hz heartbeat loop nor silence it. Any other result except the two below means the logon was refused — a wrong password, an expired token, a Steam Guard code that is needed — and the logon is not repeated, because it would fail the same way (and repeating a wrong password is how an account gets rate limited). On `EResult::TryAnotherCM` or `EResult::ServiceUnavailable` it marks the current endpoint as `ServerQuality::Bad` in the server list and the session ends; the caller reconnects, as in C#.
-* `handle_logged_off(packet, generation) -> bool` — first reads the proto `eresult`: only `TryAnotherCM`/`ServiceUnavailable` set the server-bad flag; account-level logoffs such as `LoggedInElsewhere` leave the CM's quality alone. It snapshots the dispatch session's own connection (`self.connection.read().clone()`) **before** taking the lock, because the slot may be emptied by a concurrent teardown before the handler gets `connection.write()`. Inside the lock it re-checks the generation (returning `false` if a newer `connect` superseded it), then `record_logoff(generation)` decides whether this is the first logoff of the generation (a duplicate returns `false` without touching state). For the first logoff it eagerly marks the CM bad when the flag is set — `mark_server_bad_locked(connection)` with the snapshot, or, if the slot was already emptied, `try_mark` on `current_record` with `record.protocol_types()` — clears the session id, the SteamID, the cell id, the public IP and both country codes, clears `logon_pending` and stops the heartbeat. Doing all of this under the lock means a concurrent `connect`'s `disconnect_with` cannot take the connection and consume the pending logoff (or install a newer session) before the mark, so the bad decision survives a `connect`/`disconnect` racing the deferred disconnect (for example from `LoggedOffCallback`). It returns `true`. The disconnect itself is **deferred**: `dispatch_client_msg` runs `disconnect_after_logoff(generation)` after the dispatcher has seen `ClientLoggedOff`, so `LoggedOffCallback` is queued before `DisconnectedCallback`; the deferred teardown is told not to mark the CM again (`Some(false)`). The C# clears exactly the same fields and closes the connection after raising the callback.
-* `handle_server_unavailable(packet, generation) -> bool` — logs "A server was not available for request: '<message type>'", calls `disconnect_for_generation(Some(generation), false, None).await` (generation-scoped, so a stale loop cannot drop a newer session) and **returns `false`**. Because the base handling returns that value, `dispatch_client_msg` stops and the `ClientServerUnavailable` packet is never forwarded to the dispatcher (a stale generation's copy is a no-op and also returns `false`). The C# also decodes the `MsgClientServerUnavailable` body and logs the server type and the original `EMsg`; the port logs the message type instead, because the body is a *struct* message (`ClientMsg<MsgClientServerUnavailable>`) that this file does not decode.
-* `handle_session_token` — decodes `CMsgClientSessionToken` and stores `body.token` in the `AtomicU64`.
+* `handle_logged_off(packet, generation) -> LogoffOutcome` — reads the proto `eresult` (only `TryAnotherCM`/`ServiceUnavailable` set the bad-mark flag) and snapshots the dispatch session's connection before taking `connection.write()`. Under the lock it re-checks the generation (`Stop` if stale), then requires a live logon (`logon_pending`, `session_id` or `steam_id`); otherwise it logs "Got unsolicited ClientLoggedOff without a logon session; ignoring." and returns `Ignored`, so the packet is dropped before the handlers and the connection stays up. For a live session `record_logoff(generation)` records only the first logoff (`Stop` for a duplicate); for the first it eagerly marks the CM bad via `mark_server_bad_locked` (or the `current_record` fallback if the slot was emptied) for `TryAnotherCM`/`ServiceUnavailable`, clears the session id, SteamID, session token state, cell id, public IP and both country codes, clears `logon_pending` and stops the heartbeat, then returns `Accepted`. The disconnect is deferred until after the dispatcher has seen `ClientLoggedOff`, so `LoggedOffCallback` precedes `DisconnectedCallback`; `disconnect_after_logoff` passes `Some(false)` so teardown never marks again.
+* `handle_server_unavailable(packet, generation) -> bool` — logs "A server was not available for request: '<message type>'". Under `connection.write()` it re-checks the generation (returning `false` if stale), requires a live logon (`logon_pending`, `session_id` or `steam_id`; otherwise it logs "Ignoring ClientServerUnavailable without a logon session." and returns `true` without disconnecting), and accepts at most `MAX_SERVER_UNAVAILABLE_NOTICES_PER_SESSION` (1) notice per generation (`ServerUnavailableState { generation, accepted }`); a repeat logs "Ignoring repeated ClientServerUnavailable notice for this session." and returns `true`. An accepted notice marks the current CM bad (`mark_server_bad_locked`, or the `current_record` fallback when the slot was emptied), leaves the lock, calls `disconnect_for_generation(Some(generation), false, Some(false)).await` and returns `false`, so the packet is never forwarded and the connection is torn down once. Because `dispatch_client_msg` turns `true` into `drop_packet`, ignored notices are not handed to the dispatcher either.
+* `handle_session_token(packet, generation) -> bool` — accepts `ClientSessionToken` only for the current generation and a live or pending logon (`logon_pending`, `session_id` or `steam_id`); without one it logs "Got unsolicited ClientSessionToken without a logon; ignoring." and returns `false`. It is one-shot per logon: a repeat (including one racing the first) logs "Got repeated ClientSessionToken for this session; ignoring." and returns `false`. The first valid proto `CMsgClientSessionToken` stores `body.token` (default 0) and sets `accepted` and `callback_pending` under the `session_token` lock, returning `true`. `SteamUser` posts `SessionTokenCallback` only when `CMClient::take_session_token_callback()` locks the state and consumes (reads and clears) `callback_pending`, so the token produces at most one callback per logon; `reset_session_token_state` resets the whole state on connect, logoff, teardown, non-OK logon response and a new logon send. Returning `false` makes `dispatch_client_msg` drop the packet.
 * `handle_connected(connection, generation)` — everything is checked and applied under `connection.write()`: a generation that is stale **or already claimed** (`generation != self.generation || announced_generation >= generation`) returns immediately (checked **before** `connected_handled.swap`), so a superseded dispatch loop cannot mark the newer session's record `Good`, set `is_connected` or post its `ConnectedCallback` early; `connected_handled.swap(true, Ordering::SeqCst)` makes the handler idempotent, so a duplicate `Connected` event of the current generation is ignored; the endpoint is marked `ServerQuality::Good` in the server list; `is_connected` is set to true. After the lock is released it re-checks both conditions before `on_client_connected().await`, so a `disconnect`/`connect` that claimed the generation meanwhile does not get a connection announcement for a dead session.
 * `on_client_connected()` — builds `ClientMsgProtobuf<CMsgClientHello>` with `protocol_version = Some(CURRENT_PROTOCOL)` (65581) and sends it, then calls `dispatcher.on_client_connected(self)`. The C# `OnClientConnected` does the same, and the `SteamClient` override raises the `ConnectedCallback`.
 * `teardown(generation, connection: Option<&Arc<dyn Connection>>, user_initiated, expect_disconnection, mark_bad: Option<bool>)` — computes `user_initiated = user_initiated || expect_disconnection` (a server-initiated close the caller *asked for* is reported as user-initiated, as in the C#). It takes `connection.write()` around the generation re-check, the bad mark and the full state reset: **only while `generation` is still current** does it set `is_connected` to false, call `mark_server_bad_locked` when `mark_bad` (default `!user_initiated`) is true, clear the session id and the SteamID and `logon_pending`, and stop the heartbeat. The guard is dropped **before** `on_client_disconnected(user_initiated).await`, which is always called — if a newer `connect` superseded the generation, only that announcement is posted (no `is_connected`/session reset and no mark on the new record). The `Option<bool>` lets the logoff path pass an explicit `Some(false)` — the default would penalize the CM for account-level logoffs, whereas the logoff path already applied any penalty eagerly in `handle_logged_off`. Its callers, `disconnect_for_generation` and `end_session`, make sure the announcement is claimed once per generation and hold a `TeardownGuard` until it returns.
@@ -3943,18 +3944,19 @@ The C# uses `ScheduledFunction`, whose `Start()` calls `timer.Change( TimeSpan.Z
 * **The C# subscribes and unsubscribes the three connection events** (`+=` in `Connect`, `-=` in `Disconnected`). The Rust port subscribes one ordered event stream per connection and drops it when the dispatch loop ends; there is nothing to unsubscribe.
 * **The C# swallows send failures; the port reports them.** `CMClient::send` returns `Err(SteamError::Connection(..))` when there is no outbound queue, or when the queue has been closed.
 * **The C#'s `Disconnect` waits for the pending connection-setup task.** The Rust `disconnect_with` (`disconnect_for_generation`) cancels the token and tears down, but it does not wait for a `connect` that is still awaiting the server list.
-* **The multi-message unpacker is bounds-checked, depth-limited and its recursion is boxed.** The C# trusts the length prefixes it reads out of the payload and nests without limit; the port stops at `MAX_MULTI_DEPTH = 8` (dropping only the nested batch), breaks on a non-positive or out-of-range length, takes `message_body` instead of cloning it and drops the compressed payload once it has been inflated. An implausible `size_unzipped` routes through the generation-scoped `dispatch_client_msg(None, ...)` so it disconnects only its own generation.
+* **The multi-message unpacker is bounds-checked, depth-limited, budgeted, zero-copy and its recursion is boxed.** The C# trusts the length prefixes it reads out of the payload and nests without limit; the port stops at `MAX_MULTI_DEPTH = 8` (dropping only the nested batch), breaks on a non-positive or out-of-range length, parses `CMsgMulti` and sub-message headers from borrowed slices (`parse_multi_body`, `parse_borrowed_packet`) instead of cloning every level, validates protobuf header slices through the real `CMsgProtoBufHeader::decode` (preserving source/target job ids on both proto and legacy headers), and routes an implausible `size_unzipped` through the generation-scoped `dispatch_client_msg_with_budget(None, ...)` so it disconnects only its own generation. One outer frame has a single 16 MiB gzip-output budget (`multi_budget`), charged before each inflate so failing siblings cannot retry past it; exhaustion drops the remaining batch without teardown, and an uncompressed body is separately refused above 16 MiB.
 * **Stale generations are inert everywhere.** `disconnect_for_generation(Some(generation), ...)` is a no-op once a newer `connect` has incremented `generation`. A malformed frame (the dispatch loop calls `dispatch_client_msg(None, 0, generation)`), `ClientServerUnavailable` (whose handler returns `false`, so the packet is never forwarded), an implausible `Multi` size, an unparseable sub-message, a dispatcher `false` (a handler error or a pending `take_disconnect_request()`) and the deferred logoff disconnect are all generation-scoped, so a superseded dispatch loop can never tear down the new session, mark its record bad or post an extra `DisconnectedCallback`. The flags and dispatch loop check the generation at entry and again after the base handling and the dispatcher; `handle_connected` ignores a stale `Connected` (all under `connection.write()`); `record_logoff` ignores stale/duplicate logoffs; `handle_logged_off` re-checks the generation under the lock; `teardown` on a superseded generation only posts `on_client_disconnected`. The dead `release_connection`/`same_connection` helpers of the old slot-clearing design are gone. `teardown` is serialised by `connection.write()` around its generation re-check, bad mark and state reset (guard released before the awaited `on_client_disconnected`).
 * **`connect_reserved` refuses a generation that is no longer live, and announces every failure exactly once.** The readiness check, token install and **all** resets (`is_connected`, `expect_disconnection`, `connected_handled`, `logon_pending`, `reset_logoff_state(generation)`) happen in one `connection.write()` block only if `generation == self.generation && announced_generation < generation`; otherwise **nothing is touched**, `announce_failed_connect(generation)` runs and `Err(SteamError::Cancelled)` is returned. `reset_logoff_state` itself ignores an older generation (`if state.generation > generation { return; }`). `current_record` is written under the lock only while the same two conditions hold. `open_session` rejects under `connection.write()` when `generation != self.generation` **or** `announced_generation >= generation` (installing nothing). After `connect_target.connect(...).await` succeeds, both conditions are re-checked under `connection.write()`; on a stale/claimed generation `connect_reserved` removes its own exact connection from the slot (`Arc::ptr_eq`, clearing `outbound` when still ours), drops the lock, calls `cancellation.cancel()` and `connect_target.disconnect(false).await`, then `announce_failed_connect(generation)` and returns `Err(SteamError::Cancelled)` — never `Ok(())`, and no live transport is left open. Every `Err` return after the generation is created (readiness block, server-list fetch error, no candidate, `current_record` not stored, DNS resolve error, `open_session` error, transport connect error, stale successful connect) **drops the `ConnectReservation` immediately before** the announcement/cleanup and calls `announce_failed_connect(generation)`, which takes `connection.write()` around `claim_teardown_locked(generation)` and only awaits `on_client_disconnected(false)` when it got the guard — so a failed `connect` is announced **exactly once**, by this call or whoever claimed the generation first, and a task woken by that callback can call `connect` immediately without a transient "already in progress" error (the success path drops the reservation at return). `SteamClient::connect`'s spawned task therefore only logs `Failed to connect: {error}`; `CMClient` owns all announcements. A concurrent `connect` is rejected by the `ConnectReservation`: `CMClient::connect` and `SteamClient::connect` both return `Err(SteamError::InvalidArgument("a connection is already in progress"))`.
 * **Teardown drain before reconnect, with own-task exclusion and cancel-safe ordering.** A claimed teardown is registered in `teardowns_in_flight` (and its `TeardownOwner` in `teardown_owners`) by `claim_teardown_locked()` (claim + registration returning the RAII `TeardownGuard`) inside the `connection.write()` critical section, before any await, and unregistered only when the guard drops (after `teardown(...).await` — in `disconnect_for_generation` after the transport close too). The same locked claim is used by `disconnect_for_generation`, `end_session` and `announce_failed_connect`, so a failed connect's announcement is drained too. `connect_reserved` runs `disconnect_with(true).await` and then `wait_for_teardowns().await` **before** `generation.fetch_add`; `wait_for_teardowns` reads the calling context's own guard count (task id, or thread id for `Runtime::block_on` futures), enables its `Notified` before loading the counters (no lost wakeup), and returns when `teardowns_in_flight <= own`, holding no lock while awaiting. A guard owned by another task still blocks `connect` until released, so no new generation is installed while an old teardown is closing its connection or posting `DisconnectedCallback` and `SteamClient::on_client_disconnected` cannot cancel, disable or clear the new session's jobs, timeouts or caches; a guard claimed by the **calling** task/thread does not block it, so a custom `ClientMsgDispatcher` can call `connect().await` re-entrantly from inside `on_client_disconnected` without deadlocking. `TeardownGuard::drop` notifies waiters on every drop (not only when the total reaches zero), because a waiter holding its own guard is waiting for the other owners. In `disconnect_for_generation` the announcement runs before `connection.disconnect(user_initiated).await`; cancelling the future during that transport close abandons only the best-effort close — the state reset and `DisconnectedCallback` are already done, the guard drops, and the next `connect` proceeds.
-* **Duplicate `ClientLoggedOff` messages are dropped before the handlers.** `dispatch_client_msg` checks `logoff_already_handled(generation)` and returns `false` for a second `ClientLoggedOff` of the same session, and `record_logoff` rejects it again — a batch of duplicates (e.g. inside a `Multi`) cannot flood the callback queue with the lifecycle-exempt `LoggedOffCallback`, and the first logoff's deferred disconnect still runs.
+* **Duplicate `ClientLoggedOff` messages are dropped before the handlers.** `dispatch_client_msg` checks `logoff_already_handled(generation)` and returns `false` for a second `ClientLoggedOff` of the same session, `record_logoff` rejects it again, and an unsolicited logoff with no pending or established logon is ignored in `handle_logged_off` (`Ignored`, packet dropped, connection kept). A batch of duplicates (e.g. inside a `Multi`) cannot flood the lifecycle-exempt `LoggedOffCallback` queue, and the first accepted logoff's deferred disconnect still runs.
 * **Nothing in this file panics on runtime-supplied data.** `get_packet_msg` returns `Option`; `handle_multi` breaks out of its loop on a bad length and checks its depth; `stamp_identity` returns the bytes unchanged on an unrecognised layout; `EMsg::from_value` falls back to `EMsg::Invalid`; `decompress_gzip` maps the failure to `SteamError::Decompression`, bounds the inflate by the announced size and rejects a size mismatch; `restart_heart_beat` treats a zero delay as a one-shot and copes with the absence of a runtime; `heartbeat_interval_duration` can only produce 30..=600 seconds. This is the crate-wide rule stated in `error.rs`.
-* **`handle_server_unavailable` logs less than the C#.** The C# decodes the `MsgClientServerUnavailable` body and prints the server type and the `EMsg` that was sent; the port prints the message type only.
+* **`handle_server_unavailable` logs less than the C#.** The C# decodes the `MsgClientServerUnavailable` body and prints the server type and the `EMsg` that was sent; the port prints the message type only. It also gates on a live logon, accepts at most one notice per generation and drops ignored or stale notices without forwarding.
 * **`CURRENT_PROTOCOL` is part of the wire protocol.** It is `pub`, so a sample can read it, but changing it would break every Steam server.
 * **The heartbeat delay comes from the server, clamped.** `legacy_out_of_game_heartbeat_seconds` in the `ClientLogonResponse` is the only source of the interval. `heartbeat_interval_duration` maps `None`, zero and negative values to `DEFAULT_HEARTBEAT_SECONDS` (240 s) and clamps a positive value to `MIN_HEARTBEAT_SECONDS..=MAX_HEARTBEAT_SECONDS` (30..=600 s), so a hostile or broken server can neither ask for a 1 Hz heartbeat loop nor silence heartbeats. The C# has the same exposure and no clamp.
 * **A callback-type mismatch fails only its job, not the session.** `post_callback` ignores the return value of `try_complete_job` and no longer calls `cm.request_disconnect()`. The `request_disconnect()` / `take_disconnect_request()` pair on `CMClient` remains as public API; the `request_disconnect` doc says it is "kept for API compatibility: a pending request is taken and acted on by the dispatcher the next time a packet is received" — `SteamClient::on_client_msg_received` still checks `take_disconnect_request()` and returns `false`, which makes `CMClient` tear down only the generation the packet came from — but nothing in the crate sets the flag (the C# set it on a callback-type mismatch). A callback whose type does not match a pending single-result job fails that job with `SteamError::Malformed` (the job manager logs it and returns `false`), and a mismatched callback for a multi-result job is ignored; a hostile CM cannot cancel every in-flight request with one mis-typed reply. This is a deliberate deviation from the C# `InvalidCastException` path, which tears down the client.
 * **A logon response is accepted only while a logon is pending.** `logon_pending` is armed by sending `ClientLogon` or `ClientLogonGameServer` and consumed by the first proto logon response; unsolicited proto responses and every non-proto (legacy) response are dropped in base handling before the handlers run, so the peer cannot forge a `LoggedOnCallback` or install a session unprompted. `connect` and teardown clear the flag.
-* **Logoff disconnects after the callback and cannot lose its verdict.** `handle_logged_off` snapshots the dispatch session's connection, then under `connection.write()` re-checks the generation, records the first logoff in the `LogoffState`, eagerly marks the CM bad via `mark_server_bad_locked` (or the `current_record` fallback when the slot was already emptied) for `TryAnotherCM`/`ServiceUnavailable` only, and clears the session (returning `false` if a newer `connect` superseded it); the deferred disconnect is `disconnect_after_logoff(generation)` → `disconnect_for_generation(Some(generation), false, Some(false))`, run after the dispatcher has seen `ClientLoggedOff`, so `LoggedOffCallback` precedes `DisconnectedCallback`. The `announced_generation` claim and the consumption of the pending logoff happen together under `connection.write()` before the `disconnect().await`, and any teardown that claims a generation with a pending logoff forces `user_initiated = false` and `mark_bad = Some(false)` — so a `connect()` or `disconnect()` racing in from the `LoggedOffCallback` still reports the logoff as server-initiated and never double-marks (and `connect()` waits for the deferred teardown's guard before installing a new generation). A superseded generation's logoff or deferred dispatch is a no-op on the new session.
+* **Logoff disconnects after the callback and cannot lose its verdict.** `handle_logged_off` snapshots the dispatch session's connection, then under `connection.write()` re-checks the generation, ignores an unsolicited logoff when no logon is pending or established (`LogoffOutcome::Ignored`, packet dropped, connection kept), records the first logoff in the `LogoffState`, eagerly marks the CM bad via `mark_server_bad_locked` (or the `current_record` fallback when the slot was already emptied) for `TryAnotherCM`/`ServiceUnavailable` only, and clears the session (returning `false` if a newer `connect` superseded it); the deferred disconnect is `disconnect_after_logoff(generation)` → `disconnect_for_generation(Some(generation), false, Some(false))`, run after the dispatcher has seen `ClientLoggedOff`, so `LoggedOffCallback` precedes `DisconnectedCallback`. The `announced_generation` claim and the consumption of the pending logoff happen together under `connection.write()` before the `disconnect().await`, and any teardown that claims a generation with a pending logoff forces `user_initiated = false` and `mark_bad = Some(false)` — so a `connect()` or `disconnect()` racing in from the `LoggedOffCallback` still reports the logoff as server-initiated and never double-marks (and `connect()` waits for the deferred teardown's guard before installing a new generation). A superseded generation's logoff or deferred dispatch is a no-op on the new session.
+* **Session tokens and server-unavailable notices are one-shot/inert when unsolicited.** `ClientSessionToken` is accepted only once per logon and only while a logon is pending or established; repeats and pre-logon tokens are dropped without disconnecting, and `SessionTokenCallback` is posted only when `SteamUser` consumes `take_session_token_callback()`. `ClientServerUnavailable` is ignored without a live session and counted per generation (one accepted notice marks the CM bad and disconnects once); ignored notices are dropped before the dispatcher.
 * **Every CM message is logged, in both directions.** `send` writes `CM: --> <MsgType>` and the dispatch loop writes `CM: <-- <MsgType>`, matching the C# `DebugLog` lines. The port did not do this before; it does now.
 * **The transport order is a deviation from the C#.** The C# tries WebSocket, then TCP, then UDP; the port tries **TCP, then the websocket, then UDP**, because the server closes a websocket CM session after a minute or two while TCP holds it. Both transports complete a logon. the porting notes §13 records the measurement.
 
@@ -4226,17 +4228,17 @@ offset  size  field
 - **Inbound reassembly is bounded in packets, bytes and messages.** A `Data` packet is accepted only when `packets_in_msg` is between 1 and `MAX_PACKETS_IN_MSG`, its declared span (`msg_start_seq..=msg_start_seq + packets_in_msg - 1`) lies strictly ahead of `in_seq_handled` and within one maximum-size message of it, and `seq_this` lies inside that span. The reassembly buffer holds at most `MAX_INBOUND_BUFFERED_PACKETS` packets, at most `MAX_INBOUND_BUFFERED_BYTES` (16 MiB) of payload across all messages, and at most `MAX_INBOUND_INCOMPLETE_MESSAGES` (16) separate incomplete messages. A violation marks the connection `Disconnected` instead of buffering further, so a peer cannot grow the map or the byte count without bound — and a flood of half-delivered two-fragment messages (each one tiny on its own) is cut off after 16 of them.
 - **Back-pressure at the event stream.** `dispatch_message` awaits `emit_net_msg_received`; when the 16-event ordered stream is full the UDP net loop stops polling the socket until the consumer drains. `crates/steamkit-tests/tests/udp_packet.rs::a_flood_of_complete_messages_waits_at_the_stream_capacity` drives a real UDP loop: it polls the receiver until the queue is at `CONNECTION_EVENT_QUEUE_CAPACITY`, asserts the producer is pinned (no further messages queued), then drains 200 messages and checks they arrive in order.
 
-#### `crates/steamkit/src/networking/steam3/web_socket_context.rs` — 646 lines
+#### `crates/steamkit/src/networking/steam3/web_socket_context.rs` — 686 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Networking/Steam3/WebSocketContext.cs` (a nested class of `WebSocketConnection`)
 **Purpose:** One websocket connection attempt: the URI, the read loop, the message reassembly and the send path. The socket implementation itself is isolated behind two traits so that the crate does not hard-depend on a websocket library, and the `tokio-tungstenite` implementation is provided alongside them.
 **How it works:**
 
-- Constants: `WEBSOCKET_PATH = "/cmsocket/"`, `WEBSOCKET_SCHEME = "wss"`, `KEEP_ALIVE_INTERVAL = 30 s`, `MAX_LOGGED_TEXT_BYTES = 256`, and `WS_MAX_MESSAGE_SIZE = 16 MiB + 32` — the same 16 MiB frame budget as the TCP transport plus the envelope overhead (16-byte IV and up to one AES block of padding). `websocket_config()` returns the tungstenite `WebSocketConfig` with `max_message_size` and `max_frame_size` both set to `WS_MAX_MESSAGE_SIZE`; it is passed on **all three** opening paths (the direct `TungsteniteWebSocketFactory` connect, the proxy variant `client_async_tls_with_config`, and `ReqwestWebSocketFactory`'s `WebSocketStream::from_raw_socket`), so every socket implementation is bounded, not just the context's own reassembly.
+- Constants: `WEBSOCKET_PATH = "/cmsocket/"`, `WEBSOCKET_SCHEME = "wss"`, `KEEP_ALIVE_INTERVAL = 30 s`, `MAX_LOGGED_TEXT_BYTES = 256`, and `WS_MAX_MESSAGE_SIZE = 16 MiB + 32` (`pub`, with a doc comment) — the same 16 MiB frame budget as the TCP transport plus the envelope overhead (16-byte IV and up to one AES block of padding); a custom `WebSocketFactory`/`WebSocketSocket` should pass it as `max_message_size` and `max_frame_size`. `websocket_config()` returns the tungstenite `WebSocketConfig` with `max_message_size` and `max_frame_size` both set to `WS_MAX_MESSAGE_SIZE`; it is passed on **all three** opening paths (the direct `TungsteniteWebSocketFactory` connect, the proxy variant `client_async_tls_with_config`, and `ReqwestWebSocketFactory`'s `WebSocketStream::from_raw_socket`), so every socket implementation is bounded, not just the context's own reassembly.
 - `enum WebSocketMessageType { Text, Binary, Close }` and `struct WebSocketReceive { data: Bytes, end_of_message: bool, message_type: WebSocketMessageType }`.
-- `trait WebSocketSocket` — the socket seam: `async send_binary(&self, data: Bytes) -> Result<(), SteamError>`, `async receive(&self) -> Result<WebSocketReceive, SteamError>`, `async close(&self) -> Result<(), SteamError>`, `fn is_open(&self) -> bool`.
+- `trait WebSocketSocket` — the socket seam: `async send_binary(&self, data: Bytes) -> Result<(), SteamError>`, `async receive(&self) -> Result<WebSocketReceive, SteamError>`, `async close(&self) -> Result<(), SteamError>`, `fn is_open(&self) -> bool`. The `receive` contract documents that an implementation returns either a whole message with `end_of_message = true` or chunks whose running total honours `WS_MAX_MESSAGE_SIZE`; `WebSocketContext` disconnects when a chunk or the reassembled total exceeds it.
 - `trait WebSocketFactory` — the connector seam: `async connect(&self, uri: &str, timeout: Duration) -> Result<Arc<dyn WebSocketSocket>, SteamError>`.
 - `struct WebSocketContext { end_point: SocketAddr, uri: String, events: ConnectionEventSenders, cancel: CancellationToken, disconnect_notified: AtomicBool }`. `new(end_point, events)` derives the URI from the endpoint; `new_with_uri(end_point, uri, events)` takes it explicitly. `end_point()`, `uri()`, `is_cancelled()`, `cancel()`, `async fn notify_disconnected(&self, user_initiated: bool)` (exactly-once, guarded by `disconnect_notified.swap`, awaits `emit_disconnected`), and `start(socket)` which spawns the run loop.
-- `run_loop` first checks the cancellation token: a context cancelled before its task starts returns without raising `Connected`. Otherwise it awaits `emit_connected()`, then loops: it `select!`s (with `biased` ordering) on the cancellation token and on `socket.receive()`. A `Binary` chunk larger than `WS_MAX_MESSAGE_SIZE` disconnects. Otherwise the socket's `data` buffer is released (`drop(data)`) before the message is reassembled, and the continuation chunks are read with their own cancellation-aware `select!` (`biased`, cancel wins) so a cancel mid-reassembly stops before the next chunk; each continuation that would push the accumulated `message` past `WS_MAX_MESSAGE_SIZE` disconnects, and cancellation is checked at the top of each loop iteration. The completed message is emitted as one `NetMsgReceived` event with `emit_net_msg_received(...).await`; a `Text` chunk, or any non-binary chunk in the middle of a message, awaits `notify_disconnected(false)` and returns; a `Close` does the same. A text frame's debug log line reports its full byte length and only the first `MAX_LOGGED_TEXT_BYTES` bytes of the payload. On exit the socket is closed and `notify_disconnected(false).await` is called.
+- `run_loop` first checks the cancellation token: a context cancelled before its task starts returns without raising `Connected`. Otherwise it awaits `emit_connected()`, then loops: it `select!`s (with `biased` ordering) on the cancellation token and on `socket.receive()`. A `Binary` chunk larger than `WS_MAX_MESSAGE_SIZE` disconnects. Otherwise the socket's `data` buffer is released (`drop(data)`) before the message is reassembled, and the continuation chunks are read with their own cancellation-aware `select!` (`biased`, cancel wins) so a cancel mid-reassembly stops before the next chunk; each continuation that would push the accumulated `message` past `WS_MAX_MESSAGE_SIZE` disconnects, more than `MAX_WEBSOCKET_REASSEMBLY_CHUNKS` (4096) continuation chunks disconnects (`notify_disconnected(false)`), and cancellation is checked at the top of each loop iteration. The completed message is emitted as one `NetMsgReceived` event with `emit_net_msg_received(...).await`; a `Text` chunk, or any non-binary chunk in the middle of a message, awaits `notify_disconnected(false)` and returns; a `Close` does the same. A text frame's debug log line reports its full byte length and only the first `MAX_LOGGED_TEXT_BYTES` bytes of the payload. On exit the socket is closed and `notify_disconnected(false).await` is called.
 - `construct_uri(end_point)` builds `wss://{host}:{port}/cmsocket/`, bracketing IPv6 literals. `construct_uri_for_host(host, port) -> Result<String, SteamError>` is the same builder for a host *name* — the path the C# takes for a `DnsEndPoint` — and validates the host with `is_valid_host` first, returning `InvalidArgument` for a host that could be re-interpreted by the URL parser.
 - `struct TungsteniteWebSocketSocket` wraps a `tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>`, split into a `Sink<Message>` and a `Stream<Item = Result<Message, WebSocketError>>` and each stored in its own `tokio::sync::Mutex<Option<..>>` (an `Option` so that `close` can take and drop them). `receive` pulls the next `Message` and maps `Binary` / `Text` / `Close` onto `WebSocketReceive`, carrying the whole frame as `Bytes`; a `None` from the stream is `SteamError::Connection("websocket stream ended")`.
 - `struct TungsteniteWebSocketFactory` implements `WebSocketFactory` with `connect_async_with_config(request, Some(websocket_config()), false)` (and `client_async_tls_with_config(request, stream, Some(websocket_config()), None)` through the proxy) wrapped in `tokio::time::timeout`; a handshake failure is `SteamError::Connection`, a timeout is `SteamError::Timeout`. `ReqwestWebSocketFactory` is the configured-client variant: it sends the HTTP/1.1 upgrade through a `reqwest::Client`, validates `Sec-WebSocket-Accept`, and wraps the upgraded stream with `WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(websocket_config()))`.
@@ -4246,7 +4248,7 @@ offset  size  field
 - **The `CMWebSocket` HTTP client purpose reaches this transport.** The C# drives a `ClientWebSocket` through an `HttpMessageInvoker`, so the user HTTP client - proxy, TLS, headers - applies to the CM websocket. The Rust port matches that with `ReqwestWebSocketFactory`: `default_connection_factory` calls `HttpClientFactory(HttpClientPurpose::CMWebSocket)` and performs the upgrade through that client. `TungsteniteWebSocketFactory` remains for callers that do not have a configured client.
 - **The URI needs the host name, which `SocketAddr` does not carry.** The C# builds the URI from the `EndPoint`, and a `DnsEndPoint` keeps the host name — which is also the TLS server name. Because `IConnection::connect` is frozen to a `SocketAddr`, the host name has to be supplied out of band: `WebSocketConnection::new_tungstenite_for_host(host)` stores it and `construct_uri_for_host` uses it after validating it. Without it the URI would contain the resolved IP address and the TLS handshake would fail certificate validation.
 - **The tungstenite implementation carries whole frames, with no truncation.** `TungsteniteWebSocketSocket::receive` returns the full `Message::Binary` payload as `Bytes` and reports `end_of_message: true`; `tungstenite` has already reassembled any fragments. This matches the current C# pooled-buffer receive (28a2ad8f0) without a fixed 1024-byte limit.
-- **Inbound binary messages are bounded at `WS_MAX_MESSAGE_SIZE` (16 MiB + 32).** The same budget is enforced twice: tungstenite refuses an oversized message or frame at the protocol layer through `websocket_config()`, and the context's run loop refuses a single chunk larger than the budget and, for a `WebSocketSocket` that reports chunk boundaries, any reassembly that would exceed it. An oversized message disconnects with `notify_disconnected(false)` rather than being buffered. The limit mirrors the TCP transport's 16 MiB frame cap with room for the channel-encryption envelope.
+- **Inbound binary messages are bounded at `WS_MAX_MESSAGE_SIZE` (16 MiB + 32).** The same budget is enforced twice: tungstenite refuses an oversized message or frame at the protocol layer through `websocket_config()`, and the context's run loop refuses a single chunk larger than the budget and, for a `WebSocketSocket` that reports chunk boundaries, any reassembly that would exceed it. An oversized message disconnects with `notify_disconnected(false)` rather than being buffered. The limit mirrors the TCP transport's 16 MiB frame cap with room for the channel-encryption envelope. A message that needs more than `MAX_WEBSOCKET_REASSEMBLY_CHUNKS` (4096) continuation chunks also disconnects, so a custom socket cannot keep the loop busy with empty chunks without crossing the byte budget. `WS_MAX_MESSAGE_SIZE` is `pub` since report 2, and `web_socket_connection.rs` tests cover a multi-chunk message crossing the budget, exact-budget reassembly and the continuation-chunk cap; runtime behaviour for complete messages is unchanged.
 - **Cancellation is honoured during reassembly, not only between messages.** The first chunk comes from the outer `biased` `select!`; every continuation chunk has its own `biased` `select!` on the cancellation token and `socket.receive()`, so a `disconnect` cannot leave the read loop parked in `receive()` for a second chunk, and no partial message is ever emitted.
 - **Text-message logging is truncated.** The debug line for a `Text` frame logs the full byte length but only the first `MAX_LOGGED_TEXT_BYTES` (256) bytes of the payload, so a hostile peer cannot flood the log with a multi-megabyte text frame.
 - **The `WebSocketSocket`/`WebSocketFactory` traits are the seam that keeps the websocket library out of the core.** The module doc still describes the trait as letting "the crate compile without a websocket dependency", but `tokio-tungstenite` is in fact a hard dependency of this file; the traits remain useful as a substitution point for a different backend.
@@ -4256,7 +4258,7 @@ offset  size  field
 - **The cancellation token is checked with `biased` ordering**, so a pending `cancel()` wins over a pending `receive`, which is what makes `disconnect` prompt.
 - **`TungsteniteWebSocketSocket` sends `Message::Binary(data.to_vec().into())`**, which copies the `Bytes` into a `Vec`. The C# sends the `Memory<byte>` without a copy.
 
-#### `crates/steamkit/src/networking/steam3/web_socket_connection.rs` — 681 lines
+#### `crates/steamkit/src/networking/steam3/web_socket_connection.rs` — 786 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Networking/Steam3/WebSocketConnection.cs`
 **Purpose:** The Steam CM websocket transport: the connection lifecycle (connect, disconnect, send) plus the event plumbing, with the socket itself behind the `WebSocketFactory` seam.
 **How it works:**
@@ -4302,7 +4304,7 @@ Three properties hold across the whole directory and are worth stating once:
 **How it works:** `pub mod async_job_failed_exception; pub mod async_job_manager; pub mod callback_mgr; pub mod callbacks; pub mod configuration; pub mod steam_client;`
 **Notes and gotchas:** The C# puts `CallbackMgr` and `Configuration` in sub-namespaces (`SteamKit2` still, but in separate folders), and the Rust port mirrors the folder layout with nested modules. The public types are re-exported at the crate root (`steamkit::SteamClient`), so most consumers never name these module paths.
 
-#### `crates/steamkit/src/steam/steam_client/steam_client.rs` — 1080 lines
+#### `crates/steamkit/src/steam/steam_client/steam_client.rs` — 1189 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/SteamClient/SteamClient.cs` (a `partial class SteamClient : CMClient`)
 **Purpose:** The public entry point of the library: it owns the connection (through a `CMClient`), the registry of client-message handlers, the callback queue, the job manager and the callback manager, and it exposes the frozen handler-facing API.
 **How it works:**
@@ -4325,8 +4327,8 @@ Three properties hold across the whole directory and are worth stating once:
 - `get_next_job_id()` builds the job id: `sequence = current_job_id.fetch_add(1) & 0xF_FFFF`, `value = (process_start_time as u64) << 20 | sequence`. `capture_process_start_time()` stores `(unix_seconds - 1_104_537_600) & 0x3FFF_FFFF`, where `unix_seconds` is the OS process start time read once per process through PowerShell (`Get-Process -Id <pid>`), falling back to the first-use time.
 - `start_job::<T>(job_id)` registers the job with the job manager and fails it immediately when the client is not connected.
 - `connect(cm_server: Option<ServerRecord>)` is synchronous and fire-and-forget: it rejects an already-connected client (`is_connected()`) and then a connect already in progress (`reserve_connect()`), both with `SteamError::InvalidArgument("a connection is already in progress")`; with no current Tokio runtime it drops the reservation and returns `Err(SteamError::Connection("connect needs a Tokio runtime"))`; otherwise it spawns `connect_reserved(reservation, cm_server)` on the current runtime and returns `Ok(())`. The spawned task **only logs** `Failed to connect: {error}`: `CMClient` announces every failed connect exactly once (through `announce_failed_connect`), including `SteamError::Cancelled`, so the wrapper itself never posts `on_client_disconnected` and there is no double `DisconnectedCallback`. `disconnect()` delegates to the `CMClient`.
-- `on_client_msg_received(packet)` handles `EMsg::JobHeartbeat` and `EMsg::DestJobFailed` before the handlers, then iterates a snapshot. A handler that returns an error is logged (`Unhandled exception from handler: {error}`) and the function returns `false`; `CMClient::dispatch_client_msg` then performs the **generation-scoped** disconnect itself (after its pending-logoff check), so a superseded dispatch loop's handler error leaves a newer session intact. A pending `take_disconnect_request()` likewise just returns `false`.
-- `on_client_connected()` enables the job timeouts and posts a `ConnectedCallback`. `on_client_disconnected(user_initiated)` posts a `DisconnectedCallback`, cancels all pending jobs, disables the job timeouts, and calls `clear_handler_caches()` (which clears the `SteamMatchmaking` lobby cache, the `SteamAuthTicket` game connect tokens, and the `SteamFriends` cached local user via `clear_local_user()`).
+- `on_client_msg_received(packet)` handles `EMsg::JobHeartbeat` and `EMsg::DestJobFailed` before the handlers, then iterates a snapshot. `handle_dest_job_failed` fails only a pending target job: `target_job_id` must be valid and tracked; the source id is not a gate (upstream SteamKit2 fails the target regardless), and an unusual source (`JobID::INVALID`, `0` or the target are the expected values) is logged at debug while the target job still fails. A handler that returns an error is logged (`Unhandled exception from handler: {error}`) and the function returns `false`; `CMClient::dispatch_client_msg` then performs the **generation-scoped** disconnect itself (after its pending-logoff check), so a superseded dispatch loop's handler error leaves a newer session intact. A pending `take_disconnect_request()` likewise just returns `false`.
+- `on_client_connected()` enables the job timeouts and posts a `ConnectedCallback`. `on_client_disconnected(user_initiated)` posts a `DisconnectedCallback`, cancels all pending jobs, disables the job timeouts, and calls `clear_handler_caches()` (which clears the `SteamMatchmaking` lobby cache and `joined_lobbies`, the `SteamGameServer` auth state, the `SteamAuthTicket` game connect tokens and pending ticket-auth expectations, and the `SteamFriends` cached local user and `joined_chats`).
 - `add_default_handlers` installs the fifteen handlers the library ships with, in the C# order: `SteamFriends`, `SteamUser`, `SteamApps`, `SteamGameCoordinator`, `SteamGameServer`, `SteamUserStats`, `SteamMasterServer`, `SteamCloud`, `SteamWorkshop`, `SteamUnifiedMessages`, `SteamScreenshots`, `SteamMatchmaking`, `SteamNetworking`, `SteamContent`, `SteamAuthTicket`. `SteamFriends` must come before `SteamUser` because of the `AccountInfoCallback` dependency.
 
 **Notes and gotchas:**
@@ -4345,7 +4347,7 @@ Three properties hold across the whole directory and are worth stating once:
 - **The disconnect-request flag is legacy.** `SteamClient::on_client_msg_received` still checks `self.cm.take_disconnect_request()` and returns `false` when it is set, which now takes the same generation-scoped path as a handler error. Nothing in the crate calls `request_disconnect()` any more (`post_callback` used to, on a callback-type mismatch); the method's doc says it is kept for API compatibility and that a pending request is taken and acted on by the dispatcher the next time a packet is received — a consumer that calls it explicitly drops the session of the packet in flight.
 - **`SteamClient::connect` only logs; `CMClient` owns the disconnect announcements.** The spawned task calls `connect_reserved(reservation, cm_server)` and on `Err` only writes `Failed to connect: {error}` to the debug log. `CMClient::connect_reserved` announces every failed connect **exactly once** — each of its error returns after the generation was created calls `announce_failed_connect(generation)`, which claims and registers the teardown under `connection.write()` and only awaits `on_client_disconnected(false)` if the claim was won; `SteamError::Cancelled` needs no special case in the wrapper because the concurrent disconnect (or `announce_failed_connect`) already announced that generation. This also removes the earlier double-post where a failed connect was announced both by `CMClient` and by the wrapper task.
 
-#### `crates/steamkit/src/steam/steam_client/async_job_manager.rs` — 834 lines
+#### `crates/steamkit/src/steam/steam_client/async_job_manager.rs` — 980 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/SteamClient/AsyncJobManager.cs` (together with the `AsyncJob`, `AsyncJob<T>` and `AsyncJobMultiple<T>` classes that live in `SteamKit2/Types/JobID.cs`)
 **Purpose:** The registry of in-flight requests. It registers a job before the request is sent, completes it when the matching response arrives, keeps it alive on heartbeats, fails it on a remote failure, and cancels it on disconnect or timeout.
 **How it works:**
@@ -4355,12 +4357,12 @@ Three properties hold across the whole directory and are worth stating once:
 - `struct JobEntry { type_id: TypeId, clone_callback: fn(&dyn CallbackMsg) -> Option<Box<dyn CallbackMsg>>, completer: Completer, timeout: Mutex<Duration>, started: Instant, finish_condition: Mutex<Option<Arc<dyn Fn(&dyn CallbackMsg) -> bool + Send + Sync>>>, results: Mutex<Vec<Box<dyn CallbackMsg>>>, extensions: AtomicU32 }`.
 - `enum Completer { Single(Mutex<Option<oneshot::Sender<Result<Box<dyn CallbackMsg>, SteamError>>>>), Multiple(Mutex<Option<MultiCompleter>>) }` — the single-result and multi-result completion channels. `MultiCompleter` is `Box<dyn FnOnce(MultiOutcome) + Send + Sync>` and `MultiOutcome` is either `Results { results, complete, failed }` or `Error(SteamError)`. The `Option` inside the `Mutex` is taken on completion, so a second completion attempt is a no-op.
 - `start_job::<T>(job_id) -> AsyncJob<T>` builds the `AsyncJob`, takes its `oneshot::Sender` out, and registers a `JobEntry` with the expected `TypeId` and a `clone_callback` specialised to `T`.
-- `start_job_multiple::<T>(job_id, finish_condition) -> AsyncJobMultiple<T>` shares **one** `Arc<Mutex<Box<dyn FnMut(&T) -> bool>>>` between the manager-side predicate (which downcasts the erased callback) and the job-side predicate, so both observe the same state.
+- `start_job_multiple::<T>(job_id, finish_condition) -> AsyncJobMultiple<T>` shares **one** `Arc<Mutex<Box<dyn FnMut(&T) -> bool>>>` between the manager-side predicate and the job-side predicate, so both observe the same state. The crate-internal `start_job_multiple_with_action` is the same but the predicate returns `MultiResultAction { Continue, Complete, Fail(SteamError) }`; the public wrapper maps `true` to `Complete` and `false` to `Continue`.
 - `is_job_pending(job_id) -> bool` reports whether the job is still tracked; `SteamUnifiedMessages` uses it to drop unsolicited responses.
 - `try_complete_job(job_id, callback) -> bool` **always returns `false`**; the return type is kept for API compatibility and callers must not read a disconnect request into it.
   - unknown job: returns `false` (a silent no-op).
   - single-result job: a `TypeId` mismatch logs at debug level, fails **only** that job with `SteamError::Malformed("callback type … does not match the expected type of job …")`, removes it, and returns `false`; otherwise the callback is cloned into the `oneshot` and the job is removed.
-  - multi-result job: a `TypeId` mismatch logs and is ignored — the callback is neither retained nor allowed to extend the deadline. A matching callback evaluates the finish condition, and the cloned callback is accumulated: if the job already holds `MAX_RESULTS_PER_JOB` results, the job is removed and failed with `SteamError::Malformed("job {id} exceeded 16384 results")`; when the condition is met the job completes with the results, otherwise it heartbeats.
+  - multi-result job: a `TypeId` mismatch logs and is ignored — the callback is neither retained nor allowed to extend the deadline. A matching callback evaluates the action: `Fail(error)` fails and removes the job with that error and returns `false` **without cloning the callback or adding it to the job's results**; `Continue`/`Complete` clone and accumulate it (failing `Malformed` past `MAX_RESULTS_PER_JOB`, completing on `Complete`, otherwise heartbeating).
 - `heartbeat_job(job_id)` extends the job's timeout by `JOB_HEARTBEAT_EXTENSION` (10 s), but only while the job's `extensions` count is below `MAX_HEARTBEAT_EXTENSIONS_PER_JOB` (10): after ten extensions the call is a no-op, so a heartbeat storm cannot keep a job (and its results) alive forever.
 - `fail_job(job_id)` removes the job; with no accumulated results it fails the job with `SteamError::JobFailed`, with results it completes the multi-job with `complete = false, failed = true`.
 - `cancel_pending_jobs()` clears the map and fails every job: `SteamError::Cancelled` for a job with no results, a `ResultSet { complete: false, failed: false }` for one with results.
@@ -4376,6 +4378,7 @@ Three properties hold across the whole directory and are worth stating once:
 - **The callback is cloned, not shared.** The C# hands the *same* `CallbackMsg` instance to the job and to the callback queue (`callbackQueue.Post(msg); jobManager.TryCompleteJob(msg.JobID, msg);`). A Rust `Box<dyn CallbackMsg>` cannot be owned twice, so the manager clones the concrete callback via the `clone_callback` function pointer, which is only possible because `T: CallbackMsg + Clone` is a bound on `start_job`. The clone is made only when the callback's type matches the job's expected type.
 - **A type mismatch fails only its job; it does not disconnect.** The C# cast throws `InvalidCastException`, which bubbles through `PostCallback` and disconnects the client. The Rust `try_complete_job` fails a single-result job with `SteamError::Malformed`, removes it, logs at debug level and returns `false`; a wrong-type callback for a multi-result job is ignored outright; `SteamClient::post_callback` ignores the return value and no longer sets a disconnect request. A hostile CM therefore cannot cancel every in-flight request with one mis-typed reply. (The `request_disconnect()` flag on `CMClient` still exists; `SteamClient::on_client_msg_received` checks `take_disconnect_request()` and returns `false`, which makes `CMClient` drop only that generation's session — but nothing in the crate sets the flag.)
 - **Multi-result jobs are capped at `MAX_RESULTS_PER_JOB` and heartbeats are budgeted.** A multi-result job that receives more than 16 384 results fails with `SteamError::Malformed` rather than growing without bound, and `JobEntry::heartbeat` uses a compare-exchange on `extensions` to extend the deadline at most `MAX_HEARTBEAT_EXTENSIONS_PER_JOB` times. Both caps are Rust-only hardening; the C# has neither.
+- **Multi-result jobs can reject the offending callback.** `MultiResultAction::Fail` lets a budgeted collector such as PICS fail its job without cloning the callback that crossed the budget into the result set; `try_complete_job` returns `false` after failing the job. `start_job_multiple` remains the public boolean wrapper.
 - **A timeout is `SteamError::Timeout`, not a cancellation.** The C# maps both a timeout and a cancel to `TaskCompletionSource.TrySetCanceled()` (`SetFailed(dueToRemoteFailure: false)`), so a timed-out C# job surfaces as a *cancellation*. The Rust port distinguishes them: `cancel_pending_jobs` yields `SteamError::Cancelled` and `cancel_timed_out_jobs` yields `SteamError::Timeout(duration)`. Code that matched on cancellation in C# must match on `Timeout` here.
 - **A remote failure is `SteamError::JobFailed`,** the counterpart of the C# `AsyncJobFailedException` (which the C# raises through `TrySetException`). `SteamError::JobFailed` is a unit variant — it carries no message, unlike the C# exception.
 - **The timeout sweep needs a tokio runtime.** `start_timeout_task` bails out silently if `tokio::runtime::Handle::try_current()` fails. A client created outside a runtime therefore never times jobs out — the jobs simply live until they are completed or the client disconnects. The C#'s `ScheduledFunction` works without an explicit runtime.
@@ -4510,7 +4513,7 @@ Three properties hold across the whole directory and are worth stating once:
 - **The builder is the only mutable step.** Once a `SteamConfiguration` exists it is immutable: the state is behind an `Arc` and every accessor is a getter. The C# documents the same rule ("This object should not be mutated after it is passed to one or more clients").
 - **`with_protocol_types` takes the mask as a whole.** There is no per-protocol setter, so enabling UDP means passing `ProtocolTypes::ALL` (or a hand-built mask) — the same as the C#.
 
-#### `crates/steamkit/src/steam/steam_client/configuration/steam_configuration.rs` — 183 lines
+#### `crates/steamkit/src/steam/steam_client/configuration/steam_configuration.rs` — 193 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/SteamClient/Configuration/SteamConfiguration.cs`
 **Purpose:** The immutable configuration object a client is built from, together with the HTTP-client factory seam and the `HttpClientPurpose` enum.
 **How it works:**
@@ -4518,7 +4521,7 @@ Three properties hold across the whole directory and are worth stating once:
 - `pub enum HttpClientPurpose { CMWebSocket, WebAPI, CDN }` — the three purposes the C# lists in the same enum (`CMWebSocket`, `WebAPI`, `CDN`).
 - `pub type HttpClientFactory = Arc<dyn Fn(HttpClientPurpose) -> reqwest::Client + Send + Sync>` — the counterpart of the C# `delegate HttpClient HttpClientFactory(HttpClientPurpose purpose)`.
 - `default_web_api_base_address() -> reqwest::Url` returns `https://api.steampowered.com/`, the counterpart of `SteamKit2.WebAPI.WebAPI.DefaultBaseAddress`.
-- `default_http_client_factory() -> HttpClientFactory` returns a closure that builds a `reqwest::Client` with the user agent `SteamKit/4.0.0` (the C# `SteamKit/{Version}` for the pinned 4.0.0-Beta.1); for `HttpClientPurpose::CDN` it also sets `.redirect(cdn_redirect_policy())` (same-origin, at most `MAX_CDN_REDIRECTS = 4` hops) and `.referer(false)`, so the CDN auth token in the URL query is never echoed or carried off-origin.
+- `default_http_client_factory() -> HttpClientFactory` returns a closure that builds a `reqwest::Client` with the user agent `SteamKit/4.0.0` (the C# `SteamKit/{Version}` for the pinned 4.0.0-Beta.1); for `HttpClientPurpose::WebAPI` it sets `.redirect(reqwest::redirect::Policy::none())` and `.referer(false)` (the API key is in the URL query, so no redirect or Referer may carry it away), for `HttpClientPurpose::CDN` it sets `.redirect(cdn_redirect_policy())` (same-origin, at most `MAX_CDN_REDIRECTS = 4` hops) and `.referer(false)`, and `HttpClientPurpose::CMWebSocket` keeps the defaults. The purpose match is exhaustive (`WebAPI`, `CDN`, `CMWebSocket`; no wildcard `_ =>` arm), a caller-supplied factory or `reqwest::Client` passed to `AsyncInterface::new` / `Interface::new` must apply the same Web API protections itself, and a builder failure panics with `expect("failed to build the Steam HTTP client")` rather than falling back to a reqwest-default client that would drop the per-purpose protections.
 - `pub struct SteamConfiguration { state: Arc<SteamConfigurationState>, server_list: Arc<SmartCMServerList> }`.
 - Constructors: `create(configurator)` takes a `FnOnce(&mut SteamConfigurationBuilder)` and runs it against a fresh builder; `create_default()` builds the default configuration; `from_state(state)` turns a filled-in state into a configuration.
 - The accessors: `state()`, `allow_directory_fetch()`, `cell_id()`, `connection_timeout()`, `default_persona_state_flags()`, `default_persona_state_flags_mask()`, `http_client_factory()`, `machine_info_provider()`, `protocol_types()`, `server_list_provider()`, `universe()`, `web_api_base_address()`, `web_api_key()`, `server_list()`.
@@ -4658,7 +4661,7 @@ a live connection.
    * `EMsg::JobHeartbeat` → `job_manager.heartbeat_job(packet.target_job_id())` — extends that
      job's deadline by `JOB_HEARTBEAT_EXTENSION` (10 s), while the job's extension budget
      (`MAX_HEARTBEAT_EXTENSIONS_PER_JOB = 10`) lasts.
-   * `EMsg::DestJobFailed` → `job_manager.fail_job(packet.target_job_id())`.
+   * `EMsg::DestJobFailed` → `handle_dest_job_failed(packet)`: fails `packet.target_job_id()` only when it is valid and pending; an unusual `packet.source_job_id()` (`JobID::INVALID`, `0` and the target are the expected values) is debug-logged, but the pending target still fails.
 2. **Snapshot the handler list.** `Vec<Arc<dyn ClientMsgHandler>>` is cloned out of the
    `RwLock`, so a handler may add or remove handlers while it runs without deadlocking.
 3. **Call each handler in turn**, `handler.handle_msg(self, packet).await`.
@@ -4812,7 +4815,7 @@ mechanism with the names changed.
 **target job id** of the response. `AsyncJobManager.TryCompleteJob` looks the in-flight job up
 by that id, type-checks the callback against the job's expected type, and completes the
 `TaskCompletionSource`. `EMsg.JobHeartbeat` extends the job's deadline; `EMsg.DestJobFailed`
-fails it.
+fails it only when the target job is pending (an unusual source id is logged, not rejected).
 
 **Rust.** The same shape:
 
@@ -4832,14 +4835,16 @@ fails it.
   `SteamError::Malformed("callback type … does not match the expected type of job …")` and
   removed; the session stays up. Otherwise the callback is cloned and pushed through the job's
   `oneshot`.
-* **A multi-result job** (started with `start_job_multiple`): a callback of another type is
-  ignored (neither retained nor allowed to extend the deadline). A matching callback is appended
-  to the result set — up to `MAX_RESULTS_PER_JOB = 16_384`, past which the job is removed and
-  failed with `SteamError::Malformed("job … exceeded 16384 results")`; if the finish condition is
-  satisfied the job completes with the accumulated `ResultSet<T>`, otherwise the job is
-  **heartbeated** — its deadline is extended, at most `MAX_HEARTBEAT_EXTENSIONS_PER_JOB = 10`
-  times — and waits for more. This is how `PICSGetProductInfo` accumulates several responses into
-  one result.
+* **A multi-result job** (started with `start_job_multiple` or the crate-internal
+  `start_job_multiple_with_action`): a callback of another type is ignored (neither retained nor
+  allowed to extend the deadline). A matching callback evaluates its action: `Fail(error)` fails
+  and removes the job without cloning the callback or adding it to the results; otherwise it is
+  appended to the result set — up to `MAX_RESULTS_PER_JOB = 16_384`, past which the job is
+  removed and failed with `SteamError::Malformed("job … exceeded 16384 results")`; if the action
+  is `Complete` (a `true` finish predicate) the job completes with the accumulated `ResultSet<T>`,
+  otherwise the job is **heartbeated** — its deadline is extended, at most
+  `MAX_HEARTBEAT_EXTENSIONS_PER_JOB = 10` times — and waits for more. This is how
+  `PICSGetProductInfo` accumulates several responses into one result.
 
 Timeouts and cancellation:
 
@@ -4932,7 +4937,7 @@ trait shape is frozen by the porting contract §12.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_apps/callbacks.rs` — 2281 lines
+#### `crates/steamkit/src/steam/handlers/steam_apps/callbacks.rs` — 2891 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamApps/Callbacks.cs`
 **Purpose:** The callback family of the apps/packages handler. It covers everything Steam
 reports about a user's licences and about PICS (the package/app metadata service): the
@@ -4959,17 +4964,21 @@ fn` accessors, and an `impl CallbackMsg` block. The five that matter most:
   `http://{host}/appinfo/{id}/sha/{hex}.txt.gz`.
   The callback also carries a private `retained_bytes: usize` (exposed crate-internally as
   `retained_bytes()`), an **input-proportional estimate** of the decoded product data it
-  retains — not exact allocator accounting. `from_packet` charges only the entries it actually
-  keeps: each retained app/package contributes `PICSProductInfo::retained_bytes()`, and the two
-  unknown-id lists contribute `4 × unknown ids`; `PICSProductInfo::retained_bytes()` is
-  `size_of::<PICSProductInfo>()` + `PICS_PRODUCT_ENTRY_OVERHEAD` (64 bytes of
-  `BTreeMap`/allocator slack) + the `sha_hash` and `http_host` lengths +
-  `key_value_retained_bytes(&key_values)`, which walks the decoded tree and charges each node's
-  name and value string lengths plus `size_of::<KeyValue>()` per child slot, saturating so it
-  cannot overflow (the recursion is bounded by the KeyValue maximum depth of 256). Counting
-  decoded nodes rather than the wire buffer keeps many tiny entries from undercounting what
-  they retain; a single maximum-size 16 MiB frame is still bounded by the frame cap and the
-  KeyValue depth cap.
+  retains — not exact allocator accounting. `from_packet` calls
+  `from_packet_with_budget(packet, MAX_PICS_BYTES_PER_REQUEST)`; the handler instead passes the
+  in-flight request's remaining budget. Decoding starts with a fixed charge of
+  `size_of::<PICSProductInfoCallback>()` plus the full capacity of the two unknown-id lists
+  (`4 × capacity`), so a response with only unknown ids is not nearly free. Each package/app is
+  charged `PICSProductInfo::retained_bytes()` (its inline size, `PICS_PRODUCT_ENTRY_OVERHEAD`,
+  `sha_hash` and `http_host`, and the recursive `key_value_retained_bytes` over its decoded
+  tree); before handing a buffer to the decoder, `pics_key_value_wire_fits` requires
+  `wire_len <= remaining / PICS_KEY_VALUE_WIRE_GUARD` (40) unless the buffer is empty, and after
+  decoding the entry must still fit in `remaining`. An entry that cannot fit is skipped,
+  `truncated` is set, and the remaining entries are not decoded; list caps set the same flag.
+  `retained_bytes` is recomputed from the fixed charge plus the kept products and the
+  unknown-id capacities. Counting decoded nodes rather than the wire buffer keeps many tiny
+  entries from undercounting what they retain, while the 40× wire guard stops a small buffer
+  from triggering an over-budget decode.
 * **`PICSChangesCallback`** — the change-number bookkeeping: `last_change_number`,
   `current_change_number`, the three `requires_full_*_update` flags and
   `BTreeMap<u32, PICSChangeData>` for the app and package changes. `PICSChangeData` is the
@@ -5001,11 +5010,11 @@ consumes it as it goes, while the Rust binary `KeyValue` reader buffers 4 KiB at
 would move the payload position far past the entry actually parsed, corrupting every entry
 after the first.
 
-**Bounds.** Every constructor copies at most a fixed amount of peer-supplied data. The PICS lists (`package_access_tokens`, `app_access_tokens`, `package_denied_tokens`, `app_denied_tokens`, `package_changes`, `app_changes`, `packages`, `apps`, `unknown_packageids`, `unknown_appids`) are truncated to `MAX_PICS_ENTRIES_PER_RESPONSE` = 16 384 — the PICS product budget, equal to the job manager's `MAX_RESULTS_PER_JOB` — and `PICSTokensCallback`, `PICSChangesCallback` and `PICSProductInfoCallback` expose `is_truncated()` so the apps handler can fail the request instead of silently using a partial set. `LicenseListCallback` keeps at most `MAX_LICENSE_LIST_ENTRIES` (4096) licences and bounds `purchase_country_code` to `MAX_COUNTRY_CODE_LEN` (32) chars; `FreeLicenseCallback` keeps at most `MAX_FREE_LICENSE_ENTRIES` (1024) granted apps and packages; `GameConnectTokensCallback` keeps the newest `MAX_GAME_CONNECT_TOKENS` (64) tokens that are at most `MAX_GAME_CONNECT_TOKEN_LEN` (1024) bytes, dropping oversized ones; `DepotKeyCallback` copies at most `MAX_DEPOT_KEY_LEN` (32) key bytes; `AppOwnershipTicketCallback` at most `MAX_APP_OWNERSHIP_TICKET_LEN` (1024) ticket bytes; PICS SHA hashes at most `MAX_PICS_SHA_LEN` (64) bytes and `PICSProductInfo::http_host` is dropped when longer than `MAX_HTTP_HOST_LEN` (256). The truncation helpers are `copy_bounded` and `pics_list_truncated`. `PICSChangesCallback` and `PICSTokensCallback` are otherwise unchanged: their entries are fixed-size (`PICSChangeData` triples, `u64` tokens, `u32` ids), so the 16 384-entry list cap bounds them by itself; only `PICSProductInfoCallback` retains variable-size decoded trees and therefore records `retained_bytes()`. This is Rust-only hardening — the C# copies the protobuf fields verbatim.
+**Bounds.** Every constructor copies at most a fixed amount of peer-supplied data. The PICS lists (`package_access_tokens`, `app_access_tokens`, `package_denied_tokens`, `app_denied_tokens`, `package_changes`, `app_changes`, `packages`, `apps`, `unknown_packageids`, `unknown_appids`) are truncated to `MAX_PICS_ENTRIES_PER_RESPONSE` = 16 384 — the PICS product budget, equal to the job manager's `MAX_RESULTS_PER_JOB` — and `PICSTokensCallback`, `PICSChangesCallback` and `PICSProductInfoCallback` expose `is_truncated()` so the apps handler can fail the request instead of silently using a partial set. `LicenseListCallback` keeps at most `MAX_LICENSE_LIST_ENTRIES` (4096) licences and bounds `purchase_country_code` to `MAX_COUNTRY_CODE_LEN` (32) chars; `FreeLicenseCallback` keeps at most `MAX_FREE_LICENSE_ENTRIES` (1024) granted apps and packages; `GameConnectTokensCallback` keeps the newest `MAX_GAME_CONNECT_TOKENS` (64) tokens that are at most `MAX_GAME_CONNECT_TOKEN_LEN` (1024) bytes, dropping oversized ones; `DepotKeyCallback` copies at most `MAX_DEPOT_KEY_LEN` (32) key bytes; `AppOwnershipTicketCallback` at most `MAX_APP_OWNERSHIP_TICKET_LEN` (1024) ticket bytes; PICS SHA hashes at most `MAX_PICS_SHA_LEN` (64) bytes and `PICSProductInfo::http_host` is dropped when longer than `MAX_HTTP_HOST_LEN` (256). The truncation helpers are `copy_bounded` and `pics_list_truncated`. `PICSChangesCallback` and `PICSTokensCallback` are otherwise unchanged: their entries are fixed-size (`PICSChangeData` triples, `u64` tokens, `u32` ids), so the 16 384-entry list cap bounds them by itself; only `PICSProductInfoCallback` retains variable-size decoded trees and therefore records `retained_bytes()`. The legacy KeyValue callbacks are budgeted separately: `MAX_CALLBACK_KEY_VALUE_WIRE_BYTES = 1 MiB` and `MAX_CALLBACK_KEY_VALUE_DECODED_BYTES = 4 MiB`; `decode_callback_binary_key_values` (used by `PurchaseResponseCallback`) and `decode_callback_text_key_values` (used by `PrivateBetaCallback`) drop an oversized buffer before decoding and return an empty `KeyValue` on oversize or malformed input, and `parse_guest_passes` reads at most 1 MiB of wire bytes, parses at most `MAX_GUEST_PASS_RESERVATION = 1024` entries and returns empty when the estimated decoded bytes exceed 4 MiB. This is Rust-only hardening — the C# copies the protobuf fields verbatim.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_apps/steam_apps.rs` — 932 lines
+#### `crates/steamkit/src/steam/handlers/steam_apps/steam_apps.rs` — 1326 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamApps/SteamApps.cs`
 **Purpose:** Talks to the app and package side of the Steam network: ownership tickets, depot
 decryption keys, the three PICS exchanges, free licences, beta passwords, private betas and
@@ -5024,7 +5033,7 @@ an app or package id together with the PICS access token that `PICSTokensCallbac
 the porting contract §5.1 and returns `async fn -> Result<T, SteamError>` — the caller
 awaits the callback directly instead of holding a job. `PICSGetProductInfo` is the one
 multi-result request: the C# returns an `AsyncJobMultiple<PICSProductInfoCallback>`, and the Rust
-port starts a multi job whose finish condition is `pics_response_finishes_job(accumulated_products, accumulated_bytes, product_limit_exceeded, callback)`. The job finishes when the response carries `is_truncated()` (which sets `product_limit_exceeded`), when `response_pending()` is false, or when a budget is crossed. Each response is accounted by `record_pics_response`: app + package entries are summed into `accumulated_products`, and the callback's estimated `retained_bytes()` is added into `accumulated_bytes` with a saturating `compare_exchange_weak` loop. The request is over budget when `total > MAX_PICS_PRODUCTS_PER_REQUEST` (== `MAX_RESULTS_PER_JOB`, 16 384) **or** `total_bytes > MAX_PICS_BYTES_PER_REQUEST` (`64 * 1024 * 1024`, 64 MiB — the same ceiling as the crate's other decompressed-payload and body caps); that response finishes the job at once. The byte budget exists because a wire frame is capped at 16 MiB but a decoded key-value tree can be larger than its frame and a request can receive many responses, so the count cap alone does not bound memory. After awaiting the job, both `pics_get_product_info` and `pics_get_product_info_for_ids` return `Err(pics_budget_error())` = `SteamError::Malformed("PICS product info exceeded its product/byte budget or was truncated (limits: 16384 products, 67108864 bytes)")` when `product_limit_exceeded` is set — the same message covers the `is_truncated()` branch; the partial `ResultSet` is dropped and never returned as `Ok`. Both methods carry an `# Errors` rustdoc section stating the hard-failure caps: `SteamError::Malformed` when the responses retain more than 16,384 products or more than 64 MiB (`MAX_PICS_BYTES_PER_REQUEST`) of estimated decoded product data across the request, when any single list in a response has more than 16,384 entries (including the unknown app/package id lists), or when a response is otherwise truncated; the partial result set is dropped. The test `pics_budget_error_is_malformed` asserts the message contains `truncated` and both limit numbers, and `pics_byte_budget_accepts_four_max_wire_frames_of_estimated_bytes` pins the budget arithmetic (four 16 MiB wire frames' worth of *estimated* retained bytes equals the 64 MiB budget). Because it is a multi job, the manager heartbeats it on every partial response (at most `MAX_HEARTBEAT_EXTENSIONS_PER_JOB` times) rather than timing it out — which is how Steam's chunked PICS responses are collected into one result — and retains at most `MAX_RESULTS_PER_JOB` responses. The count and byte budgets and the truncation flag are Rust-only hardening.
+port starts a multi job through `AsyncJobManager::start_job_multiple_with_action::<PICSProductInfoCallback>` with `pics_response_action(accumulated_products, accumulated_bytes, product_limit_exceeded, callback)`. `pics_response_action` returns `MultiResultAction::Fail(pics_budget_error())` when the response carries `is_truncated()` (setting `product_limit_exceeded`) or when `record_pics_response` crosses a budget, `Complete` when `response_pending()` is false, and `Continue` otherwise; `Fail` fails the job without cloning the offending callback into the job's result set. Each response is accounted by `record_pics_response`: app + package entries **and both unknown-id lists** are summed into `accumulated_products`, the callback's estimated `retained_bytes()` (including its fixed size and unknown-list capacities) is added into `accumulated_bytes` with a saturating `compare_exchange_weak` loop, and the request is over budget when `total > MAX_PICS_PRODUCTS_PER_REQUEST` (== `MAX_RESULTS_PER_JOB`, 16 384) **or** `total_bytes > MAX_PICS_BYTES_PER_REQUEST` (`64 * 1024 * 1024`, 64 MiB). To stop decoding at the budget instead of decoding first and rejecting afterwards, `SteamApps` keeps `pics_budgets: Mutex<HashMap<u64, Arc<AtomicUsize>>>`: `pics_get_product_info_for_ids` calls `register_pics_budget(job_id, accumulated_bytes)` and holds a `PicsBudgetRegistration` drop guard that removes the entry on completion, error or cancellation; `handle_msg` looks up `pics_remaining_bytes(target_job_id)` (the full budget for an untracked/unsolicited job) and builds the callback with `PICSProductInfoCallback::from_packet_with_budget(packet_msg, remaining_bytes)`. The byte budget exists because a wire frame is capped at 16 MiB but a decoded key-value tree can be larger than its frame and a request can receive many responses, so the count cap alone does not bound memory. After awaiting the job, both `pics_get_product_info` and `pics_get_product_info_for_ids` return `Err(pics_budget_error())` = `SteamError::Malformed("PICS product info exceeded its product/byte budget or was truncated (limits: 16384 products, 67108864 bytes)")` when `product_limit_exceeded` is set — the same message covers the `is_truncated()` branch; the partial `ResultSet` is dropped and never returned as `Ok`. Both methods carry an `# Errors` rustdoc section stating the hard-failure caps: `SteamError::Malformed` when the responses retain more than 16,384 products or more than 64 MiB (`MAX_PICS_BYTES_PER_REQUEST`) of estimated decoded product data across the request, when any single list in a response has more than 16,384 entries (including the unknown app/package id lists), or when a response is otherwise truncated; the partial result set is dropped. The test `pics_budget_error_is_malformed` asserts the message contains `truncated` and both limit numbers, and `pics_byte_budget_accepts_four_max_wire_frames_of_estimated_bytes` pins the budget arithmetic (four 16 MiB wire frames' worth of *estimated* retained bytes equals the 64 MiB budget). Because it is a multi job, the manager heartbeats it on every partial response (at most `MAX_HEARTBEAT_EXTENSIONS_PER_JOB` times) rather than timing it out — which is how Steam's chunked PICS responses are collected into one result — and retains at most `MAX_RESULTS_PER_JOB` responses. The count and byte budgets, the in-flight decode budget and the truncation flag are Rust-only hardening.
 
 ---
 
@@ -5039,21 +5048,26 @@ carries the `EAuthSessionResponse`, the authentication state, the game id, the o
 the game-server SteamID, the ticket CRC and the ticket sequence.
 **Notes and gotchas:** `TicketAuthCompleteCallback::auth_session_response` decodes to a typed
 `EAuthSessionResponse` and falls back to `EAuthSessionResponse::UserNotConnectedToSteam` when
-the raw value is not a member of the enumeration. The `SteamGameServer` handler receives the
-**same** `EMsg::ClientTicketAuthComplete` message and posts its own
-`TicketAuthCallback` — two handlers, one message, two callbacks, both fired.
+the raw value is not a member of the enumeration. `SteamGameServer` receives the **same**
+`EMsg::ClientTicketAuthComplete` message and posts its own `TicketAuthCallback`, but neither
+callback is guaranteed for every message: `SteamAuthTicket` delivers only a completion whose
+optional `ticket_crc` matches an outstanding ticket it issued (consumed one-shot), and
+`SteamGameServer` delivers only while logged on as a game server and only when
+`(ticket_crc, steam_id)` matches a registration made through `register_ticket_auth`. Both
+callbacks are informational — a game server must not base ticket admission on them alone and
+must verify the presented ticket itself.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_auth_ticket/steam_auth_ticket.rs` — 511 lines
+#### `crates/steamkit/src/steam/handlers/steam_auth_ticket/steam_auth_ticket.rs` — 777 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamAuthTicket/SteamAuthTicket.cs`
 **Purpose:** Generates authentication session tickets — the blobs a game server uses to prove
 that a client owns the game — and tracks Steam's acknowledgement of them.
-**How it works:** `pub struct SteamAuthTicket` holds four pieces of state: a
+**How it works:** `pub struct SteamAuthTicket` holds five pieces of state: a
 `Mutex<VecDeque<Vec<u8>>>` of game connect tokens (at most `MAX_GAME_CONNECT_TOKENS = 64`
 entries of at most `MAX_GAME_CONNECT_TOKEN_LEN = 1024` bytes), a `Mutex<HashMap<u32, Vec<CMsgAuthTicket>>>`
 of the outstanding tickets per app id, a `DashMap<u32, Arc<Notify>>` of per-CRC acknowledgement
-waiters, and the weak client reference. `get_auth_session_ticket(appid)` and
+waiters, a `Mutex<VecDeque<u32>>` `pending_ticket_auths` of issued ticket CRCs whose completion has not been seen (at most `MAX_PENDING_TICKET_AUTHS = 1024`), and the weak client reference. `get_auth_session_ticket(appid)` and
 `get_auth_ticket_for_web_api(appid, identity)` both funnel into
 `get_auth_session_ticket_internal`, which:
 
@@ -5066,21 +5080,30 @@ waiters, and the weak client reference. `get_auth_session_ticket(appid)` and
 4. builds the ticket with `build_auth_ticket` — the token length, the token bytes, a session
    size, the ticket type (`AuthSession = 2` or `WebApiTicket = 5`), 8 random bytes, a monotonic
    timestamp and a process-global sequence number;
-5. computes the CRC32 of the ticket, registers it in `tickets_by_game`, registers the
-   acknowledgement waiter **before** sending, and sends the whole auth list;
+5. computes the CRC32 of the ticket, registers it in `tickets_by_game`, records the CRC in
+   `pending_ticket_auths` through `record_issued_ticket` (deduplicated, newest kept, at most
+   `MAX_PENDING_TICKET_AUTHS = 1024`), registers the acknowledgement waiter **before**
+   sending, and sends the whole auth list;
 6. waits up to `TICKET_ACK_TIMEOUT = 10 s` for Steam to acknowledge that specific CRC;
-7. combines the auth ticket and the ownership ticket into the final token.
+7. combines the auth ticket and the ownership ticket into the final token and passes the
+   auth-list CRC to `TicketInfo::new`.
 
 `send_tickets` flattens the per-app ticket map into the `ClientAuthList` message (with
 `tokens_left` = the number of connect tokens still held) and sends it with a fresh source job
-id. `cancel_auth_ticket` removes the ticket from the app's list and re-sends the auth list, so
-that Steam stops honouring it — this is what `TicketInfo`'s `Drop` calls.
-`handle_msg` handles `ClientAuthListAck`, `ClientTicketAuthComplete`, `ClientGameConnectTokens`
-and `ClientLogOff` (which clears the connect tokens). `ClientGameConnectTokens` goes through
-`keep_game_connect_tokens`: oversized tokens are dropped and the deque is trimmed to the
-smaller of the server's `max_tokens_to_keep` and 64 as tokens are appended.
-`clear_game_connect_tokens` empties it, and `SteamClient::clear_handler_caches` calls that on
-disconnect.
+id. A send failure in `register_and_send_ticket` removes the ack waiter and forgets the pending
+CRC. `cancel_auth_ticket` removes the ticket from the app's list, forgets its pending CRC and
+re-sends the auth list, so that Steam stops honouring it — this is what `TicketInfo`'s `Drop`
+calls. `handle_msg` handles `ClientAuthListAck`, `ClientTicketAuthComplete`,
+`ClientGameConnectTokens` and `ClientLogOff`; `ClientTicketAuthComplete` is delivered only when
+its `ticket_crc` is `Some(crc)` and `consume_pending_ticket_auth(crc)` finds and consumes an
+outstanding issued CRC (one-shot), otherwise it logs "dropping uncorrelated
+ClientTicketAuthComplete" at debug and posts nothing. Consuming the issued CRC is one-shot by design (anti-replay): a second `ClientTicketAuthComplete` for the same still-valid ticket CRC — for example the same ticket presented to another game server — is debug-dropped; issue a fresh ticket for each authentication. `ClientLogOff` and
+`clear_game_connect_tokens` clear both the connect tokens and `pending_ticket_auths`;
+`SteamClient::clear_handler_caches` calls `clear_game_connect_tokens` on disconnect. The
+failed-send, cancellation and disconnect paths all forget the matching pending CRC.
+`ClientGameConnectTokens` goes through `keep_game_connect_tokens`: oversized tokens are dropped
+and the deque is trimmed to the smaller of the server's `max_tokens_to_keep` and 64 as tokens
+are appended.
 **Notes and gotchas:** The acknowledgement is correlated on the **ticket CRC**, not on the job
 id. Steam stopped reliably re-acknowledging repeated auth lists after its 2025-08 change
 (issue #1567), so the C# original was changed the same way; a missing acknowledgement is
@@ -5092,12 +5115,12 @@ uninitialised heap memory there. `CheckAppBetaPasswordCallback::from_packet` dec
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_auth_ticket/ticket_info.rs` — 72 lines
+#### `crates/steamkit/src/steam/handlers/steam_auth_ticket/ticket_info.rs` — 78 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamAuthTicket/TicketInfo.cs`
 **Purpose:** Holds a generated, valid session ticket and ties its lifetime to the ticket's
 validity: when the `TicketInfo` is dropped, the ticket is withdrawn from Steam's auth list.
 **How it works:** `pub struct TicketInfo { client: Weak<SteamClient>, app_id: u32, ticket:
-Vec<u8>, ticket_crc: u32 }`. `TicketInfo::new` computes the CRC32 of the ticket bytes.
+Vec<u8>, ticket_crc: u32 }`. `TicketInfo::new(client, app_id, ticket_crc, ticket)` stores the auth-list CRC returned by `record_issued_ticket` (it no longer recomputes a CRC over the combined token), so cancellation and pending-completion correlation use the same ticket CRC.
 `ticket()` hands out the bytes; `app_id()` and `ticket_crc()` are crate-private because only
 the handler needs them.
 **Notes and gotchas:** The `Drop` implementation does two things: it looks the handler up
@@ -5174,7 +5197,7 @@ that the C#'s `GetServersForSteamPipe` is the alternative to the web API's
 `ContentServerDirectoryService.Load` — the same data over the CM connection instead of over
 HTTPS.
 
-#### `crates/steamkit/src/steam/handlers/steam_friends/callbacks.rs` — 1858 lines
+#### `crates/steamkit/src/steam/handlers/steam_friends/callbacks.rs` — 2029 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamFriends/Callbacks.cs`
 **Purpose:** The callback family of the friends handler. It covers three overlapping
 conversations: the **friend list** (who is my friend, what is their relationship, what is their
@@ -5222,14 +5245,17 @@ sent from another instance), `FriendAddedCallback`, `ChatMsgCallback`,
   **single most specific** matching member (scanning the `ALL` arrays in declaration order). The raw
   bits are exposed as `status_flags_raw`, `state_flags_raw` and `account_flags_raw`.
 * **`ChatMemberInfo` wraps a `MessageObject`** and reads itself out of the payload stream by
-  hand (`read_from_stream`), advancing the `MsgBase` position by the number of bytes the
-  reader actually consumed. `ChatEnterCallback` reads the room name first — the C# comment
+  hand (`read_from_stream`), handing the reader at most `MAX_CHAT_MEMBER_INFO_BYTES` (64 KiB)
+  as a bounded slice through `OneByteReader` and advancing `MsgBase` by exactly the number of
+  bytes that reader consumed. `ChatEnterCallback` reads the room name first — the C# comment
   says steamclient always reads it, regardless of the enter response — and only reads the
-  member list when the enter response is `Success`. The member loop is bounded by the
-  payload, not by `num_chat_members`: it stops when the payload is exhausted, when a member
-  fails to parse, or when an iteration consumes no bytes (`num_chat_members()` still reports
-  the header value). `StateChangeDetails` keeps a `member_info` only when `read_from_stream`
-  succeeded.
+  member list when the enter response is `Success`. The member loop is capped at
+  `min(num_chat_members, MAX_CHAT_MEMBERS)` (1024) and also stops when the payload is
+  exhausted, when a member fails to parse, or when an iteration consumes no bytes
+  (`num_chat_members()` still reports the header value). `ChatEnterCallback::chat_id_from_packet`
+  reads only the extended header and `MsgClientChatEnter` to obtain the chat id without copying
+  the payload or decoding members; `StateChangeDetails` keeps a `member_info` only when
+  `read_from_stream` succeeded.
 * **Peer-supplied strings and blobs are bounded (Rust-only hardening).** `PersonaStateCallback` truncates `name`, `clan_tag` and `game_name` to `MAX_PERSONA_NAME_LEN`/`MAX_GAME_NAME_LEN` (256 bytes, on a character boundary via `truncate_str`) and copies at most `MAX_AVATAR_HASH_LEN` (512) bytes of `avatar_hash` and `MAX_GAME_DATA_BLOB_LEN` (4096) bytes of `game_data_blob`; `FriendsListCallback` keeps at most `MAX_FRIENDS_LIST_ENTRIES` (50 000) entries; `PersonaChangeCallback` truncates its `name` to 256 bytes. The cache copy is truncated the same way in `steam_friends.rs`.
 
 ---
@@ -5277,13 +5303,14 @@ the map. The local user's SteamID is only known once a `ClientFriendsList` arriv
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_friends/steam_friends.rs` — 1307 lines
+#### `crates/steamkit/src/steam/handlers/steam_friends/steam_friends.rs` — 1442 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamFriends/SteamFriends.cs`
 **Purpose:** Everything that involves other people on the Steam network: the friend and clan
 lists, the local persona name and state, friend requests, direct messages, and chat rooms
 (joining, leaving, talking, kicking, banning, inviting).
 **How it works:** `pub struct SteamFriends { client: Weak<SteamClient>, lists:
-RwLock<FriendLists>, cache: AccountCache, requested_accounts: Mutex<HashSet<SteamID>> }`,
+RwLock<FriendLists>, cache: AccountCache, requested_accounts: Mutex<HashSet<SteamID>>,
+joined_chats: Mutex<HashSet<SteamID>> }`,
 where `FriendLists` holds the ordered `friend_list: Vec<SteamID>` / `clan_list:
 Vec<SteamID>` plus `friend_set` / `clan_set` hash mirrors for O(1) membership checks and
 removals. The read API is a set of getters
@@ -5341,16 +5368,17 @@ protobuf body for them. `request_offline_messages` also marks the messages as re
 side.
 
 - **Unsolicited persona state is filtered.** `accept_persona_update` accepts a user update only for an account already in the cache or on the friend list, and a clan update only for a cached clan or one on the clan list; anything else must have been requested through `request_friend_info`, which records ids in `requested_accounts` (at most 4096, cleared when full) and consumes each once its update arrives.
-- **The local user is cleared on disconnect.** `SteamFriends::clear_local_user()` resets the cached local user; `SteamClient::clear_handler_caches()` calls it from `on_client_disconnected`, so a peer-supplied persona name or SteamID from one session cannot leak into the next.
+- **Chat enter is gated on a joined chat.** `join_chat` inserts the resolved chat id into `joined_chats` after a successful send; `leave_chat` removes it after a successful send; `ClientLogOff`/`ClientLoggedOff` and `clear_local_user` clear the set. On `ClientChatEnter`, `ChatEnterCallback::chat_id_from_packet` reads only the header and the `MsgClientChatEnter` header fields, and the callback is built only when that id is in `joined_chats`, so an unsolicited enter is dropped without decoding its member list.
+- **The local user and joined chats are cleared on disconnect.** `SteamFriends::clear_local_user()` resets the cached local user and clears `joined_chats`; `SteamClient::clear_handler_caches()` calls it from `on_client_disconnected`, so a peer-supplied persona name, SteamID or chat membership from one session cannot leak into the next.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_game_coordinator/callbacks.rs` — 235 lines
+#### `crates/steamkit/src/steam/handlers/steam_game_coordinator/callbacks.rs` — 263 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamGameCoordinator/Callbacks.cs`
 **Purpose:** The single callback of the game-coordinator handler: a message that arrived from a
 game's coordinator.
 **How it works:** `MessageCallback` carries the raw GC message type (`e_msg`, with the protobuf
-flag still on it), the app id of the game coordinator it came from, and the message itself.
+flag still on it), the inner app id, the outer `routing_app_id` header field (new `routing_app_id()` accessor), and the message itself.
 The message is the enum `PacketGCMsg` with two variants — `Protobuf(PacketClientGCMsgProtobuf)`
 and `Plain(PacketClientGCMsg)` — because the C# stores an `IPacketGCMsg` interface value and
 Rust has no interface-to-union conversion. `PacketGCMsg` implements `IPacketGCMsg` by
@@ -5359,28 +5387,35 @@ dispatching every method to the variant it holds.
 `get_gc_msg(e_msg)` and then decides the variant with `is_proto_buf(e_msg)`. `MessageCallback::e_msg()`
 returns the **stripped** message type, while `is_proto()` reports the flag; the raw value is
 kept internally so both can be answered. `MessageCallback` is the only callback in this tree
-that is **not** `Clone` — it wraps packet objects, not plain data.
+that is **not** `Clone` — it wraps packet objects, not plain data. `from_packet_with_limit(packet_msg, max_payload)` decodes `CMsgGcClient` and returns `Ok(None)` when the payload exceeds `max_payload` before moving it into `PacketGCMsg`; the handler passes `MAX_GC_PAYLOAD_SIZE = 1 MiB` and `from_packet` maps `None` to `SteamError::Malformed`.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_game_coordinator/steam_game_coordinator.rs` — 77 lines
+#### `crates/steamkit/src/steam/handlers/steam_game_coordinator/steam_game_coordinator.rs` — 133 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamGameCoordinator/SteamGameCoordinator.cs`
 **Purpose:** Sends messages to a game's coordinator and posts the messages that come back.
-**How it works:** `pub struct SteamGameCoordinator { client: Weak<SteamClient> }` with one
-public method, `send(&self, msg: &dyn IClientGCMsg, app_id: u32) -> SteamResult<()>`. It
-wraps the GC message in a `CMsgGcClient` protobuf sent as `EMsg::ClientToGC`, setting the
-protobuf header's `routing_appid` to the app id, the body's `msgtype` to
-`make_gc_msg(msg.msg_type(), msg.is_proto())`, the body's `appid` to the app id, and the
-body's `payload` to the serialised GC message. `handle_msg` matches `EMsg::ClientFromGC` and
-posts a `MessageCallback`.
+**How it works:** `pub struct SteamGameCoordinator { client: Weak<SteamClient>, registered_apps:
+Mutex<HashSet<u32>> }` with two public methods: `send(&self, msg: &dyn IClientGCMsg, app_id:
+u32) -> SteamResult<()>` and `register_app(&self, app_id: u32)`. `send` wraps the GC message in
+a `CMsgGcClient` protobuf sent as `EMsg::ClientToGC`, setting the protobuf header's `routing_appid`
+to the app id, the body's `msgtype` to `make_gc_msg(msg.msg_type(), msg.is_proto())`, the body's
+`appid` to the app id, and the body's `payload` to the serialised GC message; a successful send
+also calls `register_app(app_id)`. `handle_msg` matches `EMsg::ClientFromGC`, builds the callback
+with `MessageCallback::from_packet_with_limit(packet_msg, MAX_GC_PAYLOAD_SIZE)` (an oversized
+payload is debug-logged and dropped before `PacketGCMsg` is constructed), and while
+`client.is_connected()` gates delivery: a job-addressed reply
+(`target_job_id != JobID::INVALID`) requires `job_manager().is_job_pending(job_id)`; a job-less
+push (`JobID::INVALID`) requires the inner `app_id` or the outer `routing_app_id` to be in
+`registered_apps`. Direct `receive_test_packet_msg` injection on a disconnected client keeps
+legacy delivery for handler unit tests.
 **Notes and gotchas:** The `routing_appid` is what makes Steam route the message to the right
 game coordinator; without it the message goes nowhere. `make_gc_msg` folds the protobuf flag
 into the message type in the same way the C# does, which is why `MessageCallback` has to strip
-it again on the way back.
+it again on the way back. `register_app` lets an application opt into unsolicited job-less pushes for an app it has not sent to; without registration or a successful `send`, such pushes are dropped.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_game_server/callbacks.rs` — 141 lines
+#### `crates/steamkit/src/steam/handlers/steam_game_server/callbacks.rs` — 145 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamGameServer/Callbacks.cs`
 **Purpose:** The two callbacks of the game-server handler: the reply to a status update and
 the completion of a ticket authentication.
@@ -5393,16 +5428,17 @@ sequence.
 value that is not a member of the enumeration; the Rust port returns `None` for such values and
 exposes the raw number through `auth_session_response_value()`. This callback is the
 game-server twin of `SteamAuthTicket`'s `TicketAuthCompleteCallback`: both are built from the
-same `EMsg::ClientTicketAuthComplete` message, and a client that runs both handlers receives
-both callbacks.
+same `EMsg::ClientTicketAuthComplete`, but each handler filters independently, so one, both or
+neither callback may fire. Both are informational and must not be the sole ticket-admission
+decision.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_game_server/steam_game_server.rs` — 258 lines
+#### `crates/steamkit/src/steam/handlers/steam_game_server/steam_game_server.rs` — 520 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamGameServer/SteamGameServer.cs`
 **Purpose:** Logs a client onto the Steam network **as a game server** (a persistent or
 anonymous game server) and reports the status of that game server to Steam.
-**How it works:** `pub struct SteamGameServer { client: Weak<SteamClient> }` with the
+**How it works:** `pub struct SteamGameServer { client: Weak<SteamClient>, auth: Mutex<GameServerAuthState> }` with the
 request-side types `LogOnDetails { token: Option<String>, app_id: u32 }` and `StatusDetails {
 app_id, server_flags: u32 (an `EServerFlags` mask), game_directory, address: Option<IpAddr>, port, query_port,
 version }`. `log_on(details)` requires a non-empty token, refuses to log on when the client is
@@ -5413,7 +5449,7 @@ the C# does), builds a SteamID with `EAccountType::GameServer`, and sends it as
 `expect_disconnection` flag and sends `EMsg::ClientLogOff`. `send_status(details)` sends a
 `CMsgGsServerType` as `EMsg::GSServerType` with the app id served, the server flags, the game
 directory, the game port, the query port, the game version and the deprecated game IP address.
-**Notes and gotchas:** Two details are explicit in the source and easy to get wrong:
+**Notes and gotchas:** Details explicit in the source and easy to get wrong:
 
 * **The SteamID is written raw.** `logon.proto_header_mut().steamid = Some(gs_id.convert_to_u64())`
   — the generic `set_steam_id` helper is deliberately *not* used, because it rebuilds the id
@@ -5422,10 +5458,12 @@ directory, the game port, the query port, the game version and the deprecated ga
 * **The private IP is obfuscated through `NetHelpers`.** `NetHelpers::get_msg_ip_address` then
   `NetHelpers::obfuscate_private_ip` — the same transformation `SteamUser` performs, but the
   shared helper is used here instead of the local copy.
+* **Ticket-auth state is correlated and cleared.** `GameServerAuthState { logon_pending, logged_on, pending_tickets: VecDeque<(u32, u64)> }` tracks logon state and expectations. `register_ticket_auth(ticket_crc, steam_id)` (public; must be called after a successful game-server logon and before the verdict arrives) inserts/deduplicates a `(ticket_crc, steam_id)` pair, keeping at most `MAX_PENDING_TICKET_AUTHS = 1024` (oldest dropped). `log_on`/`log_on_anonymous` start with `logon_pending = true` and clear pending tickets; a non-OK or unparsable `ClientLogOnResponse` clears `logged_on` and pending tickets; `log_off`, `ClientLoggedOff`, the disconnected-logon paths and `SteamClient::clear_handler_caches` (`clear_auth_state`) clear all state. `ClientTicketAuthComplete` is accepted only while `logged_on` and only when `(ticket_crc, steam_id)` matches a registered expectation, which is consumed one-shot; otherwise it is debug-logged and dropped. `TicketAuthCallback` is informational — verify the presented ticket yourself and do not use this callback as the sole admission decision. The expectation is consumed one-shot as well: a repeated verdict for the same `(ticket_crc, steam_id)` is debug-dropped unless registered again (issue a fresh ticket/expectation per authentication).
 * `send_status` rejects an IPv6 address with
   `SteamError::InvalidArgument("Only IPv4 addresses are supported.")`, because the wire field is
-  a 32-bit integer. `handle_msg` matches `EMsg::GSStatusReply` and
-  `EMsg::ClientTicketAuthComplete`.
+  a 32-bit integer. `handle_msg` matches `EMsg::GSStatusReply`, `EMsg::ClientLogOnResponse`
+  (updates `GameServerAuthState`), `EMsg::ClientLoggedOff` (clears it) and
+  `EMsg::ClientTicketAuthComplete` (correlated `TicketAuthCallback`, or a debug drop).
 
 ---
 
@@ -5491,7 +5529,7 @@ and the chat room enter response is the meaningful outcome.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_matchmaking/lobby_cache.rs` — 272 lines
+#### `crates/steamkit/src/steam/handlers/steam_matchmaking/lobby_cache.rs` — 345 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamMatchmaking/LobbyCache.cs`
 **Purpose:** The cache of the lobbies this client knows about, grouped by app id and then by
 the SteamID of the lobby. It is what `SteamMatchmaking::get_lobby` reads from and what the
@@ -5526,26 +5564,11 @@ The public API:
 | `update_lobby_members(app_id, lobby, members)` | replaces the member list, keeping the owner |
 | `clear()` | drops every cached lobby |
 
-**Notes and gotchas:** **`Lobby` is an immutable value type**, so every mutation rebuilds it
-and re-inserts it; `update_lobby_members_with_owner` is the single place that does the
-reconstruction, and it copies the id, type, flags, metadata, max members, member count,
-distance and weight across unchanged. `CachedLobby::insert_member` is the membership writer for both
-add paths: it refuses once `member_count >= MAX_LOBBY_MEMBERS` (1024) or `max_members > 0 &&
-member_count >= max_members`, checks `member_ids` for a duplicate, and truncates the persona
-name to `MAX_PERSONA_NAME_LEN` (256); `CachedLobby::new` indexes the existing members. **A
-hostile peer drives this through `ClientMMSUserJoinedLobby`**, so the member cap is enforced on
-this path exactly as on the lobby-data path. `remove_lobby_member` **deletes the lobby
-entirely when the last member leaves**, because Steam deletes lobbies that contain no
-members; the C# does the same, with the same comment. One behavioural difference from the C#:
-the C# `ClearLobbyMembers` calls `UpdateLobbyMembers(appId, lobby, null, null)` — it clears the
-owner as well as the members — whereas the Rust `clear_lobby_members` passes
-`lobby.owner_steam_id()` and therefore **keeps the owner** while clearing the members. The
-members-only clear is what `SteamMatchmaking::handle_leave_lobby_response` and
-`handle_user_left_lobby` rely on. `get_lobby` no longer creates an empty per-app map on a miss: it only looks up an app that already has lobbies.
+**Notes and gotchas:** `Lobby` is still a plain value type for callers, but `LobbyCache` mutates cached entries in place: `add_cached_lobby_member` and `remove_cached_lobby_member` take the `DashMap` entry, call `Lobby::push_member` / `Lobby::remove_member` and keep `member_ids` in sync, so membership notifications neither clone nor rebuild the lobby; `update_lobby_members_with_owner` remains for bulk updates (copying id, type, flags, metadata, max members, member count, distance and weight across unchanged). `CachedLobby::insert_member` is the membership writer for both add paths: it refuses once `member_count >= MAX_LOBBY_MEMBERS` (1024) or `max_members > 0 && member_count >= max_members`, checks `member_ids` for a duplicate, and truncates the persona name to `MAX_PERSONA_NAME_LEN` (256); `CachedLobby::new` indexes the existing members. `add_cached_lobby_member` also refuses a lobby with an empty member list. **A hostile peer drives this through `ClientMMSUserJoinedLobby`**, so the member cap is enforced on this path exactly as on the lobby-data path. Both remove paths **delete the lobby entirely when the last member leaves**, because Steam deletes lobbies that contain no members; `remove_cached_lobby_member` drops the shard guard before removing the entry. One behavioural difference from the C#: the C# `ClearLobbyMembers` calls `UpdateLobbyMembers(appId, lobby, null, null)` — it clears the owner as well as the members — whereas the Rust `clear_lobby_members` passes `lobby.owner_steam_id()` and therefore **keeps the owner** while clearing the members. The members-only clear is what `SteamMatchmaking::handle_leave_lobby_response` and `handle_user_left_lobby` rely on. `get_lobby` no longer creates an empty per-app map on a miss: it only looks up an app that already has lobbies.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_matchmaking/lobby.rs` — 480 lines
+#### `crates/steamkit/src/steam/handlers/steam_matchmaking/lobby.rs` — 598 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamMatchmaking/Lobby.cs`
 **Purpose:** The value types of the lobby protocol: the lobby itself, its members, and the five
 kinds of filter that can narrow a lobby-list query.
@@ -5570,28 +5593,33 @@ kinds of filter that can narrow a lobby-list query.
 
 The metadata codec is the interesting part: `encode_metadata` turns a `BTreeMap` into a
 `Vec<MmsKeyValuePair>`, and `decode_metadata(pairs, legacy_buffer)` prefers the key-value pair
-list and falls back to the **legacy binary `KeyValue` blob** when the list is empty.
-`decode_metadata_buffer` parses that blob with `KeyValue::try_read_as_binary`.
+list and falls back to the **legacy binary `KeyValue` blob** when the list is empty. Both paths
+enforce the per-lobby/per-member caps `MAX_METADATA_PAIRS = 4096` and
+`MAX_METADATA_BYTES = 64 KiB`: the pair path rejects a list over either budget with
+`SteamError::Malformed`, and `decode_metadata_buffer` rejects a legacy blob longer than
+`MAX_METADATA_BYTES` (or a parse failure) before decoding it with
+`KeyValue::try_read_as_binary`.
 **Notes and gotchas:** The C# metadata dictionaries are `IReadOnlyDictionary<string, string>`;
 the Rust port uses `BTreeMap` so that the iteration order — and with it the order of the
 encoded metadata pairs — is deterministic. The C# `Lobby.DecodeMetadata(byte[])` throws a
 `FormatException` when the legacy blob cannot be parsed; the Rust port returns
-`SteamError::Malformed("Lobby metadata is of an unexpected format")`. `Member` implements
+`SteamError::Malformed("Lobby metadata is of an unexpected format")`. A pair list or legacy blob over its pair/byte cap returns `SteamError::Malformed` as well. `Member` implements
 `PartialEq`, `Eq` and `Hash` **by SteamID only**, mirroring the C# `Member.Equals` override
 that ignores the persona name and the metadata.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_matchmaking/steam_matchmaking.rs` — 1953 lines
+#### `crates/steamkit/src/steam/handlers/steam_matchmaking/steam_matchmaking.rs` — 2666 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamMatchmaking/SteamMatchmaking.cs`
 **Purpose:** Creating, joining, leaving, listing and updating Steam lobbies — the modern
 matchmaking service (`ClientMMS*` messages).
 **How it works:** `pub struct SteamMatchmaking { client: Weak<SteamClient>,
 lobby_manipulation_requests: DashMap<JobID, LobbyManipulationRequest>, pending_lobby_requests:
-DashMap<JobID, PendingLobbyRequest>, lobby_cache: LobbyCache }`, where `PendingLobbyRequest`
-records a `get_lobby_list` (`app_id`, `max_lobbies`), `get_lobby_data` (`app_id`,
-`lobby_steam_id`), `join_lobby` (`app_id`, `lobby_steam_id`) or `leave_lobby` (`app_id`,
-`lobby_steam_id`) call until its response arrives.
+DashMap<JobID, PendingLobbyRequest>, lobby_cache: LobbyCache, joined_lobbies:
+DashMap<SteamID, u32> }`, where `PendingLobbyRequest` records a `get_lobby_list` (`app_id`,
+`max_lobbies`), `get_lobby_data` (`app_id`, `lobby_steam_id`), `join_lobby` (`app_id`,
+`lobby_steam_id`) or `leave_lobby` (`app_id`, `lobby_steam_id`) call until its response arrives,
+and `joined_lobbies` maps each lobby the local user created or successfully joined to its app id.
 
 The public API is eight async methods plus one sync one:
 
@@ -5620,9 +5648,9 @@ back**. `handle_msg` dispatches nine `EMsg` values to nine private handlers, eac
 updates the cache and posts the matching callback.
 **Notes and gotchas:**
 
-* **The pending lobby-request registry.** `get_lobby_list`, `get_lobby_data`, `join_lobby` and `leave_lobby` record their request in `pending_lobby_requests` (with a `PendingLobbyGuard` that removes the entry on error or cancellation); the response is processed only when it matches the recorded `job_id` and request kind, and the entry is consumed when the matching response arrives. So an unsolicited `GetLobbyList`/`GetLobbyData`/`JoinLobby`/`LeaveLobby` response cannot grow the cache or post a callback.
-* **Join and leave responses are bound to the requested ids, not the peer's.** `handle_join_lobby_response` takes `app_id` and `lobby_steam_id` from the pending `JoinLobby` entry — never from `body.app_id` / `body.steam_id_lobby` — and keys the cached `Lobby` and the `JoinLobbyCallback` lobby on them; `handle_leave_lobby_response` clears the cache entry for the pending `LeaveLobby`'s `app_id`/`lobby_steam_id`. A reply therefore cannot create or clear entries under another app or lobby, and the body's member list is truncated to `MAX_LOBBY_MEMBERS` (1024) and its persona names to `MAX_PERSONA_NAME_LEN` (256) bytes (`truncate_str`). `create_lobby`'s owner name and the lobby-data member names are truncated the same way.
-* **Peer-supplied counts are capped.** A lobby-list response caches and returns at most `MAX_LOBBIES_PER_RESPONSE = 1000` lobbies, a lobby-data or join response reads at most `MAX_LOBBY_MEMBERS = 1024` members, and `LobbyCache` keeps at most `MAX_LOBBIES_PER_APP = 4096` lobbies per app and enforces `MAX_LOBBY_MEMBERS` / the lobby's own `max_members` on every member insertion.
+* **The pending lobby-request registry and lobby-data gate.** `get_lobby_list`, `get_lobby_data`, `join_lobby` and `leave_lobby` record their request in `pending_lobby_requests` (with a `PendingLobbyGuard` that removes the entry on error or cancellation); the response is processed only when it matches the recorded `job_id` and request kind, and the entry is consumed when the matching response arrives, so an unsolicited `GetLobbyList`/`JoinLobby`/`LeaveLobby` response cannot grow the cache or post a callback. `ClientMMSLobbyData` is accepted either as the reply to a matching pending `GetLobbyData` request (same lobby id; app id from the request) or for a lobby in `joined_lobbies` (app id from the tracked membership); the body's `app_id` is unused, so a cached-but-unjoined lobby cannot be rewritten.
+* **Join and leave responses are bound to the requested ids, not the peer's.** `handle_join_lobby_response` takes `app_id` and `lobby_steam_id` from the pending `JoinLobby` entry — never from `body.app_id` / `body.steam_id_lobby` — and keys the cached `Lobby` and the `JoinLobbyCallback` lobby on them; a successful create (matching create request) or join (`EChatRoomEnterResponse::Success`) records `(lobby_steam_id, app_id)` in `joined_lobbies`, and `handle_leave_lobby_response` removes it and clears the cache entry for the pending `LeaveLobby`'s `app_id`/`lobby_steam_id` on success. The body's member list is truncated to `MAX_LOBBY_MEMBERS` (1024), persona names are truncated to `MAX_PERSONA_NAME_LEN` (256) bytes and per-message raw metadata is capped at `MAX_METADATA_BYTES_PER_MESSAGE = 1 MiB`; `create_lobby`'s owner name and the lobby-data member names are truncated the same way.
+* **Peer-supplied counts and sizes are capped.** A lobby-list response caches and returns at most `MAX_LOBBIES_PER_RESPONSE = 1000` lobbies, a lobby-data or join response reads at most `MAX_LOBBY_MEMBERS = 1024` members, and `LobbyCache` keeps at most `MAX_LOBBIES_PER_APP = 4096` lobbies per app and enforces `MAX_LOBBY_MEMBERS` / the lobby's own `max_members` on every member insertion. Each lobby/member metadata map is capped at `MAX_METADATA_PAIRS = 4096` pairs and `MAX_METADATA_BYTES = 64 KiB`, and each lobby-list/join/lobby-data message at `MAX_METADATA_BYTES_PER_MESSAGE = 1 MiB` of raw member metadata.
 * **The pending-manipulation table.** The C# stores the request body in a
   `ConcurrentDictionary<JobID, IExtensible>` and casts it back to the concrete protobuf type
   when the response arrives. Rust cannot downcast a trait object back to a concrete type, so
@@ -5634,15 +5662,17 @@ updates the cache and posts the matching callback.
 * **The pending entry is removed on failure and on cancellation.** `finish_manipulation` removes it
   when the job did not complete successfully, and a `ManipulationGuard` created before the await
   removes it if the caller future is dropped, so a timed-out or abandoned request cannot leak.
-* **The lobby cache is cleared on disconnect.** `SteamClient::clear_handler_caches` calls
-  `SteamMatchmaking::clear_lobby_cache` when the connection drops.
+* **The lobby cache and memberships are cleared on disconnect and logoff.** `SteamClient::clear_handler_caches` calls `SteamMatchmaking::clear_lobby_cache` when the connection drops, which clears both `lobby_cache` and `joined_lobbies`; `ClientLogOff`/`ClientLoggedOff` clear `joined_lobbies`.
 * `get_lobby_list` preserves what the cache already knows: the members and the owner of an
   already-known lobby are carried over into the new `Lobby`, and the lobbies from the list are
   written back into the cache.
-* `handle_user_joined_lobby` and `handle_user_left_lobby` do nothing when the lobby is unknown
-  **or when its member list is empty** — the C# has the same `lobby != null && lobby.Members.Count
-  > 0` guard. When the member who leaves is the local user, the handler additionally clears the
-  lobby's members.
+* `handle_user_joined_lobby` and `handle_user_left_lobby` ignore any lobby not in
+  `joined_lobbies` (a lobby cached from a list response does not count), as well as a joined
+  lobby whose cached member list is empty; the app id comes from `joined_lobbies`, not the
+  message body, and the members are updated in place through
+  `LobbyCache::add_cached_lobby_member` / `remove_cached_lobby_member`. When the member who
+  leaves is the local user, the handler clears the lobby's members and removes the
+  `joined_lobbies` entry.
 
 #### `crates/steamkit/src/steam/handlers/steam_networking/callbacks.rs` — 138 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamNetworking/Callbacks.cs`
@@ -5730,7 +5760,7 @@ job, as it does for every other callback.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_unified_messages/steam_unified_messages.rs` — 508 lines
+#### `crates/steamkit/src/steam/handlers/steam_unified_messages/steam_unified_messages.rs` — 552 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamUnifiedMessages/SteamUnifiedMessages.cs`
 **Purpose:** The transport of the Steamworks unified-messaging service — the RPC mechanism that
 most modern Steam services (Cloud, ContentServerDirectory, the friends and store services) are
@@ -5769,7 +5799,7 @@ into a service name and a method name at the first `.` and the last `#`.
   name and decodes with the `(service, method)` decoder; if the service is not registered the
   message is dropped and the job times out, exactly like the C#. There is no `pending` map: the
   decoder registered by `send_message` (or by `subscribe_service_*`) is the one used.
-  `handle_service_response` additionally checks `client.job_manager().is_job_pending(message.job_id)` **before** decoding or allocating, and logs/drops a response whose job is not tracked — an unsolicited `ServiceMethodResponse` from the peer cannot queue a callback. Requests sent through `send_message` always register a pending job (even when the response is consumed through a `subscribe_service_response` subscription); server-pushed messages arrive as `ServiceMethod` notifications. This pending-job gate is Rust-only hardening.
+  `handle_service_response` additionally checks `client.job_manager().is_job_pending(message.job_id)` **before** decoding or allocating, and logs/drops a response whose job is not tracked — an unsolicited `ServiceMethodResponse` from the peer cannot queue a callback. Requests sent through `send_message` always register a pending job (even when the response is consumed through a `subscribe_service_response` subscription); server-pushed messages arrive as `ServiceMethod` notifications. This pending-job gate is Rust-only hardening; the debug log truncates the peer-supplied `job_name` to `MAX_LOGGED_JOB_NAME_CHARS = 128` characters with `truncate_job_name_for_log` and records `job_name_len`, so an oversized name cannot slow logging.
 * `service_method_name(service, method)` builds the wire name `Service.Method#1`
   (`SERVICE_METHOD_VERSION = 1`).
 * The service handle holds a `Weak<SteamClient>` and reaches the handler through
@@ -5821,7 +5851,7 @@ is `JobID::INVALID` for the callbacks that are not the answer to a request
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_user/steam_user.rs` — 450 lines
+#### `crates/steamkit/src/steam/handlers/steam_user/steam_user.rs` — 454 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamUser/SteamUser.cs`
 **Purpose:** **The most important handler in the set.** It performs the logon — sending the
 `ClientLogon` message with the credentials, the Steam Guard codes, the access token and the
@@ -5862,7 +5892,7 @@ an `EAccountType::AnonUser` id of all zeros and no credentials. `log_off()` sets
 `expect_disconnection` flag and sends `EMsg::ClientLogOff`; the server then closes the
 connection and a `DisconnectedCallback` with `UserInitiated = true` is posted.
 `steam_id()` returns the client's SteamID, which is only assigned after a successful logon.
-`handle_msg` matches the ten `EMsg` values and posts the matching callback.
+`handle_msg` matches the ten `EMsg` values and posts the matching callback; for `ClientSessionToken` it posts `SessionTokenCallback` only when `client.cm_client().take_session_token_callback()` consumes the one-shot permission armed by `CMClient` for the first valid token of a live logon.
 **Notes and gotchas:**
 
 * **`client_package_version` is hard-coded to 1771**, with the C#'s comment: Steam requires a
@@ -5996,7 +6026,7 @@ The flow is:
 **How it works:** `basic_server_list_proto`, `file_storage_server_list_provider`, `i_server_list_provider`, `isolated_storage_server_list_provider`, `memory_server_list_provider`, `null_server_list_provider`, `server_record`, `smart_cm_server_list`. Every module is public, so the whole subsystem is reachable as `steamkit::steam::discovery::*`.
 **Notes and gotchas:** The C# marks `BasicServerListProto` as `internal`; the Rust equivalent is `pub(crate)` inside its own module, so it is not re-exported.
 
-#### `crates/steamkit/src/steam/discovery/smart_cm_server_list.rs` — 972 lines
+#### `crates/steamkit/src/steam/discovery/smart_cm_server_list.rs` — 974 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Discovery/SmartCMServerList.cs`
 **Purpose:** Keeps the known CM servers together with the quality of each server/protocol combination, decides when the list has to be (re)fetched, and picks the next server candidate. It is the single place where the Steam Directory, the persisted provider list and the built-in fallback servers are reconciled.
 **How it works:**
@@ -6009,12 +6039,12 @@ The flow is:
 
 *The directory loader.* `ServerListDirectoryLoader` is `Arc<dyn Fn() -> BoxFuture<'static, Result<Vec<ServerRecord>, SteamError>> + Send + Sync>`. Two constructors exist:
 
-- `steam_directory_loader(base_address, cell_id, api_key, http_client, protocol_types)` — takes an already-built `reqwest::Client` (or `None`, in which case a default client with a 10 s timeout, `DIRECTORY_REQUEST_TIMEOUT`, is built per call).
+- `steam_directory_loader(base_address, cell_id, api_key, http_client, protocol_types)` — takes an already-built `reqwest::Client` (or `None`, in which case `load_server_list_from_steam_directory` builds a default client through `web_api_client_builder()` — no redirects, `referer(false)` — with a 10 s timeout, `DIRECTORY_REQUEST_TIMEOUT`). A caller-supplied client must already disable redirects and Referer: the API key is in the URL query.
 - `steam_directory_loader_with_factory(base_address, cell_id, api_key, factory, protocol_types)` — takes the configuration's `HttpClientFactory` and holds the client in an `Arc<OnceLock<reqwest::Client>>`. The factory is invoked through `client.get_or_init(|| factory(HttpClientPurpose::WebAPI))` **inside** the loader, so the user's HTTP client factory runs at most once and only when the server list is actually fetched for the first time.
 
 This laziness is deliberate and was a real defect before it was fixed. The C# reaches the directory through `SteamDirectory.LoadAsync(configuration)` → `configuration.GetAsyncWebAPIInterface("ISteamDirectory")` → `HttpClientFactory(HttpClientPurpose.WebAPI)`, and the factory call happens at the moment the directory is *queried*, not when the configuration is built. An earlier Rust version invoked the factory while the `SteamConfiguration` was being constructed; the test suite caught it (§12 of this guide, defect 6) and the fix was to move the construction into the `OnceLock`. The observable consequence: **building a `SteamConfiguration` never calls the user's HTTP client factory**; only the first server-list fetch does.
 
-`load_server_list_from_steam_directory(base_address, cell_id, api_key, http_client, protocol_types)` performs the actual query: it builds an `AsyncInterface` for the `ISteamDirectory` interface and calls `SteamDirectory::load_with_interface(&directory, cell_id, None, protocol_types, CancellationToken::new())`, which issues `ISteamDirectory/GetCMListForConnect` v1 in the `vdf` format.
+`load_server_list_from_steam_directory(base_address, cell_id, api_key, http_client, protocol_types)` performs the actual query: when `http_client` is `None` it builds a client through `web_api_client_builder()` (no redirects, `referer(false)`) with `DIRECTORY_REQUEST_TIMEOUT`; a supplied client is used unchanged. It builds an `AsyncInterface` for the `ISteamDirectory` interface and calls `SteamDirectory::load_with_interface(&directory, cell_id, None, protocol_types, CancellationToken::new())`, which issues `ISteamDirectory/GetCMListForConnect` v1 in the `vdf` format.
 
 *Resolution.* `resolve_server_list(force_refresh)` runs this sequence:
 
@@ -6068,7 +6098,7 @@ The returned record is **narrowed to the single protocol flag of the chosen entr
 - **The time spans are stored as `AtomicU64` millisecond counts.** Sub-millisecond values are truncated; the C#'s `TimeSpan` is exact.
 - **No lock is held across `.await`.** The single-flight state is a `parking_lot::Mutex<FetchState>` held only for the flag/generation updates; waiters use a `tokio::sync::watch` channel, so a slow directory fetch never blocks another resolution's bookkeeping.
 - **The `Debug` impl is hand-written** and prints `allow_directory_fetch`, whether a directory loader is present and `protocol_types`; the server list itself is not dumped.
-- **The directory request carries the Web API key** when one is configured: `SmartCMServerList::new` passes `Some(state.web_api_key.clone())` into the loader, and `build_params` in `web_api.rs` emits `key=…` unless the key is empty.
+- **The directory request carries the Web API key** when one is configured: `SmartCMServerList::new` passes `Some(state.web_api_key.clone())` into the loader, and `build_params` in `web_api.rs` emits `key=…` unless the key is empty. The default Web API client and the loader's no-client builder disable redirects and `Referer` so the key-bearing URL cannot be forwarded; a custom factory client must do the same.
 
 #### `crates/steamkit/src/steam/discovery/server_record.rs` — 322 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Discovery/ServerRecord.cs`
@@ -6185,18 +6215,18 @@ Three provided (defaulted) aliases exist: `load_servers` and `resolve_servers` b
 - **The C# does the work on a thread pool** (`Task.Run`); the Rust uses `tokio::fs`, which dispatches to the blocking pool.
 - **The Rust catches every I/O error, the C# only `IOException`.** Permission errors and the like are `IOException`s on both platforms, so the observable difference is minimal.
 
-#### `crates/steamkit/src/steam/discovery/isolated_storage_server_list_provider.rs` — 372 lines
+#### `crates/steamkit/src/steam/discovery/isolated_storage_server_list_provider.rs` — 766 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Discovery/IsolatedStorageServerListProvider.cs`
 **Purpose:** Persists the server list in a per-user store, so that two applications using the library do not fight over the same cache file.
-**How it works:** The struct is `{ filename: PathBuf }`; `new()` uses `default_filename()`, which resolves to `<temp dir>/steamkit/serverlist.protobuf` (`FILE_NAME = "serverlist.protobuf"`, `DIRECTORY_NAME = "steamkit"`, joined onto `std::env::temp_dir()`, falling back to `"."` when the temp dir is empty). `Default` is implemented and delegates to `new()`. `read_server_list` / `write_server_list` use exactly the same `read_server_list_file` reader, protobuf codec, caps and fail-closed error semantics as the file provider (`NotAFile`, `TooLarge`, `Io`, corrupt → warning + empty list; at most `MAX_SERVER_LIST_ENTRIES` entries), except that the write path first creates the parent directory with `tokio::fs::create_dir_all` and, on Unix, best-effort restricts it to owner-only (`set_permissions(…, 0o700)`, warning on failure) so another local account cannot plant the cache file. The `IServerListProvider` impl reports the file's modification time as the refresh timestamp.
+**How it works:** The struct is `{ filename: PathBuf }`; `new()` uses `default_filename()`, which resolves to `<temp dir>/steamkit/serverlist.protobuf` (`FILE_NAME = "serverlist.protobuf"`, `DIRECTORY_NAME = "steamkit"`, joined onto `std::env::temp_dir()`, falling back to `"."` when the temp dir is empty). `Default` delegates to `new()`. On read, `read_server_list` on Unix first calls `cache_owner_is_current_user()`: the parent must be a real directory (not a symlink) owned by the current uid and not writable by group or others (`private_directory_uid`, with ownership probed without `unsafe` by creating a `create_new` probe file in `std::env::temp_dir()` — not inside the cache directory, so an owned read-only `0o500` private directory can still be verified — and reading its uid), and the cache file must be a regular file owned by the same uid; a foreign or unsafe path fails closed to an empty list. It then uses the shared `read_server_list_file` reader, protobuf codec, caps and fail-closed semantics (`NotAFile`, `TooLarge`, `Io`, corrupt → warning + empty list; at most `MAX_SERVER_LIST_ENTRIES` entries). On write it creates the parent with `tokio::fs::create_dir_all`; on Unix it then requires a real directory owned by the current user (`owned_directory_uid`) and a successful `set_permissions(…, 0o700)` (a refusal or failed chmod logs a warning and returns `Ok(())` without writing). Windows keeps the previous per-user temp directory behaviour. The `IServerListProvider` impl reports the file's modification time as the refresh timestamp.
 
 **Notes and gotchas:**
 
 - **.NET `IsolatedStorage` has no Rust equivalent.** It is a Windows-only .NET Framework concept and is not available on .NET Core / .NET 5+ either. The port therefore keeps the *file format* identical but replaces the *storage location* with a per-user directory below the OS temp directory.
 - **The isolation is weaker than the C#'s.** `IsolatedStorageFile.GetUserStoreForAssembly()` is per user *and* per assembly; `<temp>/steamkit/` is per user (on Windows the temp dir is per user, and on Unix it is per user through `TMPDIR`) but shared between all programs that pick the same directory name. Two different applications using this library will therefore share the cache.
 - **The file content is interchangeable with the C#'s.** A file written by the Rust provider can be read by the C# provider and vice versa, because the protobuf byte layout is identical.
-- **`create_dir_all` failure is non-fatal** — it logs a warning and returns `Ok(())`, so the subsequent write attempt (and its own error handling) decides the outcome. The Unix `0o700` permission tightening is best-effort too: a failure logs a warning and the write still proceeds.
-- **The cache file is untrusted input.** A symlink, FIFO or device at the path is refused before opening, the size is bounded at 4 MiB both before and during the read, a corrupt file yields an empty list, and each entry's address length and protocol mask are validated before it becomes a `ServerRecord`.
+- **`create_dir_all` failure is non-fatal** — it logs a warning and returns `Ok(())`. On Unix the ownership and `0o700` checks are now required for a write: a directory that is not a real directory owned by the current user, or a failed `set_permissions`, logs a warning and returns without writing. Windows still relies on the per-user temp directory and does not verify owner ACLs (residual).
+- **The cache file is untrusted input.** A symlink, FIFO or device at the path is refused before opening, the size is bounded at 4 MiB both before and during the read, a corrupt file yields an empty list, and each entry's address length and protocol mask are validated before it becomes a `ServerRecord`. On Unix the ownership/permission check above runs before the file is read and fails closed; the probe file is created with `create_new` in the system temp directory and removed immediately, so reads work in an owned read-only (`0o500`) private directory; writes require an owned directory and chmod it to `0o700` before writing.
 - **The default path is computed per instance**, not cached in a static, so a changed `TMPDIR` between two constructions yields two different files.
 
 #### `crates/steamkit/src/steam/discovery/memory_server_list_provider.rs` — 50 lines
@@ -6271,7 +6301,7 @@ The C# spells the module `SteamKit2.CDN` and splits the client across two files 
 - **`host` and `v_host` are separate in the data model but identical in the two constructors.** The C#'s directory service is what sets them apart: `Host` is the machine to connect to, `VHost` is the name to put in the URL and the `Host` header.
 - **The C#'s `Server` is `sealed` and mutable;** the Rust's is `Clone` and immutable from the outside.
 
-#### `crates/steamkit/src/steam/cdn/depot_chunk.rs` — 699 lines
+#### `crates/steamkit/src/steam/cdn/depot_chunk.rs` — 804 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/CDN/DepotChunk.cs`
 **Purpose:** Decrypts and decompresses a single depot chunk, and verifies the result against the chunk metadata that came with the depot manifest.
 **How it works:**
@@ -6297,7 +6327,7 @@ A chunk has no header of its own; its metadata (the SHA-1 chunk id, the Adler32 
 4. The cipher is `aes::Aes256` with the depot key as the raw 256-bit key. **The IV is derived by decrypting the first 16 bytes of the input with AES in ECB mode**: `cipher.decrypt_block(&mut block)` over `data[..16]`. This is the "key derivation" step of the format — the depot key is used directly as the AES key, and the IV is stored encrypted under that same key.
 5. The ciphertext is `data[16..]`. It must be non-empty and a multiple of 16 bytes, otherwise `SteamError::Malformed("The depot chunk has an invalid length …")`.
 6. The ciphertext is copied into a `Vec` (`ciphertext.to_vec()`) and decrypted in place with `cbc::Decryptor::<aes::Aes256>::new_from_slices(depot_key, &iv)` and `decrypt_padded_mut::<Pkcs7>`. The number of plaintext bytes is `written`; `written < 16` yields `SteamError::Decompression("Not enough data in the decrypted depot chunk …")`.
-7. The plaintext is dispatched on its magic and **each decoder is capped at the chunk's `expected_length`**: `VSZa` → `decompress_vzstd_capped(plaintext, destination, expected_length)`, `VZa` → `VZipUtil::decompress(plaintext, destination, false)` (the LZMA decoder writes at most the expected length into the destination), `PK\x03\x04` → `decompress_pkzip_capped(plaintext, destination, expected_length)`. `decompress_vzstd_capped` validates the VZstd header/footer and size, sets `cap = declared.min(expected_length)`, bounds the zstd decoder's `window_log_max` with `zstd_window_log_max(cap)`, inflates through `take(cap + 1)` and rejects an over-long frame or a declared-size mismatch; `decompress_pkzip_capped` accepts a single-entry archive (Zip64 rejected), requires the entry's `uncompressed_size <= expected_length`, inflates deflate through `take(uncompressed_size + 1)` into a capacity bounded by `uncompressed_size.min(compressed.len() * 4)`, and rejects an over-long stream or a length mismatch (stored entries must match exactly). Both fail with `SteamError::Decompression` on a hostile container, never a panic or an over-allocation. Anything else is `SteamError::Decompression("Unexpected depot chunk compression (first four bytes are …)")`.
+7. The plaintext is dispatched on its magic and **each decoder is capped at the chunk's `expected_length`**: `VSZa` → `decompress_vzstd_capped(plaintext, destination, expected_length)`, `VZa` → `decompress_vzip_capped(plaintext, destination, expected_length)`, which pre-reads the frame with `VZipUtil::read_frame(buffer, VZIP_VERSION)`, rejects `frame.decompressed_size as usize != expected_length` with `SteamError::Decompression` before any LZMA decode, and calls `VZipUtil::decompress(buffer, &mut destination[..expected_length], false)`, `PK\x03\x04` → `decompress_pkzip_capped(plaintext, destination, expected_length)`. `decompress_vzstd_capped` validates the VZstd header/footer and size, sets `cap = declared.min(expected_length)`, bounds the zstd decoder's `window_log_max` with `zstd_window_log_max(cap)`, inflates through `take(cap + 1)` and rejects an over-long frame or a declared-size mismatch; `decompress_pkzip_capped` accepts a single-entry archive (Zip64 rejected), requires the entry's `uncompressed_size <= expected_length`, inflates deflate through `take(uncompressed_size + 1)` into a capacity bounded by `uncompressed_size.min(compressed.len() * 4)`, and rejects an over-long stream or a length mismatch (stored entries must match exactly). Both fail with `SteamError::Decompression` on a hostile container, never a panic or an over-allocation. Anything else is `SteamError::Decompression("Unexpected depot chunk compression (first four bytes are …)")`.
 8. The written length must equal `info.uncompressed_length`, otherwise `SteamError::Decompression`.
 9. The Adler32 of `destination[..written]` must equal `info.checksum`, otherwise `SteamError::Decompression("Processed data checksum is incorrect! …")`.
 10. The number of bytes written is returned.
@@ -6313,7 +6343,7 @@ A chunk has no header of its own; its metadata (the SHA-1 chunk id, the Adler32 
 - **`DecryptCbc` vs `decrypt_padded_mut`.** The C#'s `aes.DecryptCbc(input, iv, buffer, PaddingMode.PKCS7)` returns the plaintext length and removes the padding in one step. The Rust's `decrypt_padded_mut::<Pkcs7>` does the same but returns a borrow into the buffer, which is why the plaintext length has to be captured before the borrow ends.
 - **The key length check is a hard error in Rust and a debug-only assert in C#.** A 16-byte key would have been silently accepted by a release build of the C#.
 - **`destination` must be at least `uncompressed_length`**, not `compressed_length`: with a depot key the output is the *decompressed* chunk. The callers in `cdn/client.rs` enforce this before the download starts.
-- **The chunk path does not use `VZstdUtil::decompress` or `ZipUtil::decompress`.** Both have their own 64 MiB ceilings, which are too small for a depot chunk; `decompress_vzstd_capped` and `decompress_pkzip_capped` instead cap output at `min(container declaration, expected_length)` under the 1 GiB `MAX_DECOMPRESSED_CHUNK_SIZE` ceiling on the manifest's `uncompressed_length`. A hostile manifest cannot request a >1 GiB decompression, and a hostile compressed chunk cannot inflate past the small expected length — the zstd window log is bounded to the output size and both decoders read through `take(limit + 1)` to detect over-inflation before copying into `destination`. This is Rust-only hardening: the C# hands the chunk to `ZstdSharp`/`ZipArchive` with no ceiling.
+- **The chunk path does not use `VZstdUtil::decompress` or `ZipUtil::decompress`.** Both have their own 64 MiB ceilings, which are too small for a depot chunk; `decompress_vzstd_capped` and `decompress_pkzip_capped` instead cap output at `min(container declaration, expected_length)` under the 1 GiB `MAX_DECOMPRESSED_CHUNK_SIZE` ceiling on the manifest's `uncompressed_length`. A hostile manifest cannot request a >1 GiB decompression, and a hostile compressed chunk cannot inflate past the small expected length — the zstd window log is bounded to the output size and both decoders read through `take(limit + 1)` to detect over-inflation before copying into `destination`. The VZip branch pre-reads the frame with `VZipUtil::read_frame(buffer, VZIP_VERSION)`, rejects a declared size different from `expected_length` with `SteamError::Decompression` before any LZMA decode, and passes `destination[..expected_length]`. This is Rust-only hardening: the C# hands the chunk to `ZstdSharp`/`ZipArchive` with no ceiling.
 
 #### `crates/steamkit/src/steam/cdn/client.rs` — 1055 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/CDN/Client.cs` (the first half; the Lancache half is `ClientLancache.cs`)
@@ -6406,7 +6436,7 @@ There are two "interfaces" in the C# sense, and they are what the task means by 
 **How it works:** `pub mod content_server_directory_service; pub mod steam_configuration_web_api_extensions; pub mod steam_directory; pub mod web_api; pub mod web_api_request_exception;`
 **Notes and gotchas:** `steam_directory.rs` and `content_server_directory_service.rs` are the two "service" helpers; `web_api.rs` is the transport; `steam_configuration_web_api_extensions.rs` is the glue to `SteamConfiguration`; `web_api_request_exception.rs` is the error type.
 
-#### `crates/steamkit/src/steam/webapi/web_api.rs` — 872 lines
+#### `crates/steamkit/src/steam/webapi/web_api.rs` — 1012 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/WebAPI/WebAPI.cs`
 **Purpose:** The transport for the Steam Web API: builds the request URL, encodes the arguments, performs the request under a timeout, and decodes the response as VDF (`KeyValue`) or protobuf.
 **How it works:**
@@ -6429,7 +6459,7 @@ pub type WebApiArgs = Vec<WebApiArgument>;
 
 *Result envelope.* `WebAPIResponse<TResponse> { result: EResult, body: TResponse }` — the C#'s `WebAPI.WebAPIResponse<TResponse>` with `Result` and `Body`.
 
-*`WebAPI` (a unit struct with associated functions).* `get_interface(iface, api_key)`, `get_interface_with_base_address(base_address, iface, api_key)`, `get_async_interface(iface, api_key)` and `get_async_interface_with_base_address(...)` all build an interface over a default HTTP client created by `create_default_http_client()` — a `reqwest::Client` with a 100 s timeout.
+*`WebAPI` (a unit struct with associated functions).* `get_interface(iface, api_key)`, `get_interface_with_base_address(base_address, iface, api_key)`, `get_async_interface(iface, api_key)` and `get_async_interface_with_base_address(...)` all build an interface over a default HTTP client created by `create_default_http_client()`: `web_api_client_builder()` with `.redirect(reqwest::redirect::Policy::none())` and `.referer(false)`, plus a 100 s timeout (no unhardened fallback). `load_server_list_from_steam_directory` uses the same builder when no client is supplied.
 
 *`Interface`.* A thin facade over `Arc<AsyncInterface>`: `iface()`, `timeout()` / `set_timeout()`, `async_interface()`, and the two call methods. Its methods are `async fn` — the C#'s `Interface.Call` blocks on the underlying task (`callTask.Wait(Timeout)`), and blocking a tokio worker thread is not allowed.
 
@@ -6460,6 +6490,7 @@ pub type WebApiArgs = Vec<WebApiArgument>;
 - **`WebAPIResponse` is only produced by the protobuf-with-request overload**, exactly like the C#.
 - **There is no `Dispose`.** The C#'s `Interface`/`AsyncInterface` implement `IDisposable` and dispose the `HttpClient`. A `reqwest::Client` is `Clone` and shares its connection pool between clones, so the Rust has nothing to dispose; dropping the last clone releases the pool.
 - **`WebAPIResponse::result` defaults to `EResult::Invalid`**, not to `OK`, when the `x-eresult` header is absent. The C# has the same default (`var eresult = EResult.Invalid;`).
+- **The default Web API client refuses redirects and never sends `Referer`.** `web_api_client_builder()` is the single builder behind `create_default_http_client()` and the directory loader's fallback; `default_http_client_factory()`'s `HttpClientPurpose::WebAPI` arm applies the same two settings. Because the API key travels in the URL query, a client passed directly to `Interface::new` / `AsyncInterface::new` (or returned by a custom `HttpClientFactory`) is not rewritten and must disable redirects and `referer(false)` itself.
 
 #### `crates/steamkit/src/steam/webapi/steam_configuration_web_api_extensions.rs` — 71 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/WebAPI/SteamConfigurationWebAPIExtensions.cs`
@@ -7795,7 +7826,7 @@ crates/steamkit-samples/
     lib.rs                8 lines - crate docs + a VERSION constant
     bin/
       000_authentication.rs                    309 lines
-      001_authentication_with_qr_code.rs       249 lines
+      001_authentication_with_qr_code.rs       243 lines
       002_web_cookie.rs                        276 lines
       003_server_list.rs                       169 lines
       004_legacy_login.rs                      121 lines
@@ -7807,9 +7838,9 @@ crates/steamkit-samples/
       020_friends.rs                           194 lines
       021_web_api.rs                           124 lines
       022_dota_match_request.rs                415 lines
-      900_live_check.rs                        466 lines  (Rust-only)
+      900_live_check.rs                        499 lines  (Rust-only)
       999_test_bed.rs                          103 lines
-      qr_code/mod.rs                           757 lines  (shared, see 7.1.4)
+      qr_code/mod.rs                           944 lines  (shared, see 7.1.4)
 ```
 
 Dependencies: `steamkit`, `steamkit-protos` (the samples use the generated
@@ -7846,10 +7877,14 @@ network during the port. It is not a claim about what the code does.
 | `999_test_bed.rs` | `Samples/999_TestBed/Program.cs` | none (anonymous logon) | **run** - reached a real Steam CM server, over the websocket transport, back when that transport was the one in use |
 
 **The QR code is also written as an SVG.** The terminal art is drawn with `U+2588 FULL
-BLOCK`, which needs a console font that carries the block-drawing glyphs. The sample
-therefore also writes the code as an SVG to `%TEMP%\steamkit-qr-login.svg`, which opens in
-any browser, where the phone can scan it off the screen. The file is rewritten every time
-Steam refreshes the challenge.
+BLOCK`, which needs a console font that carries the block-drawing glyphs. The samples also call
+`qr_code::write_login_svg`, which writes a new randomly named SVG under the temp directory:
+`<temp>/steamkit-qr-login-<token>/login.svg` inside a fresh `0o700` directory on Unix (file
+created with `create_new` and mode `0o600`), or `<temp>/steamkit-qr-login-<token>.svg` on
+Windows. A returned `LoginSvg` deletes the file (and its directory on Unix) on `Drop`. Each
+sample hands the initial `LoginSvg` to its refresh task, so a refreshed challenge drops and
+deletes the previous file immediately; when the refresh task ends (session end, `QrLogon::cancel`
+or scan timeout) its guard drops the last file and directory.
 
 Fifteen binaries - the fourteen ports plus the Rust-only `900_live_check`: six executed,
 nine compiled but not run.
@@ -7929,9 +7964,10 @@ change.
 
 #### 7.1.4 `mod qr_code` - the shared QR renderer
 
-`crates/steamkit-samples/src/bin/qr_code/mod.rs` (757 lines) is the only shared
-module in the samples crate. It is declared with `mod qr_code;` inside
-`001_authentication_with_qr_code.rs`, and because it lives in a sub-directory of
+`crates/steamkit-samples/src/bin/qr_code/mod.rs` (944 lines) is the shared
+module in the samples crate. It is declared with `mod qr_code;` inside the
+QR-using binaries (`001_authentication_with_qr_code.rs`, `900_live_check.rs` and
+`902_live_account.rs`), and because it lives in a sub-directory of
 `bin/`, cargo does **not** treat it as a second binary.
 
 The C# sample draws the challenge URL with the third-party `QRCoder` package
@@ -7956,7 +7992,17 @@ Public API:
   version that fits (`choose_version`), encodes, places the codewords, chooses
   and applies the mask, and draws the format/version information. Returns
   `Err` with a message when the text is too long for version 10.
+* `QrCode::to_svg(&self) -> String` - renders the module matrix as a standalone SVG document.
 * `QrCode::to_ascii_art(&self) -> String` - renders the module matrix.
+* `LoginSvg` / `write_login_svg(svg: &str) -> std::io::Result<LoginSvg>` - writes the SVG to a
+  new private temp file; `LoginSvg::path()` returns the path and `Drop` removes the file (and
+  its directory on Unix). On Unix `write_login_svg` creates a fresh `0o700`
+  `<temp>/steamkit-qr-login-<token>/` with `DirBuilder::create` and `login.svg` with
+  `create_new` and mode `0o600`; on Windows it creates
+  `<temp>/steamkit-qr-login-<token>.svg` with `create_new`. `create_new` never follows a
+  pre-planted symlink or overwrites an existing file, and `random_token()` (std-only:
+  `RandomState`, pid and nanos) makes the name unpredictable. The login authorisation URL is a
+  credential, so these steps are Rust-only hardening. Each sample hands the initial `LoginSvg` into its refresh task, so refresh replacements and shutdown both delete the SVG.
 
 **Gotcha:** despite the name, `to_ascii_art` is not pure ASCII. A dark module is
 drawn as two `U+2588 FULL BLOCK` characters and a light module as two spaces, so
@@ -7996,7 +8042,7 @@ and then ignored**, not treated as a failed logon: the client is moving to
 another CM server by itself and will repeat the logon there. Every other
 non-`OK` result is still fatal.
 
-##### `crates/steamkit-samples/src/bin/001_authentication_with_qr_code.rs` - 231 lines
+##### `crates/steamkit-samples/src/bin/001_authentication_with_qr_code.rs` - 243 lines
 **C# counterpart:** `Samples/001_AuthenticationWithQrCode/Program.cs`
 **Purpose:** The QR-code authentication flow - Steam hands out a challenge URL,
 the user confirms the login from the Steam mobile app.
@@ -8005,8 +8051,12 @@ the user confirms the login from the Steam mobile app.
 challenge URL immediately and spawns a task that redraws it every time the
 `challenge_url_changed()` receiver yields a new URL ("Steam has refreshed the
 challenge url"). `draw_qr_code` prints the URL and then the ASCII art from
-`mod qr_code`; if the URL is too long it prints "The challenge URL is too long
-to be rendered as a QR code." and returns. After
+`mod qr_code`, writes the SVG through `write_login_svg` and returns
+`Option<LoginSvg>`; if the URL is too long it prints "The challenge URL is too long
+to be rendered as a QR code." and returns `None`. The initial `LoginSvg` is created as
+`initial_svg` and moved into the refresh task (`let mut qr_svg = initial_svg`), so a refreshed
+challenge drops and deletes the previous file immediately and the task's final guard cleans up
+when the session ends. After
 `polling_wait_for_result` it logs on with the refresh token and, like sample
 000, logs off again once the logon succeeds. `DisconnectedCallback` ends the
 program, as in the C#.
@@ -8283,12 +8333,12 @@ the match with reflection over the protobuf message; the Rust port prints the
 fields explicitly, because the generated Rust structs have no reflection. The
 match id is a `u64` in both.
 
-##### `crates/steamkit-samples/src/bin/900_live_check.rs` - 471 lines
+##### `crates/steamkit-samples/src/bin/900_live_check.rs` - 499 lines
 **C# counterpart:** none - a Rust-only check, not a port of a C# sample.
 **Purpose:** Checks against live Steam what a logged-on session can do, with a single QR
 scan and no password.
 **How it works:** takes **no arguments**. It logs on with the QR flow of sample `001`
-(including its `QrLogon` one-session-at-a-time logic), then runs nine checks, each
+(including its `QrLogon` one-session-at-a-time logic and guarded `LoginSvg` output), then runs nine checks, each
 printing a `PASS` or `FAIL` line: the logon; the SteamID (assigned, an individual
 account); the `AccountInfoCallback`; the first full `FriendsListCallback`; the unified
 message `Player.GetGameBadgeLevels#1`; the PICS access token and product info of app 730
@@ -8296,7 +8346,7 @@ message `Player.GetGameBadgeLevels#1`; the PICS access token and product info of
 that the session stays up for 60 seconds while idle; and that `log_off` ends the session
 and it is not resumed. The callbacks only record what they saw in an `Observed` struct;
 the checks run in order in `main` and poll it through `wait_for`, with a 30-second limit
-per check and ten minutes for the scan. It exits with status 1 if any check failed.
+per check and ten minutes for the scan. `main` returns `Result<ExitCode>` (`ExitCode::FAILURE` when a check failed) instead of calling `std::process::exit`, so the runtime drops spawned tasks and their SVG files; after a scan timeout or at normal cleanup it calls `qr_logon.cancel()` before `pump_stop.cancel()` and `disconnect()`, cancelling any QR session still polling so its refresh task deletes the SVG.
 **Notes and gotchas:** it runs on the account of whoever scans the code, so it is
 written to change nothing there: it never sets the persona state - the account does not
 appear online to friends - and it does not accept friend requests (sample `020` does).
@@ -8547,7 +8597,7 @@ test result: ok. 332 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out
 ```
 
 **332 passed, 0 failed, 5 ignored** when this section was written. The current
-suite is **855 passed, 0 failed, 4 ignored across 78 binaries** (measured
+suite is **981 passed, 0 failed, 4 ignored across 78 binaries** (measured
 2026-11-04); the breakdown below explains the composition, not the current total.
 At the time, the arithmetic reconciled exactly:
 
@@ -8823,7 +8873,7 @@ match on the error variant the port reports.
 zeroed-buffer bug (the IV was decrypted from a zeroed `iv` instead of
 `data[..16]`) and the `lzma` `bit - 1` underflow.
 
-##### `crates/steamkit-tests/tests/depot_manifest.rs` - 318 lines
+##### `crates/steamkit-tests/tests/depot_manifest.rs` - 344 lines
 **C# counterpart:** `SteamKit2/Tests/DepotManifestFacts.cs`
 **Purpose:** Parsing and decrypting depot manifests, and the binary
 serialisation round trip.
@@ -9038,7 +9088,7 @@ before the harness writes its own summary, so the captured output holds nothing
 but the listener's line. This is one of the four "ignored" entries - see
 7.2.4.
 
-##### `crates/steamkit-tests/tests/smart_cm_server_list.rs` - 621 lines
+##### `crates/steamkit-tests/tests/smart_cm_server_list.rs` - 709 lines
 **C# counterpart:** `SteamKit2/Tests/SmartCMServerListFacts.cs`
 **Purpose:** The smart CM server list - candidate selection, ordering, marking
 and merging.
@@ -9079,7 +9129,7 @@ zeroed, process start time filled in, box id zeroed.
 the job id (`process id | process start time | box id | sequence`), which the
 C# builds in `SteamClient.GetNextJobID`.
 
-##### `crates/steamkit-tests/tests/steam_configuration.rs` - 566 lines
+##### `crates/steamkit-tests/tests/steam_configuration.rs` - 622 lines
 **C# counterpart:** `SteamKit2/Tests/SteamConfigurationFacts.cs`
 **Purpose:** The default and the configured `SteamConfiguration`.
 **How it works:** the C# file holds two test classes; each becomes a module
@@ -9444,7 +9494,7 @@ bytes differ from the plain text), not by content.
 out `MockConnection`s and whose dispatcher records what the client reports.
 *Dispatching* - the hello; a burst of 2 000 messages behind a slow handler,
 complete and in order; a message right behind `Connected` is dispatched after
-it; an unparseable packet and `ClientServerUnavailable` disconnect; the session
+it; an unparseable packet and a live-session `ClientServerUnavailable` disconnect once (a pre-logon or repeated notice is ignored); the session
 token is recorded. *Multi messages* - plain and gzipped, nested, a malformed
 message inside one (which disconnects, as in the C#), and one that does not
 decompress. *Logging on* - the identity from the logon response is stamped on
@@ -9555,7 +9605,7 @@ $env:CARGO_BUILD_JOBS = 2
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **855 passed, 0 failed, 4 ignored**. `--no-fail-fast` matters: it lets
+Expect **981 passed, 0 failed, 4 ignored**. `--no-fail-fast` matters: it lets
 every test binary report, so one failure does not hide the rest. §11.1 of this guide
 governs the build (one shared `target/`, `CARGO_BUILD_JOBS=2`, never two cargo
 runs at once).
@@ -10400,7 +10450,7 @@ $env:CARGO_BUILD_JOBS = 2
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **855 passed, 0 failed, 4 ignored**.
+Expect **981 passed, 0 failed, 4 ignored**.
 
 **Always use `--no-fail-fast`.** Without it, cargo stops at the first failing test binary
 and hides every failure after it. That is not a hypothetical: an earlier run of this project
@@ -10586,7 +10636,7 @@ git show 94812dc3:SteamKit2/SteamKit2/Types/SteamID.cs
 | `Resources/ProtobufDumper` | ported; **exercised** — `--protos` round-trips the 72 vendored `steam/` protos (72 in, 72 out, stable) |
 | `Resources/NetHookAnalyzer2` | ported to a CLI; **exercised** — it decodes a real capture produced by the port itself |
 | `Resources/NetHook2` | ported to a `cdylib`; the log format is proven consistent with the analyzer, but the DLL has **never been injected into a real `Steam.exe`** — see [§15.2](#152-what-still-needs-a-person) |
-| `SteamKit2/Tests` | 33 of 34 files ported; `Helpers/*` folded into `tests/common/mod.rs`; plus seven Rust-only files (§7.2.8). **855 pass, 0 fail, 4 ignored** |
+| `SteamKit2/Tests` | 33 of 34 files ported; `Helpers/*` folded into `tests/common/mod.rs`; plus seven Rust-only files (§7.2.8). **981 pass, 0 fail, 4 ignored** |
 | Live-network tests | 4 `#[ignore]`d (documented inline) |
 | The CM protocol over TCP | **exercised** — the server answers the logon with a `ClientLogOnResponse`; see [§15](#15-what-has-been-verified-against-live-steam) |
 | The CM protocol over the websocket | **not working** — the server does not answer the hello |

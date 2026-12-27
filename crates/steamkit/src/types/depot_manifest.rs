@@ -44,6 +44,37 @@ const PROTOBUF_SIGNATURE_MAGIC: u32 = 0x1B81_B817;
 /// The magic value that marks the end of the manifest.
 const PROTOBUF_ENDOFMANIFEST_MAGIC: u32 = 0x32C4_15AB;
 
+/// The maximum number of file mappings accepted in one manifest.
+const MAX_MANIFEST_FILE_MAPPINGS: usize = 1_000_000;
+
+/// The maximum number of chunks accepted across all mappings of one manifest.
+const MAX_MANIFEST_CHUNKS: usize = 10_000_000;
+
+/// The maximum estimated resident size of a decoded manifest: the serialized
+/// payload plus one decoded record per mapping and chunk. Keeps a hostile
+/// payload of tiny entries from amplifying into GiB of memory.
+const MAX_MANIFEST_DECODED_SIZE: usize = 256 * 1024 * 1024;
+
+/// `ContentManifestPayload.mappings`, a repeated length-delimited message.
+const PAYLOAD_MAPPINGS_FIELD: u64 = 1;
+
+/// `ContentManifestPayload.FileMapping.chunks`, a repeated length-delimited message.
+const MAPPING_CHUNKS_FIELD: u64 = 6;
+
+const PROTOBUF_WIRE_VARINT: u8 = 0;
+const PROTOBUF_WIRE_SIXTY_FOUR_BIT: u8 = 1;
+const PROTOBUF_WIRE_LENGTH_DELIMITED: u8 = 2;
+const PROTOBUF_WIRE_START_GROUP: u8 = 3;
+const PROTOBUF_WIRE_END_GROUP: u8 = 4;
+const PROTOBUF_WIRE_THIRTY_TWO_BIT: u8 = 5;
+
+/// Matches prost's default recursion limit for nested groups.
+const PROTOBUF_MAX_GROUP_DEPTH: usize = 100;
+
+/// The largest valid protobuf field number: the top 3 bits of a tag hold the
+/// wire type, leaving 29 bits for the field number.
+const PROTOBUF_MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
+
 /// A single chunk of a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChunkData {
@@ -465,6 +496,9 @@ impl DepotManifest {
                     let length = reader.read_u32()? as usize;
                     let bytes = reader.read_bytes(length);
 
+                    // Reject amplifying entry counts before prost materializes them.
+                    validate_protobuf_manifest_payload(&bytes)?;
+
                     // Same layout `serialize` hashes: the length prefix and the payload.
                     let mut crc_data = Vec::with_capacity(4 + bytes.len());
                     crc_data.extend_from_slice(&(length as u32).to_le_bytes());
@@ -509,6 +543,21 @@ impl DepotManifest {
     /// Fills this in from a v4 (binary) manifest.
     fn parse_binary_manifest(&mut self, manifest: &Steam3Manifest) -> Result<(), SteamError> {
         let filenames_encrypted = manifest.are_file_names_encrypted;
+        let total_chunks = manifest
+            .mapping
+            .iter()
+            .try_fold(0usize, |total, mapping| {
+                total.checked_add(mapping.chunks.len())
+            })
+            .ok_or_else(|| {
+                SteamError::Malformed("Depot manifest chunk count overflows.".to_string())
+            })?;
+        check_manifest_budget(
+            manifest.mapping.len(),
+            total_chunks,
+            manifest.file_mapping_size as usize,
+        )?;
+
         let mut files = Vec::with_capacity(manifest.mapping.len());
 
         for file_mapping in &manifest.mapping {
@@ -555,6 +604,19 @@ impl DepotManifest {
         &mut self,
         payload: &ContentManifestPayload,
     ) -> Result<(), SteamError> {
+        // The serialized payload is checked before decoding; keep the count
+        // check here as defense in depth for an already-built payload.
+        let total_chunks = payload
+            .mappings
+            .iter()
+            .try_fold(0usize, |total, mapping| {
+                total.checked_add(mapping.chunks.len())
+            })
+            .ok_or_else(|| {
+                SteamError::Malformed("Depot manifest chunk count overflows.".to_string())
+            })?;
+        check_manifest_budget(payload.mappings.len(), total_chunks, 0)?;
+
         let mut files = Vec::with_capacity(payload.mappings.len());
 
         for file_mapping in &payload.mappings {
@@ -623,6 +685,235 @@ fn verify_payload_crc(
         )));
     }
 
+    Ok(())
+}
+
+/// Builds a malformed-payload error.
+fn malformed_payload(message: impl Into<String>) -> SteamError {
+    SteamError::Malformed(format!(
+        "Invalid depot manifest payload: {}",
+        message.into()
+    ))
+}
+
+/// Rejects mapping and chunk counts, or an estimated decoded size, that are
+/// implausible against the manifest budget.
+fn check_manifest_budget(
+    mappings: usize,
+    chunks: usize,
+    serialized_bytes: usize,
+) -> Result<(), SteamError> {
+    if mappings > MAX_MANIFEST_FILE_MAPPINGS {
+        return Err(SteamError::Malformed(format!(
+            "Depot manifest declares {mappings} file mappings, more than the limit of {MAX_MANIFEST_FILE_MAPPINGS}."
+        )));
+    }
+
+    if chunks > MAX_MANIFEST_CHUNKS {
+        return Err(SteamError::Malformed(format!(
+            "Depot manifest declares {chunks} chunks, more than the limit of {MAX_MANIFEST_CHUNKS}."
+        )));
+    }
+
+    // Count the larger of the wire record and the decoded record for each
+    // entry, plus the serialized payload that stays alive while decoding.
+    let mapping_size = std::mem::size_of::<FileData>().max(std::mem::size_of::<ProtoFileMapping>());
+    let chunk_size = std::mem::size_of::<ChunkData>().max(std::mem::size_of::<ProtoChunkData>());
+    let estimated = mappings
+        .checked_mul(mapping_size)
+        .and_then(|bytes| {
+            chunks
+                .checked_mul(chunk_size)
+                .and_then(|chunk_bytes| bytes.checked_add(chunk_bytes))
+        })
+        .and_then(|bytes| bytes.checked_add(serialized_bytes))
+        .ok_or_else(|| {
+            SteamError::Malformed("Depot manifest decoded size is too large.".to_string())
+        })?;
+
+    if estimated > MAX_MANIFEST_DECODED_SIZE {
+        return Err(SteamError::Malformed(format!(
+            "Depot manifest decoded size (~{estimated} bytes for {mappings} file mappings and {chunks} chunks) exceeds the limit of {MAX_MANIFEST_DECODED_SIZE} bytes."
+        )));
+    }
+
+    Ok(())
+}
+
+/// Counts the mappings and chunks of a serialized `ContentManifestPayload`
+/// without decoding it, rejecting a payload that exceeds the manifest budget
+/// before prost can materialize its repeated fields.
+fn validate_protobuf_manifest_payload(bytes: &[u8]) -> Result<(), SteamError> {
+    let mut mappings = 0usize;
+    let mut chunks = 0usize;
+    let mut position = 0usize;
+
+    while position < bytes.len() {
+        let key = read_protobuf_varint(bytes, &mut position)?;
+        let field = key >> 3;
+        let wire_type = (key & 0x07) as u8;
+
+        validate_protobuf_field_number(field)?;
+
+        if field == PAYLOAD_MAPPINGS_FIELD && wire_type == PROTOBUF_WIRE_LENGTH_DELIMITED {
+            let mapping = read_protobuf_length_delimited(bytes, &mut position)?;
+            mappings += 1;
+            check_manifest_budget(mappings, chunks, bytes.len())?;
+            scan_mapping_chunks(mapping, mappings, &mut chunks, bytes.len())?;
+        } else {
+            skip_protobuf_field(bytes, &mut position, field, wire_type, 0)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Counts the chunks inside one serialized `FileMapping`, enforcing the
+/// manifest budget as each chunk is seen.
+fn scan_mapping_chunks(
+    mapping: &[u8],
+    mappings: usize,
+    chunks: &mut usize,
+    serialized_bytes: usize,
+) -> Result<(), SteamError> {
+    let mut position = 0usize;
+
+    while position < mapping.len() {
+        let key = read_protobuf_varint(mapping, &mut position)?;
+        let field = key >> 3;
+        let wire_type = (key & 0x07) as u8;
+
+        validate_protobuf_field_number(field)?;
+
+        if field == MAPPING_CHUNKS_FIELD && wire_type == PROTOBUF_WIRE_LENGTH_DELIMITED {
+            read_protobuf_length_delimited(mapping, &mut position)?;
+            *chunks = chunks
+                .checked_add(1)
+                .ok_or_else(|| malformed_payload("chunk count overflows"))?;
+            check_manifest_budget(mappings, *chunks, serialized_bytes)?;
+        } else {
+            skip_protobuf_field(mapping, &mut position, field, wire_type, 0)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads a base-128 varint, rejecting truncated or overlong encodings.
+fn read_protobuf_varint(data: &[u8], position: &mut usize) -> Result<u64, SteamError> {
+    let mut value = 0u64;
+
+    for shift in (0..64).step_by(7) {
+        let byte = *data
+            .get(*position)
+            .ok_or_else(|| malformed_payload("truncated varint"))?;
+        *position += 1;
+
+        if shift == 63 && byte > 1 {
+            return Err(malformed_payload("varint overflows 64 bits"));
+        }
+
+        value |= u64::from(byte & 0x7F) << shift;
+
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+
+    Err(malformed_payload("varint is too long"))
+}
+
+/// Reads a length-delimited field and returns its contents.
+fn read_protobuf_length_delimited<'a>(
+    data: &'a [u8],
+    position: &mut usize,
+) -> Result<&'a [u8], SteamError> {
+    let length = read_protobuf_varint(data, position)?;
+    let length =
+        usize::try_from(length).map_err(|_| malformed_payload("length does not fit in memory"))?;
+    let end = (*position)
+        .checked_add(length)
+        .ok_or_else(|| malformed_payload("length overflows"))?;
+    let slice = data
+        .get(*position..end)
+        .ok_or_else(|| malformed_payload("length-delimited field is truncated"))?;
+    *position = end;
+    Ok(slice)
+}
+
+/// Rejects field numbers outside protobuf's valid range.
+fn validate_protobuf_field_number(field: u64) -> Result<(), SteamError> {
+    if field == 0 || field > PROTOBUF_MAX_FIELD_NUMBER {
+        return Err(malformed_payload(format!(
+            "invalid field number {field} (must be between 1 and {PROTOBUF_MAX_FIELD_NUMBER})"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Skips one protobuf field without interpreting it. `field` is the tag's
+/// field number, used to match an END_GROUP tag to its START_GROUP.
+fn skip_protobuf_field(
+    data: &[u8],
+    position: &mut usize,
+    field: u64,
+    wire_type: u8,
+    depth: usize,
+) -> Result<(), SteamError> {
+    match wire_type {
+        PROTOBUF_WIRE_VARINT => {
+            read_protobuf_varint(data, position)?;
+            Ok(())
+        }
+        PROTOBUF_WIRE_SIXTY_FOUR_BIT => skip_protobuf_bytes(data, position, 8),
+        PROTOBUF_WIRE_LENGTH_DELIMITED => {
+            read_protobuf_length_delimited(data, position)?;
+            Ok(())
+        }
+        PROTOBUF_WIRE_START_GROUP => {
+            if depth >= PROTOBUF_MAX_GROUP_DEPTH {
+                return Err(malformed_payload("groups are nested too deeply"));
+            }
+
+            loop {
+                let key = read_protobuf_varint(data, position)?;
+                let inner_field = key >> 3;
+                let inner_wire_type = (key & 0x07) as u8;
+
+                validate_protobuf_field_number(inner_field)?;
+
+                if inner_wire_type == PROTOBUF_WIRE_END_GROUP {
+                    if inner_field != field {
+                        return Err(malformed_payload(format!(
+                            "end-group tag for field {inner_field} does not match the group for field {field}"
+                        )));
+                    }
+                    return Ok(());
+                }
+
+                skip_protobuf_field(data, position, inner_field, inner_wire_type, depth + 1)?;
+            }
+        }
+        PROTOBUF_WIRE_END_GROUP => Err(malformed_payload(
+            "unexpected end-group tag without an open group",
+        )),
+        PROTOBUF_WIRE_THIRTY_TWO_BIT => skip_protobuf_bytes(data, position, 4),
+        _ => Err(malformed_payload("invalid wire type")),
+    }
+}
+
+/// Advances `position` by `count` bytes, rejecting a truncated field.
+fn skip_protobuf_bytes(data: &[u8], position: &mut usize, count: usize) -> Result<(), SteamError> {
+    let end = (*position)
+        .checked_add(count)
+        .ok_or_else(|| malformed_payload("field overflows"))?;
+
+    if end > data.len() {
+        return Err(malformed_payload("field is truncated"));
+    }
+
+    *position = end;
     Ok(())
 }
 
@@ -732,5 +1023,187 @@ fn cmp_ordinal_ignore_case(left: &str, right: &str) -> Ordering {
                 other => return other,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_varint(mut value: u64, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7F) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_budget_rejects_oversized_counts() {
+        assert!(check_manifest_budget(MAX_MANIFEST_FILE_MAPPINGS + 1, 0, 0).is_err());
+        assert!(check_manifest_budget(0, MAX_MANIFEST_CHUNKS + 1, 0).is_err());
+        // The decoded-size budget is tighter than the raw chunk cap.
+        assert!(check_manifest_budget(0, MAX_MANIFEST_CHUNKS, 0).is_err());
+        assert!(check_manifest_budget(MAX_MANIFEST_FILE_MAPPINGS, 0, 0).is_ok());
+        assert!(check_manifest_budget(10, 10, 1024).is_ok());
+    }
+
+    #[test]
+    fn validates_a_small_payload() {
+        // One mapping holding one empty chunk.
+        let payload = [0x0A, 0x02, 0x32, 0x00];
+        validate_protobuf_manifest_payload(&payload).expect("the payload is within limits");
+    }
+
+    #[test]
+    fn rejects_a_truncated_payload() {
+        let payload = [0x0A, 0x05, 0x32];
+        assert!(matches!(
+            validate_protobuf_manifest_payload(&payload),
+            Err(SteamError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_too_many_mappings_before_decoding() {
+        let mut payload = Vec::with_capacity((MAX_MANIFEST_FILE_MAPPINGS + 1) * 2);
+        for _ in 0..=MAX_MANIFEST_FILE_MAPPINGS {
+            // Field 1 (mappings), length-delimited, empty FileMapping.
+            payload.extend_from_slice(&[0x0A, 0x00]);
+        }
+
+        match validate_protobuf_manifest_payload(&payload) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("file mappings"), "got: {message}")
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_an_amplifying_chunk_count_before_decoding() {
+        // Each empty chunk is 2 wire bytes but a decoded record is much larger,
+        // so five million of them exceed the decoded-size budget.
+        const CHUNKS: usize = 5_000_000;
+        let mapping_len = CHUNKS * 2;
+        let mut payload = Vec::with_capacity(mapping_len + 10);
+        payload.push(0x0A);
+        encode_varint(mapping_len as u64, &mut payload);
+        let mapping_start = payload.len();
+        payload.resize(mapping_start + mapping_len, 0);
+        for pair in payload[mapping_start..].chunks_exact_mut(2) {
+            pair[0] = 0x32; // Field 6 (chunks), length-delimited.
+            pair[1] = 0x00; // Empty ChunkData.
+        }
+
+        match validate_protobuf_manifest_payload(&payload) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("decoded size"), "got: {message}")
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+    }
+
+    fn encode_tag(field: u64, wire_type: u64, out: &mut Vec<u8>) {
+        encode_varint((field << 3) | wire_type, out);
+    }
+
+    #[test]
+    fn accepts_groups_with_matching_end_tags() {
+        let mut payload = Vec::new();
+        encode_tag(2, 3, &mut payload); // START_GROUP field 2
+        encode_tag(1, 0, &mut payload); // varint field 1
+        payload.push(0x01);
+        encode_tag(5, 3, &mut payload); // START_GROUP field 5
+        encode_tag(5, 4, &mut payload); // END_GROUP field 5
+        encode_tag(2, 4, &mut payload); // END_GROUP field 2
+
+        validate_protobuf_manifest_payload(&payload).expect("matched groups are skipped");
+    }
+
+    #[test]
+    fn rejects_a_mismatched_end_group_field_number() {
+        let mut payload = Vec::new();
+        encode_tag(2, 3, &mut payload); // START_GROUP field 2
+        encode_tag(3, 4, &mut payload); // END_GROUP field 3
+
+        match validate_protobuf_manifest_payload(&payload) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("end-group"), "got: {message}")
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_a_stray_end_group_tag() {
+        let mut payload = Vec::new();
+        encode_tag(1, 4, &mut payload); // END_GROUP field 1 at top level
+
+        match validate_protobuf_manifest_payload(&payload) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("end-group"), "got: {message}")
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_a_group_without_an_end_tag() {
+        let mut payload = Vec::new();
+        encode_tag(2, 3, &mut payload); // START_GROUP field 2
+        encode_tag(1, 0, &mut payload); // varint field 1
+        payload.push(0x01);
+
+        assert!(matches!(
+            validate_protobuf_manifest_payload(&payload),
+            Err(SteamError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_out_of_range_field_numbers() {
+        // Field number 0.
+        let mut zero = Vec::new();
+        encode_tag(0, 0, &mut zero);
+        zero.push(0x00);
+        assert!(matches!(
+            validate_protobuf_manifest_payload(&zero),
+            Err(SteamError::Malformed(_))
+        ));
+
+        // One past the maximum field number (1 << 29).
+        let mut too_large = Vec::new();
+        encode_tag(1 << 29, 0, &mut too_large);
+        too_large.push(0x00);
+        assert!(matches!(
+            validate_protobuf_manifest_payload(&too_large),
+            Err(SteamError::Malformed(_))
+        ));
+
+        // One past the maximum field number inside a mapping submessage.
+        let mut inner = Vec::new();
+        encode_tag(1 << 29, 0, &mut inner);
+        inner.push(0x00);
+        let mut payload = Vec::new();
+        encode_tag(1, 2, &mut payload); // mappings field 1, length-delimited
+        encode_varint(inner.len() as u64, &mut payload);
+        payload.extend_from_slice(&inner);
+        assert!(matches!(
+            validate_protobuf_manifest_payload(&payload),
+            Err(SteamError::Malformed(_))
+        ));
+
+        // The maximum field number itself is valid.
+        let mut boundary = Vec::new();
+        encode_tag(PROTOBUF_MAX_FIELD_NUMBER, 0, &mut boundary);
+        boundary.push(0x00);
+        validate_protobuf_manifest_payload(&boundary).expect("the maximum field number is valid");
     }
 }

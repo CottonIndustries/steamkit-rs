@@ -110,6 +110,9 @@ pub struct SteamFriends {
     /// Accounts the application asked about, so their persona updates are
     /// accepted even when they are not friends. Bounded and best-effort.
     requested_accounts: Mutex<HashSet<SteamID>>,
+    /// Chat rooms the local user has joined; unsolicited chat-enter messages
+    /// for other rooms are ignored.
+    joined_chats: Mutex<HashSet<SteamID>>,
 }
 
 impl SteamFriends {
@@ -120,6 +123,7 @@ impl SteamFriends {
             lists: RwLock::new(FriendLists::default()),
             cache: AccountCache::new(),
             requested_accounts: Mutex::new(HashSet::new()),
+            joined_chats: Mutex::new(HashSet::new()),
         }
     }
 
@@ -136,10 +140,11 @@ impl SteamFriends {
         self.cache.local_user().name
     }
 
-    /// Resets the cached local user, so a peer-supplied name does not carry
-    /// over to a later session.
+    /// Resets the cached local user and joined chats, so peer-supplied state
+    /// does not carry over to a later session.
     pub fn clear_local_user(&self) {
         self.cache.clear_local_user();
+        self.joined_chats.lock().clear();
     }
 
     /// Sets the local user's persona name and broadcasts it over the network.
@@ -333,6 +338,7 @@ impl SteamFriends {
         join_chat.body.steam_id_chat = chat_id;
 
         client.send(&join_chat)?;
+        self.joined_chats.lock().insert(SteamID::from_id(chat_id));
 
         Ok(())
     }
@@ -349,7 +355,10 @@ impl SteamFriends {
 
         // Our SteamID can be missing if we're not connected; the server
         // ignores it anyway.
-        let local_steam_id = client.steam_id().map(|id| id.convert_to_u64()).unwrap_or_default();
+        let local_steam_id = client
+            .steam_id()
+            .map(|id| id.convert_to_u64())
+            .unwrap_or_default();
 
         leave_chat.payload.write_u64(local_steam_id); // ChatterActedOn
         leave_chat
@@ -358,6 +367,7 @@ impl SteamFriends {
         leave_chat.payload.write_u64(local_steam_id); // ChatterActedBy
 
         client.send(&leave_chat)?;
+        self.joined_chats.lock().remove(&SteamID::from_id(chat_id));
 
         Ok(())
     }
@@ -378,7 +388,10 @@ impl SteamFriends {
         chat_msg.body.chat_msg_type = msg_type;
         chat_msg.body.steam_id_chat_room = chat_id;
         // Can be missing if we're not connected; the server ignores it anyway.
-        chat_msg.body.steam_id_chatter = client.steam_id().map(|id| id.convert_to_u64()).unwrap_or_default();
+        chat_msg.body.steam_id_chatter = client
+            .steam_id()
+            .map(|id| id.convert_to_u64())
+            .unwrap_or_default();
 
         chat_msg.payload.write_null_term_string(message);
 
@@ -403,8 +416,12 @@ impl SteamFriends {
         invite_msg.body.steam_id_chat = Some(chat_id);
         invite_msg.body.steam_id_invited = Some(steam_id_user.convert_to_u64());
         // The Steam client also sends who did the inviting, so we do too.
-        invite_msg.body.steam_id_patron =
-            Some(client.steam_id().map(|id| id.convert_to_u64()).unwrap_or_default());
+        invite_msg.body.steam_id_patron = Some(
+            client
+                .steam_id()
+                .map(|id| id.convert_to_u64())
+                .unwrap_or_default(),
+        );
 
         client.send(&invite_msg)?;
 
@@ -553,7 +570,10 @@ impl SteamFriends {
 
         // Our SteamID can be missing if we're not connected; the server
         // ignores it anyway.
-        ignore.body.my_steam_id = client.steam_id().map(|id| id.convert_to_u64()).unwrap_or_default();
+        ignore.body.my_steam_id = client
+            .steam_id()
+            .map(|id| id.convert_to_u64())
+            .unwrap_or_default();
         ignore.body.ignore = u8::from(set_ignore);
         ignore.body.steam_id_friend = steam_id.convert_to_u64();
 
@@ -881,7 +901,16 @@ impl ClientMsgHandler for SteamFriends {
             EMsg::ClientAddFriendResponse => {
                 Some(Box::new(FriendAddedCallback::from_packet(packet_msg)?))
             }
-            EMsg::ClientChatEnter => Some(Box::new(ChatEnterCallback::from_packet(packet_msg)?)),
+            EMsg::ClientChatEnter => {
+                // Check the chat id before building the callback, so an
+                // unsolicited message is dropped without decoding its members.
+                let chat_id = ChatEnterCallback::chat_id_from_packet(packet_msg)?;
+                if self.joined_chats.lock().contains(&chat_id) {
+                    Some(Box::new(ChatEnterCallback::from_packet(packet_msg)?))
+                } else {
+                    None
+                }
+            }
             EMsg::ClientChatMsg => Some(Box::new(ChatMsgCallback::from_packet(packet_msg)?)),
             EMsg::ClientChatMemberInfo => {
                 Some(Box::new(ChatMemberInfoCallback::from_packet(packet_msg)?))
@@ -919,6 +948,9 @@ impl ClientMsgHandler for SteamFriends {
             EMsg::ClientPersonaChangeResponse => {
                 self.handle_persona_change_response(client, packet_msg)?
             }
+            EMsg::ClientLogOff | EMsg::ClientLoggedOff => {
+                self.joined_chats.lock().clear();
+            }
             _ => {}
         }
 
@@ -932,7 +964,9 @@ mod tests {
     use steamkit_protos::steam::{c_msg_client_friends_list, c_msg_client_persona_state};
 
     use crate::base::client_msg::IClientMsg;
-    use crate::base::packet_base::PacketClientMsgProtobuf;
+    use crate::base::generated::steam_language::internal::MsgClientChatEnter;
+    use crate::base::generated::steam_language::EChatRoomEnterResponse;
+    use crate::base::packet_base::{PacketClientMsg, PacketClientMsgProtobuf};
 
     /// The base of an Individual account id.
     const INDIVIDUAL_BASE: u64 = 76561197960265728;
@@ -1303,5 +1337,106 @@ mod tests {
 
         handler.clear_local_user();
         assert!(handler.get_persona_name().is_none());
+    }
+
+    fn chat_enter_packet(chat_id: u64) -> PacketClientMsg {
+        let mut msg = ClientMsg::<MsgClientChatEnter>::new(EMsg::ClientChatEnter);
+        msg.body.steam_id_chat = chat_id;
+        msg.body.enter_response = EChatRoomEnterResponse::Success;
+        msg.body.num_members = 0;
+        msg.payload.write_null_term_string("room");
+
+        PacketClientMsg::new(EMsg::ClientChatEnter, msg.serialize())
+            .expect("the crafted chat enter message must serialize into a packet")
+    }
+
+    #[tokio::test]
+    async fn unsolicited_chat_enter_is_ignored() {
+        let (client, handler) = handler_and_client();
+
+        handler
+            .handle_msg(&client, &chat_enter_packet(123))
+            .await
+            .expect("chat enter must be handled");
+
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_enter_for_a_joined_chat_is_posted() {
+        let (client, handler) = handler_and_client();
+        let chat_id = 456;
+        handler
+            .joined_chats
+            .lock()
+            .insert(SteamID::from_id(chat_id));
+
+        handler
+            .handle_msg(&client, &chat_enter_packet(chat_id))
+            .await
+            .expect("chat enter must be handled");
+
+        let callback = client
+            .get_callback()
+            .expect("a ChatEnterCallback is posted for a joined chat");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<ChatEnterCallback>()
+            .expect("the callback is a ChatEnterCallback");
+        assert_eq!(callback.chat_id(), SteamID::from_id(chat_id));
+    }
+
+    #[tokio::test]
+    async fn log_off_clears_joined_chats() {
+        let (client, handler) = handler_and_client();
+        handler.joined_chats.lock().insert(SteamID::from_id(789));
+
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientLoggedOff,
+                    steamkit_protos::steam::CMsgClientLoggedOff::default(),
+                ),
+            )
+            .await
+            .expect("log off must be handled");
+
+        assert!(handler.joined_chats.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsolicited_chat_enter_with_member_payload_is_dropped_before_decoding() {
+        let (client, handler) = handler_and_client();
+        let chat_id = 321u64;
+
+        let mut msg = ClientMsg::<MsgClientChatEnter>::new(EMsg::ClientChatEnter);
+        msg.body.steam_id_chat = chat_id;
+        msg.body.enter_response = EChatRoomEnterResponse::Success;
+        msg.body.num_members = i32::MAX;
+        msg.payload.write_null_term_string("room");
+
+        // Would otherwise be decoded as up to 1024 members.
+        let mut junk = Vec::with_capacity(48 * 1024);
+        while junk.len() < 48 * 1024 {
+            junk.extend_from_slice(&[0x01, b'k', 0, b'v', 0]);
+        }
+        msg.payload.write_bytes(&junk);
+
+        let packet = PacketClientMsg::new(EMsg::ClientChatEnter, msg.serialize())
+            .expect("the crafted chat enter message must serialize into a packet");
+
+        // The header-only pre-check reads the chat id without touching the
+        // room/member payload.
+        let peeked =
+            ChatEnterCallback::chat_id_from_packet(&packet).expect("the chat id is in the header");
+        assert_eq!(peeked, SteamID::from_id(chat_id));
+
+        handler
+            .handle_msg(&client, &packet)
+            .await
+            .expect("unsolicited chat enter must be handled");
+
+        assert!(client.get_callback().is_none());
     }
 }

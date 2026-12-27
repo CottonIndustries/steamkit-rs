@@ -140,28 +140,36 @@ impl LobbyCache {
             None,
         );
 
-        let lobby = &cached.lobby;
-        let mut members = Vec::with_capacity(member_count + 1);
-        members.extend_from_slice(lobby.members());
-        members.push(added_member.clone());
-
-        let updated_lobby = Lobby::new(
-            lobby.steam_id(),
-            lobby.lobby_type(),
-            lobby.lobby_flags(),
-            lobby.owner_steam_id(),
-            Some(lobby.metadata().clone()),
-            lobby.max_members(),
-            lobby.num_members(),
-            Some(members),
-            lobby.distance(),
-            lobby.weight(),
-        );
-
-        cached.lobby = updated_lobby;
+        cached.lobby.push_member(added_member.clone());
         cached.member_ids.insert(member_id);
 
         Some(added_member)
+    }
+
+    /// Removes a member from a cached lobby in place. Returns `None` if the
+    /// lobby isn't cached or the member wasn't in it. When the last member
+    /// leaves, the lobby is deleted, like Steam does.
+    pub(crate) fn remove_cached_lobby_member(
+        &self,
+        app_id: u32,
+        lobby_steam_id: SteamID,
+        member_id: SteamID,
+    ) -> Option<Member> {
+        let app_lobbies = self.lobbies.get(&app_id)?.clone();
+        let mut entry = app_lobbies.get_mut(&lobby_steam_id)?;
+        let cached = entry.value_mut();
+
+        let removed_member = cached.lobby.remove_member(member_id)?;
+        cached.member_ids.remove(&member_id);
+
+        if !cached.lobby.members().is_empty() {
+            return Some(removed_member);
+        }
+
+        // Drop the shard guard before removing the lobby from the same map.
+        drop(entry);
+        self.delete_lobby(app_id, lobby_steam_id);
+        Some(removed_member)
     }
 
     /// Removes a member from a lobby. Returns `None` if the member wasn't in it.
@@ -205,7 +213,12 @@ impl LobbyCache {
     }
 
     /// Changes the owner of a lobby.
-    pub fn update_lobby_owner(&self, app_id: u32, lobby_steam_id: SteamID, owner_steam_id: SteamID) {
+    pub fn update_lobby_owner(
+        &self,
+        app_id: u32,
+        lobby_steam_id: SteamID,
+        owner_steam_id: SteamID,
+    ) {
         let Some(lobby) = self.get_lobby(app_id, lobby_steam_id) else {
             return;
         };
@@ -215,12 +228,7 @@ impl LobbyCache {
     }
 
     /// Replaces the member list of a lobby, keeping its owner.
-    pub fn update_lobby_members(
-        &self,
-        app_id: u32,
-        lobby: &Lobby,
-        members: Option<Vec<Member>>,
-    ) {
+    pub fn update_lobby_members(&self, app_id: u32, lobby: &Lobby, members: Option<Vec<Member>>) {
         self.update_lobby_members_with_owner(app_id, lobby, lobby.owner_steam_id(), members);
     }
 
@@ -268,5 +276,70 @@ impl LobbyCache {
         app_lobbies
             .remove(&lobby_steam_id)
             .map(|(_, cached)| cached.lobby)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::generated::steam_language::ELobbyType;
+
+    fn lobby(lobby_id: SteamID, members: Vec<Member>) -> Lobby {
+        Lobby::new(
+            lobby_id,
+            ELobbyType::Private,
+            0,
+            Some(SteamID::from_id(1)),
+            None,
+            0,
+            members.len() as i32,
+            Some(members),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn add_and_remove_member_in_place() {
+        let cache = LobbyCache::new();
+        let lobby_id = SteamID::from_id(50);
+        let owner = Member::new(SteamID::from_id(100), "owner", None);
+        cache.cache_lobby(1, lobby(lobby_id, vec![owner]));
+
+        let added = cache
+            .add_cached_lobby_member(1, lobby_id, SteamID::from_id(101), "guest")
+            .expect("a new member is added");
+        assert_eq!(added.steam_id(), SteamID::from_id(101));
+        assert_eq!(
+            cache
+                .get_lobby(1, lobby_id)
+                .expect("cached")
+                .members()
+                .len(),
+            2
+        );
+
+        assert!(cache
+            .add_cached_lobby_member(1, lobby_id, SteamID::from_id(101), "guest")
+            .is_none());
+
+        let removed = cache
+            .remove_cached_lobby_member(1, lobby_id, SteamID::from_id(101))
+            .expect("the member is removed");
+        assert_eq!(removed.steam_id(), SteamID::from_id(101));
+        assert_eq!(
+            cache
+                .get_lobby(1, lobby_id)
+                .expect("cached")
+                .members()
+                .len(),
+            1
+        );
+
+        // Removing the last member deletes the lobby.
+        assert!(cache
+            .remove_cached_lobby_member(1, lobby_id, SteamID::from_id(100))
+            .is_some());
+        assert!(cache.get_lobby(1, lobby_id).is_none());
     }
 }

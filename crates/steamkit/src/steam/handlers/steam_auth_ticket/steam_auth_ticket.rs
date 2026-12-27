@@ -38,6 +38,9 @@ const TICKET_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_GAME_CONNECT_TOKENS: u32 = 64;
 const MAX_GAME_CONNECT_TOKEN_LEN: usize = 1024;
 
+/// Most issued tickets whose authentication completion is still awaited.
+const MAX_PENDING_TICKET_AUTHS: usize = 1024;
+
 /// The sequence number put into every generated ticket. Shared by all handler
 /// instances.
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
@@ -66,13 +69,24 @@ pub struct SteamAuthTicket {
     game_connect_tokens: Mutex<VecDeque<Vec<u8>>>,
     tickets_by_game: Mutex<HashMap<u32, Vec<CMsgAuthTicket>>>,
     ticket_acks: DashMap<u32, Arc<Notify>>,
+    /// CRCs of tickets issued by this handler whose `ClientTicketAuthComplete`
+    /// has not been seen yet. `ticket_acks` only lives while the auth list is
+    /// being acknowledged; completions can arrive much later.
+    pending_ticket_auths: Mutex<VecDeque<u32>>,
 }
 
 impl std::fmt::Debug for SteamAuthTicket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SteamAuthTicket")
-            .field("game_connect_tokens", &self.game_connect_tokens.lock().len())
+            .field(
+                "game_connect_tokens",
+                &self.game_connect_tokens.lock().len(),
+            )
             .field("ticket_acks", &self.ticket_acks.len())
+            .field(
+                "pending_ticket_auths",
+                &self.pending_ticket_auths.lock().len(),
+            )
             .finish()
     }
 }
@@ -85,6 +99,7 @@ impl SteamAuthTicket {
             game_connect_tokens: Mutex::new(VecDeque::new()),
             tickets_by_game: Mutex::new(HashMap::new()),
             ticket_acks: DashMap::new(),
+            pending_ticket_auths: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -162,7 +177,8 @@ impl SteamAuthTicket {
                 secret
             });
 
-        let crc = self.register_and_send_ticket(&client, appid, &auth_ticket, server_secret.as_deref())?;
+        let crc =
+            self.register_and_send_ticket(&client, appid, &auth_ticket, server_secret.as_deref())?;
 
         // Wait for Steam to ack this ticket (matched by CRC). Steam no longer
         // reliably re-acks repeated auth lists, so a missing ack isn't a
@@ -184,7 +200,7 @@ impl SteamAuthTicket {
             ticket_type == TicketType::WebApiTicket,
         );
 
-        Ok(TicketInfo::new(&client, appid, token))
+        Ok(TicketInfo::new(&client, appid, crc, token))
     }
 
     /// Registers the ticket for `appid`, sends the auth list to Steam and
@@ -196,6 +212,28 @@ impl SteamAuthTicket {
         auth_token: &[u8],
         server_secret: Option<&[u8]>,
     ) -> SteamResult<u32> {
+        let crc = self.record_issued_ticket(appid, auth_token, server_secret);
+
+        // Register the ack waiter before sending so we can't miss the ack.
+        self.ticket_acks.insert(crc, Arc::new(Notify::new()));
+
+        if let Err(error) = self.send_tickets(client) {
+            self.ticket_acks.remove(&crc);
+            self.forget_pending_ticket_auth(crc);
+            return Err(error);
+        }
+
+        Ok(crc)
+    }
+
+    /// Records a ticket in its app's auth list and as pending authentication,
+    /// returning the ticket's CRC32.
+    fn record_issued_ticket(
+        &self,
+        appid: u32,
+        auth_token: &[u8],
+        server_secret: Option<&[u8]>,
+    ) -> u32 {
         let crc = crc32fast::hash(auth_token);
 
         {
@@ -211,22 +249,51 @@ impl SteamAuthTicket {
             });
         }
 
-        // Register the ack waiter before sending so we can't miss the ack.
-        self.ticket_acks.insert(crc, Arc::new(Notify::new()));
+        self.register_pending_ticket_auth(crc);
 
-        self.send_tickets(client)?;
+        crc
+    }
 
-        Ok(crc)
+    /// Records an issued ticket's CRC until its authentication completes.
+    fn register_pending_ticket_auth(&self, ticket_crc: u32) {
+        let mut pending = self.pending_ticket_auths.lock();
+        if let Some(index) = pending.iter().position(|&crc| crc == ticket_crc) {
+            pending.remove(index);
+        }
+        pending.push_back(ticket_crc);
+        while pending.len() > MAX_PENDING_TICKET_AUTHS {
+            pending.pop_front();
+        }
+    }
+
+    /// Consumes a pending ticket CRC. Returns `true` only when the ticket was
+    /// issued by this handler and its completion has not been seen yet.
+    fn consume_pending_ticket_auth(&self, ticket_crc: u32) -> bool {
+        let mut pending = self.pending_ticket_auths.lock();
+        let Some(index) = pending.iter().position(|&crc| crc == ticket_crc) else {
+            return false;
+        };
+        pending.remove(index);
+        true
+    }
+
+    /// Drops a pending ticket CRC, e.g. when its ticket is cancelled.
+    fn forget_pending_ticket_auth(&self, ticket_crc: u32) {
+        self.pending_ticket_auths
+            .lock()
+            .retain(|&crc| crc != ticket_crc);
     }
 
     /// Removes the ticket from its app's auth list, so Steam stops honoring it.
     pub(crate) fn cancel_auth_ticket(&self, ticket: &TicketInfo) {
+        let crc = ticket.ticket_crc();
         {
             let mut tickets = self.tickets_by_game.lock();
             if let Some(tickets) = tickets.get_mut(&ticket.app_id()) {
-                tickets.retain(|entry| entry.ticket_crc != Some(ticket.ticket_crc()));
+                tickets.retain(|entry| entry.ticket_crc != Some(crc));
             }
         }
+        self.forget_pending_ticket_auth(crc);
 
         if let Ok(client) = self.client() {
             if let Err(error) = self.send_tickets(&client) {
@@ -312,10 +379,13 @@ impl SteamAuthTicket {
         Ok(())
     }
 
-    /// Drops every retained game connect token. Called when the connection goes
-    /// away so tokens from one server are not reused with another.
+    /// Drops every retained game connect token and pending ticket-auth
+    /// expectation. Called when the connection goes away so tokens from one
+    /// server are not reused with another and completions are not trusted
+    /// across sessions.
     pub(crate) fn clear_game_connect_tokens(&self) {
         self.game_connect_tokens.lock().clear();
+        self.pending_ticket_auths.lock().clear();
     }
 }
 
@@ -429,16 +499,29 @@ impl ClientMsgHandler for SteamAuthTicket {
             EMsg::ClientTicketAuthComplete => {
                 let complete =
                     ClientMsgProtobuf::<CMsgClientTicketAuthComplete>::from_packet(packet_msg)?;
-                let callback =
-                    TicketAuthCompleteCallback::new(complete.target_job_id(), &complete.body);
-                client.post_callback(Box::new(callback));
+                // Only completions for tickets this handler issued are
+                // delivered; the peer's job id is used only once the message
+                // is correlated with such a ticket.
+                match complete.body.ticket_crc {
+                    Some(ticket_crc) if self.consume_pending_ticket_auth(ticket_crc) => {
+                        let callback = TicketAuthCompleteCallback::new(
+                            complete.target_job_id(),
+                            &complete.body,
+                        );
+                        client.post_callback(Box::new(callback));
+                    }
+                    _ => {
+                        tracing::debug!("dropping uncorrelated ClientTicketAuthComplete");
+                    }
+                }
             }
             EMsg::ClientGameConnectTokens => {
                 self.handle_game_connect_tokens(packet_msg)?;
             }
             EMsg::ClientLogOff => {
-                // Drop all game connect tokens on log off.
+                // Drop all game connect tokens and pending ticket state on log off.
                 self.game_connect_tokens.lock().clear();
+                self.pending_ticket_auths.lock().clear();
             }
             // Not a message we handle.
             _ => {}
@@ -450,7 +533,52 @@ impl ClientMsgHandler for SteamAuthTicket {
 
 #[cfg(test)]
 mod tests {
+    use steamkit_protos::steam::CMsgClientLogOff;
+
+    use crate::base::generated::steam_language::EAuthSessionResponse;
+    use crate::base::packet_base::PacketClientMsgProtobuf;
+    use crate::steam::handlers::steam_game_server::steam_game_server::SteamGameServer;
+    use crate::steam::steam_client::callback_mgr::callback_msg::CallbackMsg;
+    use crate::types::game_id::GameID;
+    use crate::types::job_id::JobID;
+    use crate::types::steam_id::SteamID;
+
     use super::*;
+
+    fn client_and_handler() -> (Arc<SteamClient>, Arc<SteamAuthTicket>) {
+        let client = SteamClient::new();
+        // Isolate the handler under test from SteamGameServer's own
+        // ticket-auth handling.
+        assert!(client.remove_handler_type::<SteamGameServer>());
+        let handler = client
+            .get_handler::<SteamAuthTicket>()
+            .expect("SteamAuthTicket is registered by default");
+        (client, handler)
+    }
+
+    fn ticket_auth_complete_packet(
+        ticket_crc: Option<u32>,
+        target_job_id: JobID,
+    ) -> PacketClientMsgProtobuf {
+        let mut message =
+            ClientMsgProtobuf::<CMsgClientTicketAuthComplete>::new(EMsg::ClientTicketAuthComplete);
+        message.set_target_job_id(target_job_id);
+        message.body_mut().steam_id = Some(76561198000000010);
+        message.body_mut().game_id = Some(480);
+        message.body_mut().estate = Some(3);
+        message.body_mut().eauth_session_response = Some(EAuthSessionResponse::OK.value() as u32);
+        message.body_mut().ticket_crc = ticket_crc;
+        message.body_mut().ticket_sequence = Some(77);
+        message.body_mut().owner_steam_id = Some(76561198000000020);
+        PacketClientMsgProtobuf::new(EMsg::ClientTicketAuthComplete, message.serialize())
+            .expect("a serialized ticket auth complete message is a valid packet")
+    }
+
+    fn logged_off_packet() -> PacketClientMsgProtobuf {
+        let message = ClientMsgProtobuf::<CMsgClientLogOff>::new(EMsg::ClientLogOff);
+        PacketClientMsgProtobuf::new(EMsg::ClientLogOff, message.serialize())
+            .expect("a serialized log off message is a valid packet")
+    }
 
     #[test]
     fn server_limit_is_clamped_to_the_cap() {
@@ -504,8 +632,146 @@ mod tests {
             .expect("SteamAuthTicket is registered by default");
 
         handler.game_connect_tokens.lock().push_back(vec![1, 2, 3]);
+        handler.register_pending_ticket_auth(42);
         handler.clear_game_connect_tokens();
 
         assert!(handler.game_connect_tokens.lock().is_empty());
+        assert!(handler.pending_ticket_auths.lock().is_empty());
+    }
+
+    #[test]
+    fn pending_ticket_auths_are_bounded_and_deduplicated() {
+        let client = SteamClient::new();
+        let handler = client
+            .get_handler::<SteamAuthTicket>()
+            .expect("SteamAuthTicket is registered by default");
+
+        for crc in 0..(MAX_PENDING_TICKET_AUTHS as u32 + 10) {
+            handler.register_pending_ticket_auth(crc);
+        }
+        assert_eq!(
+            MAX_PENDING_TICKET_AUTHS,
+            handler.pending_ticket_auths.lock().len()
+        );
+        assert!(!handler.consume_pending_ticket_auth(0));
+        assert!(handler.consume_pending_ticket_auth(MAX_PENDING_TICKET_AUTHS as u32 + 9));
+
+        handler.pending_ticket_auths.lock().clear();
+        handler.register_pending_ticket_auth(7);
+        handler.register_pending_ticket_auth(7);
+        assert_eq!(1, handler.pending_ticket_auths.lock().len());
+        assert!(handler.consume_pending_ticket_auth(7));
+        assert!(!handler.consume_pending_ticket_auth(7));
+    }
+
+    #[tokio::test]
+    async fn unsolicited_ticket_auth_complete_is_ignored() {
+        let (client, _handler) = client_and_handler();
+        let job_id = JobID::from_value(0x5151);
+        let _job = client
+            .job_manager()
+            .start_job::<TicketAuthCompleteCallback>(job_id);
+
+        let packet = ticket_auth_complete_packet(Some(0xDEAD_BEEF), job_id);
+        assert!(client.receive_test_packet_msg(&packet).await);
+
+        assert!(
+            client.get_callback().is_none(),
+            "a completion for a ticket the handler never issued must be dropped"
+        );
+        assert!(
+            client.job_manager().is_job_pending(job_id),
+            "an unsolicited completion must not complete a pending job"
+        );
+    }
+
+    #[tokio::test]
+    async fn issued_ticket_completion_posts_correlated_callback_and_consumes_it() {
+        let (client, handler) = client_and_handler();
+        let crc = handler.record_issued_ticket(480, b"auth-ticket", None);
+        let job_id = JobID::from_value(0x6161);
+        let _job = client
+            .job_manager()
+            .start_job::<TicketAuthCompleteCallback>(job_id);
+
+        let packet = ticket_auth_complete_packet(Some(crc), job_id);
+        assert!(client.receive_test_packet_msg(&packet).await);
+
+        let callback = client
+            .get_callback()
+            .expect("a completion for an issued ticket posts TicketAuthCompleteCallback");
+        let callback = callback
+            .as_any()
+            .downcast_ref::<TicketAuthCompleteCallback>()
+            .expect("the callback is a TicketAuthCompleteCallback");
+        assert_eq!(crc, callback.ticket_crc());
+        assert_eq!(77, callback.ticket_sequence());
+        assert_eq!(EAuthSessionResponse::OK, callback.auth_session_response());
+        assert_eq!(3, callback.state());
+        assert_eq!(GameID::from_value(480), callback.game_id());
+        assert_eq!(SteamID::from_id(76561198000000010), callback.steam_id());
+        assert_eq!(
+            SteamID::from_id(76561198000000020),
+            callback.owner_steam_id()
+        );
+        assert_eq!(job_id, callback.job_id());
+        assert!(!client.job_manager().is_job_pending(job_id));
+
+        // Replaying the same completion must not post a second callback.
+        assert!(client.receive_test_packet_msg(&packet).await);
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn ticket_auth_complete_requires_the_issued_crc() {
+        let (client, handler) = client_and_handler();
+        let crc = handler.record_issued_ticket(480, b"auth-ticket", None);
+
+        let wrong_crc = ticket_auth_complete_packet(Some(crc.wrapping_add(1)), JobID::INVALID);
+        assert!(client.receive_test_packet_msg(&wrong_crc).await);
+        assert!(client.get_callback().is_none());
+
+        let missing_crc = ticket_auth_complete_packet(None, JobID::INVALID);
+        assert!(client.receive_test_packet_msg(&missing_crc).await);
+        assert!(client.get_callback().is_none());
+
+        let correct = ticket_auth_complete_packet(Some(crc), JobID::INVALID);
+        assert!(client.receive_test_packet_msg(&correct).await);
+        assert!(client.get_callback().is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelled_ticket_completion_is_ignored() {
+        let (client, handler) = client_and_handler();
+        let crc = handler.record_issued_ticket(480, b"auth-ticket", None);
+        let info = TicketInfo::new(&client, 480, crc, b"combined-token".to_vec());
+        drop(info);
+
+        let removed = handler
+            .tickets_by_game
+            .lock()
+            .get(&480)
+            .is_none_or(|tickets| tickets.iter().all(|entry| entry.ticket_crc != Some(crc)));
+        assert!(
+            removed,
+            "dropping TicketInfo removes its ticket from the auth list"
+        );
+
+        let packet = ticket_auth_complete_packet(Some(crc), JobID::INVALID);
+        assert!(client.receive_test_packet_msg(&packet).await);
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn logoff_clears_pending_ticket_auths() {
+        let (client, handler) = client_and_handler();
+        let crc = handler.record_issued_ticket(480, b"auth-ticket", None);
+
+        assert!(client.receive_test_packet_msg(&logged_off_packet()).await);
+        assert!(handler.pending_ticket_auths.lock().is_empty());
+
+        let packet = ticket_auth_complete_packet(Some(crc), JobID::INVALID);
+        assert!(client.receive_test_packet_msg(&packet).await);
+        assert!(client.get_callback().is_none());
     }
 }

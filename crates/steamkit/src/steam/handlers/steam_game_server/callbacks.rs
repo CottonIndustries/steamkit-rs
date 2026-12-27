@@ -70,10 +70,14 @@ pub struct TicketAuthCallback {
 impl TicketAuthCallback {
     /// Builds the callback from a received `ClientTicketAuthComplete` message.
     pub(crate) fn from_packet(packet_msg: &dyn IPacketMsg) -> SteamResult<Self> {
-        let auth_complete = ClientMsgProtobuf::<CMsgClientTicketAuthComplete>::from_packet(packet_msg)?;
-        let tick_auth = &auth_complete.body;
+        let auth_complete =
+            ClientMsgProtobuf::<CMsgClientTicketAuthComplete>::from_packet(packet_msg)?;
+        Ok(Self::from_body(&auth_complete.body))
+    }
 
-        Ok(Self {
+    /// Builds the callback from an already decoded `ClientTicketAuthComplete` body.
+    pub(crate) fn from_body(tick_auth: &CMsgClientTicketAuthComplete) -> Self {
+        Self {
             job_id: JobID::new(),
             steam_id: SteamID::from_id(tick_auth.steam_id.unwrap_or_default()),
             game_id: GameID::from_value(tick_auth.game_id.unwrap_or_default()),
@@ -81,7 +85,7 @@ impl TicketAuthCallback {
             auth_session_response: tick_auth.eauth_session_response.unwrap_or_default(),
             ticket_crc: tick_auth.ticket_crc.unwrap_or_default(),
             ticket_sequence: tick_auth.ticket_sequence.unwrap_or_default(),
-        })
+        }
     }
 
     /// The SteamID the ticket auth completed for.

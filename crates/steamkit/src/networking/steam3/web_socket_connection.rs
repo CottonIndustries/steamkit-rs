@@ -254,7 +254,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::super::web_socket_context::{
-        WebSocketMessageType, WebSocketReceive, WS_MAX_MESSAGE_SIZE,
+        WebSocketMessageType, WebSocketReceive, MAX_WEBSOCKET_REASSEMBLY_CHUNKS,
+        WS_MAX_MESSAGE_SIZE,
     };
     use super::*;
     use async_trait::async_trait;
@@ -357,13 +358,19 @@ mod tests {
 
     struct ScriptedSocket {
         chunks: Mutex<VecDeque<WebSocketReceive>>,
+        calls: AtomicUsize,
     }
 
     impl ScriptedSocket {
         fn new(chunks: Vec<WebSocketReceive>) -> Self {
             Self {
                 chunks: Mutex::new(chunks.into()),
+                calls: AtomicUsize::new(0),
             }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -374,6 +381,7 @@ mod tests {
         }
 
         async fn receive(&self) -> Result<WebSocketReceive, SteamError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             lock(&self.chunks)
                 .pop_front()
                 .ok_or_else(|| SteamError::Connection("no scripted chunks left".to_string()))
@@ -561,6 +569,103 @@ mod tests {
             .expect("a message should be emitted")
             .expect("the event channel should stay open");
         assert_eq!(b"hello world", args.data.as_slice());
+    }
+
+    #[tokio::test]
+    async fn many_chunks_past_the_budget_disconnect() {
+        const CHUNK: usize = 4 * 1024 * 1024;
+
+        let connection = WebSocketConnection::new(Arc::new(NoopFactory));
+        let mut disconnected = connection.events.subscribe_disconnected();
+        let mut net_msg = connection.events.subscribe_net_msg_received();
+        let ctx = context(&connection, 1);
+        let socket = Arc::new(ScriptedSocket::new(vec![
+            binary_chunk(vec![1u8; CHUNK], false),
+            binary_chunk(vec![2u8; CHUNK], false),
+            binary_chunk(vec![3u8; CHUNK], false),
+            binary_chunk(vec![4u8; CHUNK], false),
+            // Every chunk is well under the limit, but the message is already
+            // at 16 MiB and this chunk would push the total past 16 MiB + 32.
+            binary_chunk(vec![5u8; CHUNK], true),
+            binary_chunk(vec![6u8; 1], true),
+        ]));
+
+        ctx.start(socket.clone());
+
+        let args = tokio::time::timeout(Duration::from_secs(5), disconnected.recv())
+            .await
+            .expect("the context should report the disconnect")
+            .expect("the event channel should stay open");
+        assert_eq!(DisconnectedEventArgs::new(false), args);
+        assert!(
+            net_msg.try_recv().is_err(),
+            "no oversized message may be emitted"
+        );
+        assert_eq!(
+            5,
+            socket.calls(),
+            "the read loop must stop as soon as the reassembled total crosses the budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunks_totaling_the_exact_budget_are_reassembled() {
+        const CHUNK: usize = 4 * 1024 * 1024;
+
+        let connection = WebSocketConnection::new(Arc::new(NoopFactory));
+        let mut net_msg = connection.events.subscribe_net_msg_received();
+        let ctx = context(&connection, 1);
+        let last = WS_MAX_MESSAGE_SIZE - 3 * CHUNK;
+        let socket = Arc::new(ScriptedSocket::new(vec![
+            binary_chunk(vec![1u8; CHUNK], false),
+            binary_chunk(vec![2u8; CHUNK], false),
+            binary_chunk(vec![3u8; CHUNK], false),
+            binary_chunk(vec![4u8; last], true),
+        ]));
+
+        ctx.start(socket.clone());
+
+        let args = tokio::time::timeout(Duration::from_secs(5), net_msg.recv())
+            .await
+            .expect("a message at the budget should be emitted")
+            .expect("the event channel should stay open");
+        assert_eq!(WS_MAX_MESSAGE_SIZE, args.data.len());
+        assert_eq!(1, args.data[0]);
+        assert_eq!(2, args.data[CHUNK]);
+        assert_eq!(3, args.data[2 * CHUNK]);
+        assert_eq!(4, args.data[3 * CHUNK]);
+        assert_eq!(4, args.data[WS_MAX_MESSAGE_SIZE - 1]);
+        // Four chunks plus the receive that reports the end of the script.
+        assert_eq!(5, socket.calls());
+    }
+
+    #[tokio::test]
+    async fn endless_empty_continuation_chunks_disconnect() {
+        let connection = WebSocketConnection::new(Arc::new(NoopFactory));
+        let mut disconnected = connection.events.subscribe_disconnected();
+        let mut net_msg = connection.events.subscribe_net_msg_received();
+        let ctx = context(&connection, 1);
+        let chunks = (0..10_000)
+            .map(|_| binary_chunk(Vec::new(), false))
+            .collect();
+        let socket = Arc::new(ScriptedSocket::new(chunks));
+
+        ctx.start(socket.clone());
+
+        let args = tokio::time::timeout(Duration::from_secs(5), disconnected.recv())
+            .await
+            .expect("the context should report the disconnect")
+            .expect("the event channel should stay open");
+        assert_eq!(DisconnectedEventArgs::new(false), args);
+        assert!(
+            net_msg.try_recv().is_err(),
+            "no partial message may be emitted"
+        );
+        assert_eq!(
+            1 + MAX_WEBSOCKET_REASSEMBLY_CHUNKS,
+            socket.calls(),
+            "the read loop must stop receiving once the continuation chunk cap is reached"
+        );
     }
 
     struct CancellingSocket {

@@ -131,7 +131,7 @@ impl DepotChunk {
             decompress_vzstd_capped(plaintext, destination, expected_length)?
         } else if plaintext.starts_with(b"VZa") {
             // LZMA
-            VZipUtil::decompress(plaintext, destination, false)?
+            decompress_vzip_capped(plaintext, destination, expected_length)?
         } else if plaintext.starts_with(b"PK\x03\x04") {
             // PKzip
             decompress_pkzip_capped(plaintext, destination, expected_length)?
@@ -186,6 +186,37 @@ impl DepotChunk {
 
         (s2 << 16) | s1
     }
+}
+
+/// The version byte of the VZip container accepted for depot chunks.
+const VZIP_VERSION: u8 = b'a';
+
+/// Decompresses a VZip (LZMA) buffer, rejecting it before decoding when the
+/// container's declared output size differs from the chunk's expected size.
+///
+/// The footer size is server-controlled; checking it up front keeps a small
+/// hostile chunk from driving a CPU-bound LZMA decode before being rejected.
+fn decompress_vzip_capped(
+    buffer: &[u8],
+    destination: &mut [u8],
+    expected_length: usize,
+) -> Result<i32, SteamError> {
+    let frame = VZipUtil::read_frame(buffer, VZIP_VERSION)?;
+
+    if frame.decompressed_size as usize != expected_length {
+        return Err(SteamError::Decompression(format!(
+            "VZip data declares {} bytes, but the chunk is {expected_length} bytes long.",
+            frame.decompressed_size
+        )));
+    }
+
+    if destination.len() < expected_length {
+        return Err(SteamError::InvalidArgument(
+            "The destination buffer is smaller than the decompressed data size.".to_string(),
+        ));
+    }
+
+    VZipUtil::decompress(buffer, &mut destination[..expected_length], false)
 }
 
 /// The magic that starts a VZstd stream.
@@ -688,6 +719,80 @@ mod tests {
             DepotChunk::process(&chunk, &encrypted, &mut destination, &TEST_KEY),
             Err(SteamError::Decompression(_))
         ));
+    }
+
+    fn vzip_with_declared_size(plaintext: &[u8], declared_size: i32) -> Vec<u8> {
+        let mut payload =
+            VZipUtil::compress(plaintext).expect("in-memory VZip compression cannot fail");
+        let offset = payload.len() - 6;
+        payload[offset..offset + 4].copy_from_slice(&declared_size.to_le_bytes());
+        payload
+    }
+
+    #[test]
+    fn processes_a_valid_capped_vzip_chunk() {
+        let plaintext = b"capped vzip chunk payload".repeat(4);
+        let payload = VZipUtil::compress(&plaintext).expect("the test payload compresses");
+        let encrypted = encrypt_chunk(&payload);
+        let chunk = chunk_info(&plaintext, &encrypted);
+        let mut destination = vec![0u8; plaintext.len() + 16];
+
+        let written = DepotChunk::process(&chunk, &encrypted, &mut destination, &TEST_KEY)
+            .expect("a valid VZip chunk processes");
+
+        assert_eq!(plaintext.len(), written);
+        assert_eq!(plaintext, destination[..written]);
+    }
+
+    #[test]
+    fn rejects_a_vzip_chunk_whose_declared_size_exceeds_the_chunk_length() {
+        let plaintext = vec![0u8; 4096];
+        let payload = VZipUtil::compress(&plaintext).expect("the test payload compresses");
+        let encrypted = encrypt_chunk(&payload);
+        let chunk = ChunkData::with_values(Vec::new(), 0, 0, encrypted.len() as u32, 64);
+        // Room for the declared size, so an uncapped path would decode all of
+        // it before noticing the manifest length mismatch.
+        let mut destination = vec![0u8; plaintext.len()];
+
+        match DepotChunk::process(&chunk, &encrypted, &mut destination, &TEST_KEY) {
+            Err(SteamError::Decompression(message)) => assert!(
+                message.contains("VZip data declares 4096 bytes, but the chunk is 64 bytes long"),
+                "got: {message}"
+            ),
+            other => panic!("expected a decompression error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_a_vzip_chunk_declaring_a_huge_output_before_decoding() {
+        let payload = vzip_with_declared_size(b"small", MAX_DECOMPRESSED_CHUNK_SIZE as i32);
+        let encrypted = encrypt_chunk(&payload);
+        let chunk = ChunkData::with_values(Vec::new(), 0, 0, encrypted.len() as u32, 64);
+        let mut destination = vec![0u8; 64];
+
+        match DepotChunk::process(&chunk, &encrypted, &mut destination, &TEST_KEY) {
+            Err(SteamError::Decompression(message)) => assert!(
+                message.contains("declares 1073741824 bytes, but the chunk is 64 bytes long"),
+                "got: {message}"
+            ),
+            other => panic!("expected a decompression error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_a_vzip_chunk_that_declares_less_than_the_chunk_length() {
+        let payload = vzip_with_declared_size(b"small", 4);
+        let encrypted = encrypt_chunk(&payload);
+        let chunk = ChunkData::with_values(Vec::new(), 0, 0, encrypted.len() as u32, 64);
+        let mut destination = vec![0u8; 64];
+
+        match DepotChunk::process(&chunk, &encrypted, &mut destination, &TEST_KEY) {
+            Err(SteamError::Decompression(message)) => assert!(
+                message.contains("VZip data declares 4 bytes, but the chunk is 64 bytes long"),
+                "got: {message}"
+            ),
+            other => panic!("expected a decompression error, got: {other:?}"),
+        }
     }
 
     #[test]

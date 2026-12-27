@@ -46,15 +46,25 @@ pub fn default_http_client_factory() -> HttpClientFactory {
         let builder = reqwest::Client::builder().user_agent(default_user_agent());
 
         let builder = match purpose {
+            // Web API requests carry the API key in their URL query, so never
+            // echo it in a Referer header and never follow a redirect.
+            HttpClientPurpose::WebAPI => builder
+                .redirect(reqwest::redirect::Policy::none())
+                .referer(false),
             // CDN requests carry the CDN auth token in their URL query, so
             // never echo it in a Referer header and never follow a redirect
             // off-origin.
             HttpClientPurpose::CDN => builder.redirect(cdn_redirect_policy()).referer(false),
-            // Every other purpose keeps reqwest's defaults.
-            _ => builder,
+            // The CM WebSocket upgrade keeps reqwest's defaults.
+            HttpClientPurpose::CMWebSocket => builder,
         };
 
-        builder.build().unwrap_or_else(|_| reqwest::Client::new())
+        // Building fails only on TLS/resolver-level misconfiguration; never
+        // fall back to a reqwest-default client, which would drop the
+        // per-purpose redirect and Referer protections.
+        builder
+            .build()
+            .expect("failed to build the Steam HTTP client")
     })
 }
 

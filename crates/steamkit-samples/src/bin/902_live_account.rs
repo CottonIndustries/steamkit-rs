@@ -13,6 +13,7 @@
 //! asking Steam something every five minutes to show it still answers.
 //! No token, key or SteamID is printed.
 
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -118,6 +119,13 @@ impl QrLogon {
         }
         Some(cancellation)
     }
+
+    /// Cancels the QR session in progress, if any.
+    fn cancel(&self) {
+        if let Some(current) = self.current.lock().unwrap().take() {
+            current.cancel();
+        }
+    }
 }
 
 /// The PASS / FAIL lines and their tally.
@@ -154,19 +162,23 @@ async fn wait_for<T>(timeout: Duration, probe: impl Fn() -> Option<T>) -> Option
 }
 
 /// Draws the challenge URL as ASCII art and writes it as an SVG, as sample 001 does.
-fn draw_qr_code(challenge_url: &str) {
+/// The returned SVG file is deleted when dropped.
+fn draw_qr_code(challenge_url: &str) -> Option<qr_code::LoginSvg> {
     let Ok(code) = qr_code::QrCode::encode(challenge_url) else {
         println!("The challenge URL is too long to be rendered as a QR code.");
-        return;
+        return None;
     };
 
     println!("Use the Steam Mobile App to sign in via QR code:");
     println!("{}", code.to_ascii_art());
 
-    let path = std::env::temp_dir().join("steamkit-qr-login.svg");
-    if std::fs::write(&path, code.to_svg()).is_ok() {
-        println!("Or open this in a browser and scan it from there:");
-        println!("  {}", path.display());
+    match qr_code::write_login_svg(&code.to_svg()) {
+        Ok(svg) => {
+            println!("Or open this in a browser and scan it from there:");
+            println!("  {}", svg.path().display());
+            Some(svg)
+        }
+        Err(_) => None,
     }
 }
 
@@ -192,7 +204,14 @@ async fn authenticate(
     let mut challenge_url_changed = auth_session.challenge_url_changed();
     let refresh_cancellation = cancellation.clone();
 
+    // Draw current qr right away. The SVG is handed to the refresh task, which
+    // drops (deletes) it when a refreshed code replaces it or when the session
+    // ends.
+    let initial_svg = draw_qr_code(&auth_session.challenge_url());
+
     tokio::spawn(async move {
+        let mut qr_svg = initial_svg;
+
         loop {
             tokio::select! {
                 _ = refresh_cancellation.cancelled() => break,
@@ -202,13 +221,15 @@ async fn authenticate(
                     println!();
                     println!("Steam has refreshed the QR code.");
 
-                    draw_qr_code(&challenge_url);
+                    // Dropping the previous SVG deletes its file.
+                    if let Some(previous) = qr_svg.take() {
+                        drop(previous);
+                    }
+                    qr_svg = draw_qr_code(&challenge_url);
                 }
             }
         }
     });
-
-    draw_qr_code(&auth_session.challenge_url());
 
     let poll_response = match auth_session.polling_wait_for_result(cancellation.clone()).await {
         Ok(response) => response,
@@ -589,7 +610,7 @@ async fn run_checks(
 
 /// Logs on with a QR code and checks what needs an account.
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let steam_client = SteamClient::new();
     let steam_user = steam_client.get_required_handler::<SteamUser>()?;
     let steam_friends = steam_client.get_required_handler::<SteamFriends>()?;
@@ -599,11 +620,12 @@ async fn main() -> Result<()> {
     let game_coordinator = steam_client.get_required_handler::<SteamGameCoordinator>()?;
 
     let observed = Arc::new(Observed::default());
+    let qr_logon = Arc::new(QrLogon::default());
 
     {
         let client = steam_client.clone();
         let steam_user = steam_user.clone();
-        let qr_logon = Arc::new(QrLogon::default());
+        let qr_logon = qr_logon.clone();
 
         steam_client.subscribe::<ConnectedCallback>(Box::new(move |_callback| {
             let Some(cancellation) = qr_logon.restart() else {
@@ -772,6 +794,10 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Stop a QR session that is still polling (for example after the scan
+    // timeout) so its tasks drop the SVG file and its directory.
+    qr_logon.cancel();
+
     pump_stop.cancel();
     let _ = pump.await;
     steam_client.disconnect().await;
@@ -779,8 +805,10 @@ async fn main() -> Result<()> {
     println!();
     println!("{} passed, {} failed", report.passed, report.failed);
 
+    // Returning an exit code instead of calling `process::exit` lets the
+    // runtime drop the spawned tasks and their files before the process ends.
     if report.failed > 0 {
-        std::process::exit(1);
+        return Ok(ExitCode::FAILURE);
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }

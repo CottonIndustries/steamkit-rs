@@ -19,12 +19,18 @@ pub struct TicketInfo {
 }
 
 impl TicketInfo {
-    /// Creates a ticket for the given app.
-    pub(crate) fn new(client: &Arc<SteamClient>, app_id: u32, ticket: Vec<u8>) -> Self {
+    /// Creates a ticket for the given app with the CRC the handler registered
+    /// for it in the auth list.
+    pub(crate) fn new(
+        client: &Arc<SteamClient>,
+        app_id: u32,
+        ticket_crc: u32,
+        ticket: Vec<u8>,
+    ) -> Self {
         Self {
             client: Arc::downgrade(client),
             app_id,
-            ticket_crc: crc32fast::hash(&ticket),
+            ticket_crc,
             ticket,
         }
     }

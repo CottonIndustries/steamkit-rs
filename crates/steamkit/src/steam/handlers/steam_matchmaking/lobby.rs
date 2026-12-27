@@ -15,6 +15,13 @@ use crate::error::SteamError;
 use crate::types::key_value::KeyValue;
 use crate::types::steam_id::SteamID;
 
+/// The most metadata bytes retained for one lobby or member. The transport
+/// frame cap is not a bound on how much a hostile peer can make us keep.
+pub(super) const MAX_METADATA_BYTES: usize = 64 * 1024;
+
+/// The most metadata pairs decoded for one lobby or member.
+const MAX_METADATA_PAIRS: usize = 4096;
+
 /// The protobuf fields every filter shares.
 fn base_filter(
     filter_type: ELobbyFilterType,
@@ -404,6 +411,20 @@ impl Lobby {
         self.weight
     }
 
+    /// Adds a member to the member list in place.
+    pub(crate) fn push_member(&mut self, member: Member) {
+        self.members.push(member);
+    }
+
+    /// Removes a member from the member list in place.
+    pub(crate) fn remove_member(&mut self, steam_id: SteamID) -> Option<Member> {
+        let index = self
+            .members
+            .iter()
+            .position(|member| member.steam_id() == steam_id)?;
+        Some(self.members.remove(index))
+    }
+
     /// Encodes lobby metadata as protobuf key-value pairs.
     pub(crate) fn encode_metadata(
         metadata: Option<&BTreeMap<String, String>>,
@@ -432,11 +453,29 @@ impl Lobby {
         }
 
         let mut metadata = BTreeMap::new();
+        let mut total_bytes = 0usize;
+        let mut pair_count = 0usize;
 
         for pair in pairs {
             let Some(name) = pair.name.as_deref() else {
                 continue;
             };
+
+            pair_count += 1;
+            if pair_count > MAX_METADATA_PAIRS {
+                return Err(SteamError::Malformed(
+                    "Lobby metadata exceeded its pair budget".to_string(),
+                ));
+            }
+
+            total_bytes = total_bytes
+                .saturating_add(name.len())
+                .saturating_add(pair.value.as_ref().map_or(0, |value| value.len()));
+            if total_bytes > MAX_METADATA_BYTES {
+                return Err(SteamError::Malformed(
+                    "Lobby metadata exceeded its byte budget".to_string(),
+                ));
+            }
 
             metadata.insert(name.to_string(), pair.value.clone().unwrap_or_default());
         }
@@ -454,6 +493,12 @@ impl Lobby {
 
         if buffer.is_empty() {
             return Ok(BTreeMap::new());
+        }
+
+        if buffer.len() > MAX_METADATA_BYTES {
+            return Err(SteamError::Malformed(
+                "Lobby metadata exceeded its byte budget".to_string(),
+            ));
         }
 
         let mut key_value = KeyValue::new();
@@ -476,5 +521,78 @@ impl Lobby {
         }
 
         Ok(metadata)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(name: &str, value: &str) -> MmsKeyValuePair {
+        MmsKeyValuePair {
+            name: Some(name.to_string()),
+            value: Some(value.to_string()),
+        }
+    }
+
+    fn legacy_metadata_buffer() -> Vec<u8> {
+        let mut root = KeyValue::with_name("meta");
+        root.children_mut()
+            .push(KeyValue::with_name_and_value("map", "de_dust2"));
+
+        let mut buffer = Vec::new();
+        root.save_to_stream(&mut buffer, true)
+            .expect("a KeyValue saves as binary");
+        buffer
+    }
+
+    #[test]
+    fn metadata_pairs_within_budget_decode() {
+        let pairs = vec![pair("map", "de_dust2"), pair("mode", "competitive")];
+        let metadata = Lobby::decode_metadata(&pairs, None).expect("small metadata decodes");
+
+        assert_eq!(metadata.len(), 2);
+        assert_eq!(metadata.get("map").map(String::as_str), Some("de_dust2"));
+    }
+
+    #[test]
+    fn oversized_metadata_pairs_are_rejected() {
+        let pairs = vec![pair("big", &"v".repeat(MAX_METADATA_BYTES))];
+
+        assert!(matches!(
+            Lobby::decode_metadata(&pairs, None),
+            Err(SteamError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn too_many_metadata_pairs_are_rejected() {
+        let pairs: Vec<MmsKeyValuePair> = (0..=MAX_METADATA_PAIRS)
+            .map(|index| pair(&format!("k{index}"), ""))
+            .collect();
+
+        assert!(matches!(
+            Lobby::decode_metadata(&pairs, None),
+            Err(SteamError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_metadata_buffer_within_budget_decodes() {
+        let buffer = legacy_metadata_buffer();
+        let metadata =
+            Lobby::decode_metadata_buffer(Some(&buffer)).expect("small metadata decodes");
+
+        assert_eq!(metadata.get("map").map(String::as_str), Some("de_dust2"));
+    }
+
+    #[test]
+    fn oversized_legacy_metadata_buffer_is_rejected() {
+        let buffer = vec![0u8; MAX_METADATA_BYTES + 1];
+
+        assert!(matches!(
+            Lobby::decode_metadata_buffer(Some(&buffer)),
+            Err(SteamError::Malformed(_))
+        ));
     }
 }

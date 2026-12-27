@@ -22,9 +22,12 @@ use steamkit::steam::discovery::file_storage_server_list_provider::FileStorageSe
 use steamkit::steam::discovery::i_server_list_provider::IServerListProvider;
 use steamkit::steam::discovery::memory_server_list_provider::MemoryServerListProvider;
 use steamkit::steam::discovery::server_record::ServerRecord;
-use steamkit::steam::discovery::smart_cm_server_list::{ServerQuality, SmartCMServerList};
+use steamkit::steam::discovery::smart_cm_server_list::{
+    load_server_list_from_steam_directory, ServerQuality, SmartCMServerList,
+};
 use steamkit::steam::steam_client::configuration::i_steam_configuration_builder::ISteamConfigurationBuilder;
 use steamkit::steam::steam_client::configuration::steam_configuration::SteamConfiguration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A configuration with directory fetch disabled, so no test can reach the
 /// Steam Directory Web API.
@@ -618,4 +621,89 @@ async fn a_planted_cache_file_cannot_downgrade_websocket() {
     assert_eq!(ProtocolTypes::WEB_SOCKET, candidate.protocol_types());
 
     let _ = std::fs::remove_file(&filename);
+}
+
+/// Reads one HTTP request head (through the blank line) from `socket`.
+async fn read_request_head(socket: &mut tokio::net::TcpStream) -> String {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 1024];
+
+    while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+        match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+        }
+    }
+
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+/// The default Web API client used when no HTTP client is passed must not
+/// follow a redirect that would hand the key-bearing URL to another host.
+#[tokio::test]
+async fn default_directory_client_does_not_follow_a_cross_origin_redirect() {
+    let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the origin listener binds");
+    let origin_address = origin_listener.local_addr().expect("the origin address");
+    let collector_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the collector listener binds");
+    let collector_address = collector_listener
+        .local_addr()
+        .expect("the collector address");
+
+    let origin = tokio::spawn(async move {
+        let (mut socket, _) = origin_listener
+            .accept()
+            .await
+            .expect("the directory request arrives");
+        let _ = read_request_head(&mut socket).await;
+
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{collector_address}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    });
+
+    let collector = tokio::spawn(async move {
+        let accepted =
+            tokio::time::timeout(Duration::from_millis(500), collector_listener.accept()).await;
+
+        match accepted {
+            Ok(Ok((mut socket, _))) => {
+                let request = read_request_head(&mut socket).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                Some(request)
+            }
+            _ => None,
+        }
+    });
+
+    let base_address =
+        reqwest::Url::parse(&format!("http://{origin_address}/")).expect("a valid base address");
+    let result = load_server_list_from_steam_directory(
+        base_address,
+        0,
+        Some("secret-api-key"),
+        None,
+        ProtocolTypes::TCP | ProtocolTypes::WEB_SOCKET,
+    )
+    .await;
+
+    assert!(
+        result.is_err(),
+        "the 302 response must not be treated as a directory result, got: {result:?}"
+    );
+
+    let collected = collector.await.expect("the collector task completes");
+    assert!(
+        collected.is_none(),
+        "the key-bearing request must not reach the redirect target, got: {collected:?}"
+    );
+
+    origin.await.expect("the origin task completes");
 }

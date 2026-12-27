@@ -73,6 +73,25 @@ const MAX_HTTP_HOST_LEN: usize = 256;
 /// The longest country code kept on a license.
 const MAX_COUNTRY_CODE_LEN: usize = 32;
 
+/// The most raw bytes of a peer-supplied legacy KeyValue blob (purchase
+/// receipt, private-beta depot section or guest-pass payload) handed to a
+/// decoder. Binary KeyValue entries are only a few wire bytes but become
+/// ~72-byte nodes plus heap strings, so bounding the input bounds the
+/// decoder's transient amplification.
+const MAX_CALLBACK_KEY_VALUE_WIRE_BYTES: usize = 1024 * 1024;
+
+/// The most estimated decoded bytes a legacy KeyValue callback retains;
+/// larger trees are dropped to an empty tree and logged.
+const MAX_CALLBACK_KEY_VALUE_DECODED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Conservative decoded estimate charged per wire byte of a PICS product
+/// buffer before decoding. Binary KeyValue can encode a node in two wire
+/// bytes (type byte plus empty NUL-terminated name) while each node costs
+/// `size_of::<KeyValue>()` plus strings (~36x its input), so bounding the
+/// input by the remaining budget divided by this guard keeps one buffer from
+/// decoding far past the budget before the entry is measured.
+const PICS_KEY_VALUE_WIRE_GUARD: usize = 40;
+
 /// Copies at most `max` bytes of a peer-supplied field.
 fn copy_bounded(bytes: &[u8], max: usize) -> Vec<u8> {
     bytes.get(..max).unwrap_or(bytes).to_vec()
@@ -985,10 +1004,23 @@ pub struct PICSProductInfoCallback {
 impl PICSProductInfoCallback {
     /// Builds the callback from a received `ClientPICSProductInfoResponse` message.
     pub(crate) fn from_packet(packet_msg: &dyn IPacketMsg) -> SteamResult<Self> {
+        Self::from_packet_with_budget(packet_msg, super::steam_apps::MAX_PICS_BYTES_PER_REQUEST)
+    }
+
+    /// Builds the callback, decoding no more product data than fits in
+    /// `remaining_budget` bytes (the in-flight request's remaining PICS byte
+    /// budget). Buffers that cannot fit are not handed to the decoder, and
+    /// once an entry would exceed the budget the remaining entries are
+    /// skipped; both cut the response short and set `is_truncated()`, which
+    /// fails the request with `SteamError::Malformed`.
+    pub(crate) fn from_packet_with_budget(
+        packet_msg: &dyn IPacketMsg,
+        remaining_budget: usize,
+    ) -> SteamResult<Self> {
         let response =
             ClientMsgProtobuf::<CMsgClientPicsProductInfoResponse>::from_packet(packet_msg)?;
         let body = response.body();
-        let truncated = pics_list_truncated(body.packages.len())
+        let mut truncated = pics_list_truncated(body.packages.len())
             || pics_list_truncated(body.apps.len())
             || pics_list_truncated(body.unknown_packageids.len())
             || pics_list_truncated(body.unknown_appids.len());
@@ -1002,22 +1034,6 @@ impl PICSProductInfoCallback {
         let http_min_size = body.http_min_size.unwrap_or_default();
         let meta_data_only = body.meta_data_only.unwrap_or_default();
 
-        let mut packages = BTreeMap::new();
-        for package in body.packages.iter().take(MAX_PICS_ENTRIES_PER_RESPONSE) {
-            packages.insert(
-                package.packageid.unwrap_or_default(),
-                PICSProductInfo::from_package(package, meta_data_only),
-            );
-        }
-
-        let mut apps = BTreeMap::new();
-        for app in body.apps.iter().take(MAX_PICS_ENTRIES_PER_RESPONSE) {
-            apps.insert(
-                app.appid.unwrap_or_default(),
-                PICSProductInfo::from_app(app, &http_host, http_min_size, meta_data_only),
-            );
-        }
-
         let unknown_packages: Vec<u32> = body
             .unknown_packageids
             .iter()
@@ -1030,15 +1046,67 @@ impl PICSProductInfoCallback {
             .take(MAX_PICS_ENTRIES_PER_RESPONSE)
             .copied()
             .collect();
-        let unknown_bytes = unknown_packages
-            .len()
-            .saturating_add(unknown_apps.len())
-            .saturating_mul(std::mem::size_of::<u32>());
+
+        // Charge the callback itself and the full capacity of the unknown-id
+        // lists before decoding any product: a response with no products and
+        // full unknown-id lists must not be nearly free against the budget.
+        let fixed_bytes = std::mem::size_of::<Self>().saturating_add(
+            unknown_packages
+                .capacity()
+                .saturating_add(unknown_apps.capacity())
+                .saturating_mul(std::mem::size_of::<u32>()),
+        );
+        let mut charged = fixed_bytes;
+        let mut over_budget = charged > remaining_budget;
+
+        let mut packages = BTreeMap::new();
+        for package in body.packages.iter().take(MAX_PICS_ENTRIES_PER_RESPONSE) {
+            if over_budget {
+                truncated = true;
+                break;
+            }
+
+            let available = remaining_budget.saturating_sub(charged);
+            let Some(info) =
+                PICSProductInfo::from_package_within_budget(package, meta_data_only, available)
+            else {
+                truncated = true;
+                over_budget = true;
+                break;
+            };
+
+            charged = charged.saturating_add(info.retained_bytes());
+            packages.insert(package.packageid.unwrap_or_default(), info);
+        }
+
+        let mut apps = BTreeMap::new();
+        for app in body.apps.iter().take(MAX_PICS_ENTRIES_PER_RESPONSE) {
+            if over_budget {
+                truncated = true;
+                break;
+            }
+
+            let available = remaining_budget.saturating_sub(charged);
+            let Some(info) = PICSProductInfo::from_app_within_budget(
+                app,
+                &http_host,
+                http_min_size,
+                meta_data_only,
+                available,
+            ) else {
+                truncated = true;
+                break;
+            };
+
+            charged = charged.saturating_add(info.retained_bytes());
+            apps.insert(app.appid.unwrap_or_default(), info);
+        }
+
         let retained_bytes = packages
             .values()
             .chain(apps.values())
             .map(PICSProductInfo::retained_bytes)
-            .fold(unknown_bytes, |total, bytes| total.saturating_add(bytes));
+            .fold(fixed_bytes, |total, bytes| total.saturating_add(bytes));
 
         Ok(Self {
             base: CallbackMsgBase::with_job_id(response.target_job_id()),
@@ -1053,15 +1121,17 @@ impl PICSProductInfoCallback {
         })
     }
 
-    /// Whether the peer sent more entries than the callback retains; each list
-    /// and map keeps at most `MAX_PICS_ENTRIES_PER_RESPONSE` entries. A
+    /// Whether the peer sent more entries than the callback retains, or the
+    /// response was cut short to stay within the request's byte budget; each
+    /// list and map keeps at most `MAX_PICS_ENTRIES_PER_RESPONSE` entries. A
     /// truncated product info response fails the request with
     /// `SteamError::Malformed`.
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
 
-    /// The estimated bytes of decoded product data this callback retains, used
+    /// The estimated bytes of decoded product data this callback retains
+    /// (including its own fixed size and the unknown-id list capacities), used
     /// by the PICS handler to bound what a request accumulates across all of
     /// its responses.
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -1131,6 +1201,76 @@ pub struct PICSProductInfo {
 }
 
 impl PICSProductInfo {
+    /// The fixed bytes this product info retains before its `KeyValue` tree:
+    /// its inline size, `BTreeMap`/allocator overhead, sha hash and HTTP host.
+    fn fixed_retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(PICS_PRODUCT_ENTRY_OVERHEAD)
+            .saturating_add(self.sha_hash.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.http_host.len())
+    }
+
+    /// Like [`Self::from_app`], but returns `None` without decoding when the
+    /// entry's buffer could exceed `remaining` bytes of decoded estimate.
+    fn from_app_within_budget(
+        app_info: &c_msg_client_pics_product_info_response::AppInfo,
+        http_host: &str,
+        http_min_size: u32,
+        meta_data_only: bool,
+        remaining: usize,
+    ) -> Option<Self> {
+        let fixed = std::mem::size_of::<Self>()
+            .saturating_add(PICS_PRODUCT_ENTRY_OVERHEAD)
+            .saturating_add(
+                app_info
+                    .sha
+                    .as_deref()
+                    .map_or(0, |sha| sha.len().min(MAX_PICS_SHA_LEN)),
+            )
+            .saturating_add(http_host.len().min(MAX_HTTP_HOST_LEN));
+        let wire_len = app_info.buffer.as_deref().map_or(0, <[u8]>::len);
+        if fixed > remaining || !pics_key_value_wire_fits(wire_len, remaining - fixed) {
+            return None;
+        }
+
+        let info = Self::from_app(app_info, http_host, http_min_size, meta_data_only);
+        if info.retained_bytes() > remaining {
+            return None;
+        }
+        Some(info)
+    }
+
+    /// Like [`Self::from_package`], but returns `None` without decoding when
+    /// the entry's buffer could exceed `remaining` bytes of decoded estimate.
+    fn from_package_within_budget(
+        package_info: &c_msg_client_pics_product_info_response::PackageInfo,
+        meta_data_only: bool,
+        remaining: usize,
+    ) -> Option<Self> {
+        let fixed = std::mem::size_of::<Self>()
+            .saturating_add(PICS_PRODUCT_ENTRY_OVERHEAD)
+            .saturating_add(
+                package_info
+                    .sha
+                    .as_deref()
+                    .map_or(0, |sha| sha.len().min(MAX_PICS_SHA_LEN)),
+            );
+        // The first four bytes are the binary format field, not key values.
+        let wire_len = package_info
+            .buffer
+            .as_deref()
+            .map_or(0, |buffer| buffer.len().saturating_sub(4));
+        if fixed > remaining || !pics_key_value_wire_fits(wire_len, remaining - fixed) {
+            return None;
+        }
+
+        let info = Self::from_package(package_info, meta_data_only);
+        if info.retained_bytes() > remaining {
+            return None;
+        }
+        Some(info)
+    }
+
     /// Builds the product info of an app.
     fn from_app(
         app_info: &c_msg_client_pics_product_info_response::AppInfo,
@@ -1217,10 +1357,7 @@ impl PICSProductInfo {
     /// key-value tree. Counting decoded nodes (not just the wire buffer) keeps
     /// many tiny entries from undercounting what they actually retain.
     fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            .saturating_add(PICS_PRODUCT_ENTRY_OVERHEAD)
-            .saturating_add(self.sha_hash.as_ref().map_or(0, Vec::len))
-            .saturating_add(self.http_host.len())
+        self.fixed_retained_bytes()
             .saturating_add(key_value_retained_bytes(&self.key_values))
     }
 
@@ -1313,6 +1450,68 @@ fn is_valid_http_host(host: &str) -> bool {
         && host.bytes().any(|byte| byte.is_ascii_alphanumeric())
 }
 
+/// Whether a key-value buffer of `wire_len` bytes can be handed to a decoder
+/// with `remaining` bytes of decoded budget without the decoder's worst-case
+/// node amplification overrunning it.
+fn pics_key_value_wire_fits(wire_len: usize, remaining: usize) -> bool {
+    wire_len == 0 || wire_len <= remaining / PICS_KEY_VALUE_WIRE_GUARD
+}
+
+/// Decodes one peer-supplied legacy binary KeyValue blob within the callback
+/// budgets. Oversized input is never handed to the decoder, and a tree over
+/// the decoded-byte budget is dropped; both return an empty tree.
+fn decode_callback_binary_key_values(buffer: &[u8], field: &str) -> KeyValue {
+    if buffer.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES {
+        tracing::debug!(
+            "Dropping oversized {} key values ({} bytes)",
+            field,
+            buffer.len()
+        );
+        return KeyValue::new();
+    }
+
+    let mut key_value = KeyValue::new();
+    let mut cursor = Cursor::new(buffer);
+    if !key_value.try_read_as_binary(&mut cursor) {
+        tracing::debug!("Failed to parse {} binary key values", field);
+        return KeyValue::new();
+    }
+
+    if key_value_retained_bytes(&key_value) > MAX_CALLBACK_KEY_VALUE_DECODED_BYTES {
+        tracing::debug!("Dropping {} key values over the decoded byte budget", field);
+        return KeyValue::new();
+    }
+
+    key_value
+}
+
+/// Decodes one peer-supplied legacy text KeyValue blob within the callback
+/// budgets; see [`decode_callback_binary_key_values`].
+fn decode_callback_text_key_values(text: &[u8], field: &str) -> KeyValue {
+    if text.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES {
+        tracing::debug!(
+            "Dropping oversized {} key values ({} bytes)",
+            field,
+            text.len()
+        );
+        return KeyValue::new();
+    }
+
+    let mut key_value = KeyValue::new();
+    let mut cursor = Cursor::new(text);
+    if let Err(error) = key_value.read_as_text(&mut cursor) {
+        tracing::debug!("Failed to parse {} key values: {error}", field);
+        return KeyValue::new();
+    }
+
+    if key_value_retained_bytes(&key_value) > MAX_CALLBACK_KEY_VALUE_DECODED_BYTES {
+        tracing::debug!("Dropping {} key values over the decoded byte budget", field);
+        return KeyValue::new();
+    }
+
+    key_value
+}
+
 /// Decodes the text key values of an app info buffer.
 fn decode_text_key_values(buffer: Option<&[u8]>) -> KeyValue {
     let mut key_value = KeyValue::new();
@@ -1370,12 +1569,14 @@ fn decode_binary_key_values(buffer: Option<&[u8]>) -> KeyValue {
     key_value
 }
 
-/// The most guest-pass entries ever reserved up front; the counts are
+/// The most guest-pass entries a callback parses and reserves; the counts are
 /// peer-supplied and each entry is variable sized.
 const MAX_GUEST_PASS_RESERVATION: usize = 1024;
 
 /// Reads the guest-pass entries. The counts are peer-supplied, so they are
-/// added with saturation and only a small reservation is made.
+/// added with saturation, only a small reservation is made, and at most
+/// `MAX_GUEST_PASS_RESERVATION` entries are parsed. The payload bytes handed
+/// to the decoder and the decoded estimate are bounded too.
 fn parse_guest_passes(
     payload: &mut MsgBase,
     count_guest_passes_to_give: i32,
@@ -1384,15 +1585,26 @@ fn parse_guest_passes(
     let total = count_guest_passes_to_give
         .saturating_add(count_guest_passes_to_redeem)
         .max(0) as usize;
+    let limit = total.min(MAX_GUEST_PASS_RESERVATION);
 
-    let mut passes = Vec::with_capacity(total.min(MAX_GUEST_PASS_RESERVATION));
-    let mut reader = PayloadReader { payload };
+    let mut passes = Vec::with_capacity(limit);
+    let mut reader = PayloadReader { payload }.take(MAX_CALLBACK_KEY_VALUE_WIRE_BYTES as u64);
+    let mut decoded_bytes = 0usize;
 
-    for _ in 0..total {
+    for _ in 0..limit {
         let mut key_value = KeyValue::new();
         if !key_value.try_read_as_binary(&mut reader) {
             break;
         }
+
+        decoded_bytes = decoded_bytes
+            .saturating_add(std::mem::size_of::<KeyValue>())
+            .saturating_add(key_value_retained_bytes(&key_value));
+        if decoded_bytes > MAX_CALLBACK_KEY_VALUE_DECODED_BYTES {
+            tracing::debug!("Dropping guest passes over the decoded byte budget");
+            return Vec::new();
+        }
+
         passes.push(key_value);
     }
 
@@ -1585,11 +1797,12 @@ impl PurchaseResponseCallback {
             EPurchaseResultDetail::from_value(body.purchase_result_details.unwrap_or_default())
                 .unwrap_or(EPurchaseResultDetail::NoDetail);
 
-        let mut purchase_receipt_info = KeyValue::new();
-        if let Some(receipt) = body.purchase_receipt_info.as_deref() {
-            let mut cursor = Cursor::new(receipt);
-            let _ = purchase_receipt_info.try_read_as_binary(&mut cursor);
-        }
+        let purchase_receipt_info = body
+            .purchase_receipt_info
+            .as_deref()
+            .map_or_else(KeyValue::new, |receipt| {
+                decode_callback_binary_key_values(receipt, "purchase receipt")
+            });
 
         Ok(Self {
             base: CallbackMsgBase::with_job_id(response.target_job_id()),
@@ -1738,13 +1951,10 @@ impl PrivateBetaCallback {
 
         let depot_section = match body.depot_section.as_deref() {
             // The trailing null byte isn't part of the text.
-            Some(section) if !section.is_empty() => {
-                let text = &section[..section.len() - 1];
-                let mut cursor = Cursor::new(text);
-                let mut key_value = KeyValue::new();
-                let _ = key_value.read_as_text(&mut cursor);
-                key_value
-            }
+            Some(section) if !section.is_empty() => decode_callback_text_key_values(
+                &section[..section.len() - 1],
+                "private beta depot section",
+            ),
             _ => KeyValue::new(),
         };
 
@@ -1796,7 +2006,7 @@ mod tests {
     };
 
     use crate::base::generated::steam_language::EMsg;
-    use crate::base::packet_base::PacketClientMsgProtobuf;
+    use crate::base::packet_base::{PacketClientMsg, PacketClientMsgProtobuf};
 
     use super::*;
 
@@ -2235,13 +2445,15 @@ mod tests {
             .values()
             .next()
             .expect("an entry is retained");
-        let expected = sample
-            .retained_bytes()
-            .saturating_mul(MAX_PICS_ENTRIES_PER_RESPONSE);
+        let expected = std::mem::size_of::<PICSProductInfoCallback>().saturating_add(
+            sample
+                .retained_bytes()
+                .saturating_mul(MAX_PICS_ENTRIES_PER_RESPONSE),
+        );
         assert_eq!(
             expected,
             callback.retained_bytes(),
-            "only entries the callback retains are charged"
+            "the callback itself and only the entries it retains are charged"
         );
     }
 
@@ -2255,7 +2467,15 @@ mod tests {
         let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
         let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
 
-        assert_eq!(5 * std::mem::size_of::<u32>(), callback.retained_bytes());
+        let unknown_bytes = callback
+            .unknown_packages
+            .capacity()
+            .saturating_add(callback.unknown_apps.capacity())
+            .saturating_mul(std::mem::size_of::<u32>());
+        let expected = std::mem::size_of::<PICSProductInfoCallback>().saturating_add(unknown_bytes);
+        assert_eq!(expected, callback.retained_bytes());
+        assert!(callback.retained_bytes() > 5 * std::mem::size_of::<u32>());
+        assert!(callback.retained_bytes() >= std::mem::size_of::<PICSProductInfoCallback>());
     }
 
     #[test]
@@ -2276,6 +2496,396 @@ mod tests {
         assert!(
             key_value_retained_bytes(&many) >= 100 * std::mem::size_of::<KeyValue>(),
             "every tiny entry must be charged for its node"
+        );
+    }
+
+    /// Builds a binary KeyValue document with `children` empty string entries:
+    /// each entry is three wire bytes but a full `KeyValue` node in memory.
+    fn binary_empty_entries(children: usize) -> Vec<u8> {
+        let mut data = vec![0u8]; // KeyValueType::None
+        data.extend_from_slice(b"root\0");
+        for _ in 0..children {
+            data.push(1); // KeyValueType::String
+            data.push(0); // empty name
+            data.push(0); // empty value
+        }
+        data.push(8); // KeyValueType::End, inner
+        data.push(8); // KeyValueType::End, root
+        data
+    }
+
+    /// Builds a text KeyValue document with `entries` tiny `"k" "v"` pairs.
+    fn text_tiny_entries(entries: usize) -> Vec<u8> {
+        let mut text = String::from("\"root\" {\n");
+        for _ in 0..entries {
+            text.push_str("\"k\" \"v\"\n");
+        }
+        text.push('}');
+        text.into_bytes()
+    }
+
+    #[test]
+    fn pics_product_info_callback_charges_fixed_cost_even_when_empty() {
+        let body = CMsgClientPicsProductInfoResponse {
+            response_pending: Some(true),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+
+        assert!(callback.apps().is_empty());
+        assert!(callback.packages().is_empty());
+        assert_eq!(
+            std::mem::size_of::<PICSProductInfoCallback>(),
+            callback.retained_bytes()
+        );
+    }
+
+    #[test]
+    fn pics_product_info_callback_charges_full_unknown_capacity() {
+        let body = CMsgClientPicsProductInfoResponse {
+            unknown_appids: (0..MAX_PICS_ENTRIES_PER_RESPONSE as u32).collect(),
+            unknown_packageids: (0..MAX_PICS_ENTRIES_PER_RESPONSE as u32).collect(),
+            response_pending: Some(true),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+
+        let expected = std::mem::size_of::<PICSProductInfoCallback>().saturating_add(
+            MAX_PICS_ENTRIES_PER_RESPONSE
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<u32>()),
+        );
+        assert!(callback.retained_bytes() >= expected);
+        assert!(callback.retained_bytes() <= expected + 64);
+    }
+
+    #[test]
+    fn pics_product_info_buffer_exceeding_remaining_budget_is_not_decoded() {
+        // A modest wire buffer of minimal KV entries would decode to many
+        // nodes; with little budget left it must be rejected, not decoded.
+        let buffer = text_tiny_entries(20_000);
+        let body = CMsgClientPicsProductInfoResponse {
+            apps: vec![app_info(Some(buffer), 1)],
+            response_pending: Some(true),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+        let remaining = 64 * 1024;
+
+        let callback = PICSProductInfoCallback::from_packet_with_budget(&packet, remaining)
+            .expect("the response itself still decodes");
+
+        assert_eq!(0, callback.apps().len());
+        assert!(callback.is_truncated());
+        assert_eq!(
+            std::mem::size_of::<PICSProductInfoCallback>(),
+            callback.retained_bytes()
+        );
+        assert!(callback.retained_bytes() < remaining);
+    }
+
+    #[test]
+    fn pics_product_info_full_budget_rejects_single_oversized_buffer() {
+        let buffer = text_tiny_entries(250_000);
+        assert!(buffer.len() > 1024 * 1024);
+        let body = CMsgClientPicsProductInfoResponse {
+            apps: vec![app_info(Some(buffer), 1)],
+            response_pending: Some(true),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(0, callback.apps().len());
+        assert!(callback.is_truncated());
+        assert_eq!(
+            std::mem::size_of::<PICSProductInfoCallback>(),
+            callback.retained_bytes()
+        );
+    }
+
+    #[test]
+    fn pics_product_info_stops_decoding_entries_when_budget_runs_out() {
+        let remaining = 64 * 1024;
+        let value = "x".repeat(1024);
+        let buffer = format!("\"root\" {{ \"changelog\" \"{value}\" }}").into_bytes();
+        let apps = (0..200u32)
+            .map(|id| c_msg_client_pics_product_info_response::AppInfo {
+                appid: Some(id),
+                sha: Some(vec![1]),
+                buffer: Some(buffer.clone()),
+                size: Some(1),
+                missing_token: Some(false),
+                ..Default::default()
+            })
+            .collect();
+        let body = CMsgClientPicsProductInfoResponse {
+            apps,
+            response_pending: Some(true),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+
+        let callback = PICSProductInfoCallback::from_packet_with_budget(&packet, remaining)
+            .expect("the response decodes");
+
+        assert!(callback.is_truncated());
+        assert!(!callback.apps().is_empty());
+        assert!(callback.apps().len() < 200);
+        assert!(callback.retained_bytes() <= remaining);
+        assert!(callback.apps().values().all(|info| info
+            .key_values()
+            .get("changelog")
+            .as_string()
+            == Some(value.as_str())));
+    }
+
+    #[test]
+    fn pics_product_info_normal_response_is_unaffected_by_the_decode_budget() {
+        let mut package_buffer = vec![1, 0, 0, 0];
+        package_buffer.extend_from_slice(
+            &hex::decode("00546573744F626A65637400016B65790076616C7565000808")
+                .expect("the fixture is valid hex"),
+        );
+        let body = CMsgClientPicsProductInfoResponse {
+            apps: vec![app_info(Some(br#""root" { "appid" "7" }"#.to_vec()), 1)],
+            packages: vec![c_msg_client_pics_product_info_response::PackageInfo {
+                packageid: Some(2),
+                buffer: Some(package_buffer),
+                missing_token: Some(false),
+                ..Default::default()
+            }],
+            response_pending: Some(false),
+            ..Default::default()
+        };
+        let packet = proto_packet(EMsg::ClientPICSProductInfoResponse, body);
+
+        let callback = PICSProductInfoCallback::from_packet(&packet).expect("the response decodes");
+
+        assert!(!callback.is_truncated());
+        assert_eq!(
+            Some("7"),
+            callback.apps()[&1].key_values().get("appid").as_string()
+        );
+        assert_eq!(
+            Some("value"),
+            callback.packages()[&2].key_values().get("key").as_string()
+        );
+        assert!(callback.retained_bytes() <= super::super::steam_apps::MAX_PICS_BYTES_PER_REQUEST);
+    }
+
+    fn purchase_response_packet(receipt: Vec<u8>) -> PacketClientMsgProtobuf {
+        proto_packet(
+            EMsg::ClientPurchaseResponse,
+            CMsgClientPurchaseResponse {
+                eresult: Some(1),
+                purchase_result_details: Some(0),
+                purchase_receipt_info: Some(receipt),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn purchase_response_parses_a_normal_receipt() {
+        let receipt = hex::decode("00546573744F626A65637400016B65790076616C7565000808")
+            .expect("the fixture is valid hex");
+        let packet = purchase_response_packet(receipt);
+
+        let callback =
+            PurchaseResponseCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert_eq!(
+            Some("value"),
+            callback.purchase_receipt_info().get("key").as_string()
+        );
+    }
+
+    #[test]
+    fn purchase_response_drops_an_oversized_receipt_without_decoding() {
+        let mut receipt = binary_empty_entries(10);
+        receipt.resize(MAX_CALLBACK_KEY_VALUE_WIRE_BYTES + 1, 0);
+        let packet = purchase_response_packet(receipt);
+
+        let callback =
+            PurchaseResponseCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert!(callback.purchase_receipt_info().name().is_none());
+        assert!(callback.purchase_receipt_info().children().is_empty());
+    }
+
+    #[test]
+    fn purchase_response_drops_a_receipt_over_the_decoded_budget() {
+        let children = MAX_CALLBACK_KEY_VALUE_DECODED_BYTES / std::mem::size_of::<KeyValue>() + 100;
+        let receipt = binary_empty_entries(children);
+        assert!(receipt.len() <= MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        let packet = purchase_response_packet(receipt);
+
+        let callback =
+            PurchaseResponseCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert!(callback.purchase_receipt_info().name().is_none());
+        assert!(callback.purchase_receipt_info().children().is_empty());
+    }
+
+    fn private_beta_packet(depot_section: Vec<u8>) -> PacketClientMsgProtobuf {
+        proto_packet(
+            EMsg::ClientPICSPrivateBetaResponse,
+            CMsgClientPicsPrivateBetaResponse {
+                eresult: Some(1),
+                depot_section: Some(depot_section),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn private_beta_parses_a_normal_depot_section() {
+        let mut section = br#""root" { "key" "value" }"#.to_vec();
+        section.push(0);
+        let packet = private_beta_packet(section);
+
+        let callback = PrivateBetaCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert_eq!(
+            Some("value"),
+            callback.depot_section().get("key").as_string()
+        );
+    }
+
+    #[test]
+    fn private_beta_drops_an_oversized_depot_section_without_decoding() {
+        let mut section = text_tiny_entries(150_000);
+        assert!(section.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        section.push(0);
+        let packet = private_beta_packet(section);
+
+        let callback = PrivateBetaCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert!(callback.depot_section().name().is_none());
+        assert!(callback.depot_section().children().is_empty());
+    }
+
+    #[test]
+    fn private_beta_drops_a_malformed_depot_section_instead_of_partial_data() {
+        // The valid prefix parses a key/value pair, then the missing closing
+        // brace makes read_as_text fail after mutating the tree.
+        let mut section = br#""root" { "key" "value""#.to_vec();
+        section.push(0);
+        let packet = private_beta_packet(section);
+
+        let callback = PrivateBetaCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert!(callback.depot_section().name().is_none());
+        assert!(callback.depot_section().children().is_empty());
+    }
+
+    #[test]
+    fn purchase_response_drops_a_malformed_receipt_instead_of_partial_data() {
+        // One End byte short: the binary reader fails at end of input rather
+        // than returning the partially parsed tree.
+        let receipt = hex::decode("00546573744F626A65637400016B65790076616C75650008")
+            .expect("the fixture is valid hex");
+        let packet = purchase_response_packet(receipt);
+
+        let callback =
+            PurchaseResponseCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert!(callback.purchase_receipt_info().name().is_none());
+        assert!(callback.purchase_receipt_info().children().is_empty());
+    }
+
+    #[test]
+    fn private_beta_drops_a_depot_section_over_the_decoded_budget() {
+        let mut section = text_tiny_entries(70_000);
+        assert!(section.len() <= MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        section.push(0);
+        let packet = private_beta_packet(section);
+
+        let callback = PrivateBetaCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert!(callback.depot_section().name().is_none());
+        assert!(callback.depot_section().children().is_empty());
+    }
+
+    #[test]
+    fn guest_pass_list_entry_count_is_capped_at_the_reservation() {
+        // Each minimal pass is a None root with an empty name and two Ends.
+        let payload = [0u8, 0, 8, 8].repeat(MAX_GUEST_PASS_RESERVATION + 200);
+        let mut payload = MsgBase::from_bytes(&payload);
+
+        let passes =
+            parse_guest_passes(&mut payload, (MAX_GUEST_PASS_RESERVATION + 100) as i32, 100);
+
+        assert_eq!(MAX_GUEST_PASS_RESERVATION, passes.len());
+    }
+
+    #[test]
+    fn guest_pass_list_oversized_payload_is_bounded() {
+        let mut one_pass = vec![0u8];
+        one_pass.extend_from_slice(b"p\0");
+        one_pass.push(1); // KeyValueType::String
+        one_pass.extend_from_slice(b"k\0");
+        one_pass.extend(std::iter::repeat(b'a').take(1020));
+        one_pass.push(0);
+        one_pass.push(8);
+        one_pass.push(8);
+        let payload = one_pass.repeat(2000);
+        assert!(payload.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        let mut payload = MsgBase::from_bytes(&payload);
+
+        let passes = parse_guest_passes(&mut payload, 2000, 0);
+
+        assert!(!passes.is_empty());
+        assert!(
+            passes.len() < MAX_GUEST_PASS_RESERVATION,
+            "payload decoding must stop at the wire budget, got {}",
+            passes.len()
+        );
+    }
+
+    #[test]
+    fn guest_pass_list_drops_passes_over_the_decoded_budget() {
+        let children = MAX_CALLBACK_KEY_VALUE_DECODED_BYTES / std::mem::size_of::<KeyValue>() + 100;
+        let pass = binary_empty_entries(children);
+        assert!(pass.len() <= MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        let mut payload = MsgBase::from_bytes(&pass);
+
+        let passes = parse_guest_passes(&mut payload, 1, 0);
+
+        assert!(passes.is_empty());
+    }
+
+    #[test]
+    fn guest_pass_list_callback_parses_a_normal_payload() {
+        let entry = hex::decode("00546573744F626A65637400016B65790076616C7565000808")
+            .expect("the fixture is valid hex");
+        let mut message =
+            ClientMsg::<MsgClientUpdateGuestPassesList>::new(EMsg::ClientUpdateGuestPassesList);
+        message.body_mut().result = EResult::OK;
+        message.body_mut().count_guest_passes_to_give = 1;
+        message.payload = MsgBase::from_bytes(&entry);
+        let packet = PacketClientMsg::new(EMsg::ClientUpdateGuestPassesList, message.serialize())
+            .expect("the guest pass message serializes to a valid packet");
+
+        let callback = GuestPassListCallback::from_packet(&packet).expect("the callback decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert_eq!(1, callback.guest_passes().len());
+        assert_eq!(
+            Some("value"),
+            callback.guest_passes()[0].get("key").as_string()
         );
     }
 }
