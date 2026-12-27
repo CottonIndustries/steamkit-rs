@@ -10,10 +10,10 @@ SteamKit2 is based on commit `94812dc3` (**4.0.0-Beta.1**); the post-Beta.1 fixe
 |---|---|
 | C# spec | SteamKit2 4.0.0-Beta.1 (`94812dc3`) + fixes through `3fd5b411` (`4.0.0-Beta.3` + 1) |
 | Protobufs | SteamDatabase/Protobufs `bdb3957d` — 155 staged `.proto` |
-| Crate | `steamkit-rs` **1.3.0** (library name `steamkit`) |
+| Crate | `steamkit-rs` **1.4.0** (library name `steamkit`) |
 | MSRV / edition | 1.89 / 2021 |
-| Release | **v1.3.0** tagged and released 2026-12-26 (`CottonIndustries/steamkit-rs`) |
-| crates.io | 0.1.4 — 0.1.5, 1.0.0, 1.0.1, 1.0.2, 1.0.3, 1.1.0, 1.1.1, 1.2.0 and 1.3.0 are not published |
+| Release | **v1.4.0** tagged and released 2026-12-27 (`CottonIndustries/steamkit-rs`) |
+| crates.io | 0.1.4 — 0.1.5, 1.0.0, 1.0.1, 1.0.2, 1.0.3, 1.1.0, 1.1.1, 1.2.0, 1.3.0 and 1.4.0 are not published |
 | Tests | `cargo test --workspace --no-fail-fast` → **981 passed, 0 failed, 4 ignored** (78 binaries) |
 | Crypto stack | `rsa` 0.10.0, `hmac` 0.13.0, `sha1` 0.11.0 since 2026-11-09, one `digest` 0.11.3 |
 | `CURRENT_PROTOCOL` | 65581 |
@@ -23,7 +23,7 @@ SteamKit2 is based on commit `94812dc3` (**4.0.0-Beta.1**); the post-Beta.1 fixe
 - Every behavioural difference found by the final parity pass is closed; what remains is language- or platform-shaped or deliberate hardening, both listed in §5.
 - Four tests are `#[ignore]`d; each states its reason in the source.
 - **v1.3.0 (F1-F30 hardening).** Released 2026-12-26: fixes the 30 findings of the OpenVuln report (capped decompression and HTTP bodies, bounded callback and handler state, logon/lobby/auth gating, protocol-mask normalisation, HMAC-before-padding, tool output containment, NetHook pointer validation) and adds 280 tests (575 -> 855).
-- **Post-1.3.0 hardening (report 2, G1-G19).** The commit after v1.3.0 adds the second hardening pass: a cumulative Multi unpack budget, one-shot session-token/logoff/server-unavailable gating, pending-target DestJobFailed gating, budgeted callback/manifest/lobby/chat/KV decoding, PICS decode/in-flight budgets, GC payload caps and gating, correlated ticket-auth callbacks, redirect-free Web API defaults, a VZip length pre-check, Unix ownership checks for the CM cache, and private QR-SVG temp files. It adds 126 tests (855 -> 981).
+- **v1.4.0 (report 2, G1-G19).** Released 2026-12-27: the second hardening pass - a cumulative Multi unpack budget, one-shot session-token/logoff/server-unavailable gating, pending-target DestJobFailed gating, budgeted callback/manifest/lobby/chat/KV decoding, PICS decode/in-flight budgets, GC payload caps and gating, correlated ticket-auth callbacks, redirect-free Web API defaults, a VZip length pre-check, Unix ownership checks for the CM cache, and private QR-SVG temp files - adds 126 tests (855 -> 981).
 - The crypto stack moved to `rsa` 0.10.0 with `hmac` 0.13.0 and `sha1` 0.11.0 on 2026-11-09, leaving a single `digest` 0.11.3, no `num-bigint-dig` and no second `sha1`/`digest` subtree. SHA-1 output and the wire format are unchanged.
 
 Scope: the CM protocol (TCP, WebSocket and UDP transports, channel encryption), the 15 handlers (`SteamUser`, `SteamFriends`, `SteamApps`, unified messages, game coordinator, ...), the authentication flows (credentials and QR code), the Web API, the CDN client and depot manifests, and SteamKit's tooling — the `.steamd` code generator, the protobuf dumper, and NetHook2 with its dump analyzer.
