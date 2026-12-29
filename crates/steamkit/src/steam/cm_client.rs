@@ -4624,6 +4624,201 @@ mod tests {
         assert!(steam_client.job_manager().timeouts_enabled());
     }
 
+    /// Waits until the dispatch loop has handled the current session's
+    /// `Connected` event.
+    async fn wait_until_connected(client: &CMClient) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !client.is_connected() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client reports itself connected");
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_server_close_releases_the_connection() {
+        let dispatcher = Arc::new(GatedDispatcher::new());
+        let record = socket_record([127, 0, 0, 1], 27017);
+        let end_point = record.end_point().expect("socket server has an address");
+        let connection = TestConnection::new(end_point);
+        let connection_dyn: Arc<dyn Connection> = connection.clone();
+        let client = Arc::new(CMClient::new(
+            Arc::new(SteamConfiguration::create_default()),
+            "test",
+            dispatcher.clone(),
+        ));
+        *client.connection_factory.write() = Some(dyn_connection_factory(connection_dyn.clone()));
+
+        client
+            .connect(Some(record))
+            .await
+            .expect("the session connects");
+        connection.events.emit_connected().await;
+        wait_until_connected(&client).await;
+
+        // The server closes while a received message is still being handled:
+        // the server-close event is queued behind it, so its teardown has not
+        // run yet and the client still reports itself connected.
+        connection
+            .events
+            .emit_net_msg_received(NetMsgEventArgs::new(heartbeat_bytes(), end_point))
+            .await;
+        dispatcher.reached.notified().await;
+        connection
+            .events
+            .emit_disconnected(DisconnectedEventArgs::new(false))
+            .await;
+        assert!(
+            client.is_connected(),
+            "teardown already finished, race window missed"
+        );
+        assert!(client.connection.read().is_some());
+
+        // The user disconnects while the server close is still queued. The
+        // disconnect must release the connection and announce itself as
+        // user-initiated without waiting for the transport to raise a
+        // `Disconnected` event.
+        client.disconnect().await;
+
+        assert!(!client.is_connected());
+        assert!(client.connection.read().is_none());
+        assert!(client.outbound.read().is_none());
+        assert_eq!(vec![true], connection.disconnects());
+        assert_eq!(1, client.announced_generation.load(Ordering::SeqCst));
+        let expected_events = vec![
+            "msg:ClientHeartBeat".to_owned(),
+            "disconnected:true".to_owned(),
+        ];
+        assert_eq!(expected_events, dispatcher.events());
+
+        // Resume the old dispatch loop, then deliver the late server-close
+        // teardown for the same generation. Neither may release the connection
+        // again or post a second disconnect.
+        dispatcher.release.notify_one();
+        client.end_session(1, &connection_dyn, false).await;
+        client.disconnect().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(!client.is_connected());
+        assert!(client.connection.read().is_none());
+        assert_eq!(vec![true], connection.disconnects());
+        assert_eq!(1, client.announced_generation.load(Ordering::SeqCst));
+        assert_eq!(expected_events, dispatcher.events());
+    }
+
+    #[tokio::test]
+    async fn reconnect_during_server_close_keeps_the_new_connection() {
+        let dispatcher = Arc::new(GatedDisconnectDispatcher::new());
+        let first = socket_record([127, 0, 0, 1], 27017);
+        let second = socket_record([127, 0, 0, 2], 27017);
+        let old_connection =
+            TestConnection::new(first.end_point().expect("socket server has an address"));
+        let new_connection =
+            TestConnection::new(second.end_point().expect("socket server has an address"));
+        let old_dyn: Arc<dyn Connection> = old_connection.clone();
+        let new_dyn: Arc<dyn Connection> = new_connection.clone();
+        let connections = Mutex::new(vec![old_dyn.clone(), new_dyn.clone()]);
+        let factory: ConnectionFactory = Arc::new(
+            move |_client: &CMClient, _record: &ServerRecord, _protocol: ProtocolTypes| {
+                let mut remaining = connections.lock().expect("connection lock");
+                if remaining.is_empty() {
+                    return Err(SteamError::Connection("no test connection left".to_owned()));
+                }
+                Ok(remaining.remove(0))
+            },
+        );
+        let client = Arc::new(CMClient::new(
+            Arc::new(SteamConfiguration::create_default()),
+            "test",
+            dispatcher.clone(),
+        ));
+        *client.connection_factory.write() = Some(factory);
+
+        client
+            .connect(Some(first.clone()))
+            .await
+            .expect("the old session connects");
+        old_connection.events.emit_connected().await;
+        wait_until_connected(&client).await;
+
+        // The server closes the old connection: its dispatch loop starts the
+        // server-initiated teardown but blocks inside `on_client_disconnected`,
+        // so the teardown is still in flight when the user reconnects.
+        old_connection
+            .events
+            .emit_disconnected(DisconnectedEventArgs::new(false))
+            .await;
+        dispatcher.reached.notified().await;
+        assert!(client.connection.read().is_none());
+        assert!(!client.is_connected());
+        assert_eq!(vec!["disconnected:false".to_owned()], dispatcher.events());
+
+        // The user disconnects and reconnects while the old teardown is in
+        // flight. The new session must not be installed under the old
+        // connection's callback.
+        client.disconnect().await;
+        let connecting = client.clone();
+        let second_record = second.clone();
+        let mut connect_task =
+            tokio::spawn(async move { connecting.connect(Some(second_record)).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut connect_task)
+                .await
+                .is_err(),
+            "connect must wait for the old connection's teardown"
+        );
+        assert_eq!(1, client.generation.load(Ordering::SeqCst));
+        assert!(client.connection.read().is_none());
+
+        dispatcher.release.notify_one();
+        connect_task
+            .await
+            .expect("the connect task finishes")
+            .expect("the new session connects");
+        assert_eq!(2, client.generation.load(Ordering::SeqCst));
+        assert_eq!(1, client.announced_generation.load(Ordering::SeqCst));
+        assert!(
+            client
+                .connection
+                .read()
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &new_dyn)),
+            "the new connection is installed"
+        );
+
+        new_connection.events.emit_connected().await;
+        wait_until_connected(&client).await;
+
+        // A late teardown from the old connection must not release the new
+        // connection or post a second disconnect for the new session.
+        client.end_session(1, &old_dyn, false).await;
+        old_connection
+            .events
+            .emit_disconnected(DisconnectedEventArgs::new(false))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(client.is_connected());
+        assert!(
+            client
+                .connection
+                .read()
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &new_dyn)),
+            "the old connection's teardown released the new connection"
+        );
+        assert_eq!(
+            vec!["disconnected:false".to_owned()],
+            dispatcher.events(),
+            "the old teardown must not post a second disconnect"
+        );
+        assert!(new_connection.disconnects().is_empty());
+        assert!(old_connection.disconnects().is_empty());
+        assert_eq!(2, client.generation.load(Ordering::SeqCst));
+        assert_eq!(1, client.announced_generation.load(Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn stale_teardown_only_announces_and_leaves_the_new_session_intact() {
         let dispatcher = Arc::new(RecordingDispatcher::default());

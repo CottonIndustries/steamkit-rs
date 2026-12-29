@@ -4,17 +4,17 @@ A faithful Rust port of [SteamKit2](https://github.com/SteamRE/SteamKit), the .N
 
 ## 1. What this is / status
 
-SteamKit2 is based on commit `94812dc3` (**4.0.0-Beta.1**); the post-Beta.1 fixes through `3fd5b411` (`4.0.0-Beta.3` + 1) are ported as well. The protobufs are pinned at `bdb3957d`. Every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, and the behaviour matches the ported commits apart from the deliberate hardening deviations listed in §5.
+SteamKit2 is based on commit `94812dc3` (**4.0.0-Beta.1**); the post-Beta.1 fixes through `74c9e843` (`4.0.0-Beta.3` + 2) are ported as well. The protobufs are pinned at `bdb3957d`. Every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, and the behaviour matches the ported commits apart from the deliberate hardening deviations listed in §5.
 
 | Item | Value |
 |---|---|
-| C# spec | SteamKit2 4.0.0-Beta.1 (`94812dc3`) + fixes through `3fd5b411` (`4.0.0-Beta.3` + 1) |
+| C# spec | SteamKit2 4.0.0-Beta.1 (`94812dc3`) + fixes through `74c9e843` (`4.0.0-Beta.3` + 2) |
 | Protobufs | SteamDatabase/Protobufs `bdb3957d` — 155 staged `.proto` |
 | Crate | `steamkit-rs` **1.4.0** (library name `steamkit`) |
 | MSRV / edition | 1.89 / 2021 |
 | Release | **v1.4.0** tagged and released 2026-12-27 (`CottonIndustries/steamkit-rs`) |
 | crates.io | 0.1.4 — 0.1.5, 1.0.0, 1.0.1, 1.0.2, 1.0.3, 1.1.0, 1.1.1, 1.2.0, 1.3.0 and 1.4.0 are not published |
-| Tests | `cargo test --workspace --no-fail-fast` → **1044 passed, 0 failed, 4 ignored** (78 binaries) |
+| Tests | `cargo test --workspace --no-fail-fast` → **1046 passed, 0 failed, 4 ignored** (78 binaries) |
 | Crypto stack | `rsa` 0.10.0, `hmac` 0.13.0, `sha1` 0.11.0 since 2026-11-09, one `digest` 0.11.3 |
 | `CURRENT_PROTOCOL` | 65581 |
 
@@ -57,7 +57,7 @@ Dependency graph: `steamkit` → `steamkit-protos`; `steamkit-tools` and `steamk
 | Base types and framing | `src/base/`: `msg_base.rs` (479), `client_msg.rs` (560), `packet_base.rs` (217), `gc/`, `generated/` | `MsgBase` reader/writer over `Vec<u8>`, protobuf and non-protobuf client messages, packet views and GC headers; `steam_language.rs` (about 18.8k lines) holds the 91 Valve enums — 3,054 variants plus 39 aliases for the C# 3,093 members; `steam_language_internal.rs` (1,168) holds the hand-written wire structs |
 | Value types and utilities | `src/types/` (9 files), `src/util/` | `SteamID` (820), `JobID`/`AsyncJob` (515), `KeyValue` (1,300), depot and legacy manifests (1,331/387), `GlobalID`, `GameID`, `MessageObject`, `PubFile`; crypto, LZMA, zip/vzip/vzstd, machine info, logging, timers, Adler32 |
 | Networking and envelope encryption | `src/networking/steam3/` | `IConnection` (318) plus TCP (341), UDP (1,118) and WebSocket (686 + 786) transports, the proxy `CONNECT` tunnel (479), `EnvelopeEncryptedConnection` (522) and `NetFilterEncryptionWithHMAC` (305) |
-| Client core | `src/steam/cm_client.rs` (5,728), `src/steam/steam_client/` | `CMClient` owns the connection, heartbeat and dispatch loop; `SteamClient` (1,189) adds the handler registry, `AsyncJobManager` (980), `CallbackManager` (325) and `SteamConfiguration` (193); `src/error.rs` (105) holds the single `SteamError` |
+| Client core | `src/steam/cm_client.rs` (5,923), `src/steam/steam_client/` | `CMClient` owns the connection, heartbeat and dispatch loop; `SteamClient` (1,189) adds the handler registry, `AsyncJobManager` (980), `CallbackManager` (325) and `SteamConfiguration` (193); `src/error.rs` (105) holds the single `SteamError` |
 | Handlers | `src/steam/handlers/` | 15 `ClientMsgHandler`s: apps, auth_ticket, cloud, content, friends, game_coordinator, game_server, master_server, matchmaking, networking, screenshots, unified_messages, user, user_stats, workshop |
 | Unified messages | `src/steam/handlers/steam_unified_messages/` | the RPC transport that modern Steam services are built on (552, plus 152 for the callbacks) |
 | Authentication | `src/steam/authentication/` | `SteamAuthentication` (1,299), `AuthSession` (469), credential (90) and QR (124) sessions, authenticator traits |
@@ -180,7 +180,7 @@ The async model is the largest deliberate redesign:
 | File | What it holds |
 |---|---|
 | `README.md` | status, usage, build, platform support, samples, crate table |
-| `crates/DEVELOPER_GUIDE.md` | the ~10.8k-line per-file guide (1,105 KB): §3 architecture, §5 module reference, §10 known deviations, §12 bug history |
+| `crates/DEVELOPER_GUIDE.md` | the ~10.8k-line per-file guide (1,106 KB): §3 architecture, §5 module reference, §10 known deviations, §12 bug history |
 | `crates/FILE_INDEX.md` | 276 entries: module path → guide line number + LOC |
 | `crates/DEPENDENCIES.md` | dependency inventory, upgrade chain, release checklist |
 | `crates/steamkit/README.md` | the library crate's own README |
@@ -194,9 +194,9 @@ Typical path: read §3 of the guide for the shape, find the module in `FILE_INDE
 
 Pins and the refresh procedure live in **`DEPENDENCIES.md`**; that file is the single maintenance reference. In brief:
 
-- Pins: SteamKit2 `94812dc3` + fixes through `3fd5b411`, protobufs `bdb3957d`, `CURRENT_PROTOCOL` 65581, bundled protoc 3.3.0.
+- Pins: SteamKit2 `94812dc3` + fixes through `74c9e843`, protobufs `bdb3957d`, `CURRENT_PROTOCOL` 65581, bundled protoc 3.3.0.
 - 36 direct dependencies; only `dashmap` 7 (release candidate) is held back. All others are at their latest stable versions.
-- The 1.1.1 refresh updates tokio to 1.54.2, tracing 0.1.45, tracing-subscriber 0.3.24, rand 0.10.5, serde 1.0.230, serde_json 1.0.157 and chrono 0.4.46; `prost` 0.14.6, `windows` 0.101.0 and `zstd` 0.14.5 (zstd 1.6.0, CVE-2026-124851 fix) came in 1.1.0; a later refresh (2026-12-23) updated tokio 1.55.0, thiserror 2.0.24 and zstd 0.14.6.
+- The 1.1.1 refresh updates tokio to 1.54.2, tracing 0.1.45, tracing-subscriber 0.3.24, rand 0.10.5, serde 1.0.230, serde_json 1.0.157 and chrono 0.4.46; `prost` 0.14.6, `windows` 0.101.0 and `zstd` 0.14.5 (zstd 1.6.0, CVE-2026-124851 fix) came in 1.1.0; a later refresh (2026-12-23) updated tokio 1.55.0, thiserror 2.0.24 and zstd 0.14.6; the 2026-12-29 refresh updated tokio 1.55.1, async-trait 0.1.95, flate2 1.2.0 (with the new transitive sirocco 0.4.3 and adler32furious 0.1.2), reqwest 0.13.6 and thiserror 2.0.27.
 - A version bump touches the workspace `Cargo.toml`, the protos pin in `crates/steamkit/Cargo.toml`, `Cargo.lock`, the root `README.md` and the two crate READMEs, then tags and releases.
 - Gates: `cargo check --workspace --all-targets`, then `cargo test --workspace --no-fail-fast` (the full suite; the current release count is in §1), then the live checks — QR logon, TCP and WebSocket, a soak, the proxy tunnel and the CDN sample.
 - After any SteamKit2 or protobuf re-pin: regenerate, re-audit the changed handlers, update `CURRENT_PROTOCOL` if it moved, and refresh `SUMMARY.md`, `DEVELOPER_GUIDE.md` and `FILE_INDEX.md`.

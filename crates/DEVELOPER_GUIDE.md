@@ -6,10 +6,10 @@
 >
 > | | |
 > |---|---|
-> | C# source | `SteamKit2` 4.0.0-Beta.1, commit `94812dc3` (2026-11-02), plus the post-Beta.1 fixes through `3fd5b411` (`4.0.0-Beta.3` + 1); **still pre-`ProtoClient`** — it uses `CMClient` + `AsyncJobManager` + `CallbackMgr`, *not* `ProtoClient`/`ProtoHandler` |
+> | C# source | `SteamKit2` 4.0.0-Beta.1, commit `94812dc3` (2026-11-02), plus the post-Beta.1 fixes through `74c9e843` (`4.0.0-Beta.3` + 2); **still pre-`ProtoClient`** — it uses `CMClient` + `AsyncJobManager` + `CallbackMgr`, *not* `ProtoClient`/`ProtoHandler` |
 > | Valve protobuf source | commit `bdb3957d`, vendored at `vendor/Protobufs/` |
-> | Crates | 6 · **264** source files · **112,203** lines (all crates' `src/`, including unit tests and generated enums) |
-> | Tests | **1044 passed, 0 failed**; 4 ignored entries |
+> | Crates | 6 · **264** source files · **112,398** lines (all crates' `src/`, including unit tests and generated enums) |
+> | Tests | **1046 passed, 0 failed**; 4 ignored entries |
 > | Unsafe | forbidden in the library (`#![forbid(unsafe_code)]`); only `steamkit-nethook` uses it |
 > | Status | over **TCP** the port completes the whole CM flow and the server answers the logon; **a credentialed login (QR flow) succeeded on 2026-10-22**, and a logged-on session passed 9 of 9 live checks on 2026-10-23 |
 
@@ -110,7 +110,7 @@
     - [crates/steamkit-samples/src/lib.rs — 6 lines](#cratessteamkit-samplessrclibrs--6-lines)
     - [crates/steamkit/src/lib.rs — 33 lines](#cratessteamkitsrclibrs--33-lines)
     - [crates/steamkit/src/error.rs — 105 lines](#cratessteamkitsrcerrorrs--105-lines)
-    - [crates/steamkit/src/steam/cm_client.rs — 5728 lines](#cratessteamkitsrcsteamcm_clientrs--5728-lines)
+    - [crates/steamkit/src/steam/cm_client.rs — 5923 lines](#cratessteamkitsrcsteamcm_clientrs--5923-lines)
   - [5.5 crates/steamkit/src/networking/steam3/ — the Steam3 transports](#55-cratessteamkitsrcnetworkingsteam3--the-steam3-transports)
   - [5.6 crates/steamkit/src/steam/steam_client/ — the client, the jobs, the callbacks](#56-cratessteamkitsrcsteamsteam_client--the-client-the-jobs-the-callbacks)
     - [crates/steamkit/src/networking/steam3/ — the Steam3 transport layer](#cratessteamkitsrcnetworkingsteam3--the-steam3-transport-layer)
@@ -3697,7 +3697,7 @@ A few concrete differences from the C# are worth flagging. **`Connection` is not
 
 One small documentation artefact: the doc comment on `SteamResult` is a verbatim copy of the one on the enum ("Every fallible public API in this crate returns `Result<T, SteamError>`"), so the alias's rustdoc describes the enum rather than the alias. The same comment is therefore rendered twice in the generated docs.
 
-#### `crates/steamkit/src/steam/cm_client.rs` — 5728 lines
+#### `crates/steamkit/src/steam/cm_client.rs` — 5923 lines
 
 > **Note.** The automatic CM failover and the connection-factory seam described in this
 > section were removed for parity; see the porting notes §20. The client now behaves like C#:
@@ -3960,6 +3960,7 @@ The C# uses `ScheduledFunction`, whose `Start()` calls `timer.Change( TimeSpan.Z
 * **The C# subscribes and unsubscribes the three connection events** (`+=` in `Connect`, `-=` in `Disconnected`). The Rust port subscribes one ordered event stream per connection and drops it when the dispatch loop ends; there is nothing to unsubscribe.
 * **The C# swallows send failures; the port reports them.** `CMClient::send` returns `Err(SteamError::Connection(..))` when there is no outbound queue, or when the queue has been closed.
 * **The C#'s `Disconnect` waits for the pending connection-setup task.** The Rust `disconnect_with` (`disconnect_for_generation`) cancels the token and tears down, but it does not wait for a `connect` that is still awaiting the server list.
+* **Teardown ownership follows the sender, not a global release (upstream `74c9e843`).** The C# `Disconnect()` now calls `Disconnected(currentConnection, new DisconnectedEventArgs(userInitiated))` explicitly after `currentConnection.Disconnect(userInitiated)`, and the `Disconnected` handler releases the slot only when `Interlocked.CompareExchange(ref connection, null, sender)` still sees the sender, so a late teardown from an old server-closed connection cannot release a connection installed by a reconnect. The Rust port already had this shape: `disconnect_for_generation` claims the generation's teardown under `connection.write()` via `claim_teardown_locked`, always runs `teardown` (state reset and `on_client_disconnected`) explicitly instead of relying on the transport to raise an event, and then calls `connection.disconnect(user_initiated).await`; `end_session` — the `Disconnected` handler — returns when the generation is stale and claims the announcement at most once, so only the session that owns the generation can release its connection. No code change was needed; the parity tests `disconnect_during_server_close_releases_the_connection` and `reconnect_during_server_close_keeps_the_new_connection` mirror the two new C# `SteamClientWebSocketFacts` tests.
 * **The multi-message unpacker is bounds-checked, depth-limited, budgeted, zero-copy and its recursion is boxed.** The C# trusts the length prefixes it reads out of the payload and nests without limit; the port stops at `MAX_MULTI_DEPTH = 8` (dropping only the nested batch), breaks on a non-positive or out-of-range length, parses `CMsgMulti` and sub-message headers from borrowed slices (`parse_multi_body`, `parse_borrowed_packet`) instead of cloning every level, validates protobuf header slices through the real `CMsgProtoBufHeader::decode` (preserving source/target job ids on both proto and legacy headers), and routes an implausible `size_unzipped` through the generation-scoped `dispatch_client_msg_with_budget(None, ...)` so it disconnects only its own generation. One outer frame has a single 16 MiB gzip-output budget (`multi_budget`), charged before each inflate so failing siblings cannot retry past it; exhaustion drops the remaining batch without teardown, and an uncompressed body is separately refused above 16 MiB.
 * **Stale generations are inert everywhere.** `disconnect_for_generation(Some(generation), ...)` is a no-op once a newer `connect` has incremented `generation`. A malformed frame (the dispatch loop calls `dispatch_client_msg(None, 0, generation)`), `ClientServerUnavailable` (whose handler returns `false`, so the packet is never forwarded), an implausible `Multi` size, an unparseable sub-message, a dispatcher `false` (a handler error or a pending `take_disconnect_request()`) and the deferred logoff disconnect are all generation-scoped, so a superseded dispatch loop can never tear down the new session, mark its record bad or post an extra `DisconnectedCallback`. The flags and dispatch loop check the generation at entry and again after the base handling and the dispatcher; `handle_connected` ignores a stale `Connected` (all under `connection.write()`); `record_logoff` ignores stale/duplicate logoffs; `handle_logged_off` re-checks the generation under the lock; `teardown` on a superseded generation only posts `on_client_disconnected`. The dead `release_connection`/`same_connection` helpers of the old slot-clearing design are gone. `teardown` is serialised by `connection.write()` around its generation re-check, bad mark and state reset (guard released before the awaited `on_client_disconnected`).
 * **`connect_reserved` refuses a generation that is no longer live, and announces every failure exactly once.** The readiness check, token install and **all** resets (`is_connected`, `expect_disconnection`, `connected_handled`, `logon_pending`, `reset_logoff_state(generation)`) happen in one `connection.write()` block only if `generation == self.generation && announced_generation < generation`; otherwise **nothing is touched**, `announce_failed_connect(generation)` runs and `Err(SteamError::Cancelled)` is returned. `reset_logoff_state` itself ignores an older generation (`if state.generation > generation { return; }`). `current_record` is written under the lock only while the same two conditions hold. `open_session` rejects under `connection.write()` when `generation != self.generation` **or** `announced_generation >= generation` (installing nothing). After `connect_target.connect(...).await` succeeds, both conditions are re-checked under `connection.write()`; on a stale/claimed generation `connect_reserved` removes its own exact connection from the slot (`Arc::ptr_eq`, clearing `outbound` when still ours), drops the lock, calls `cancellation.cancel()` and `connect_target.disconnect(false).await`, then `announce_failed_connect(generation)` and returns `Err(SteamError::Cancelled)` — never `Ok(())`, and no live transport is left open. Every `Err` return after the generation is created (readiness block, server-list fetch error, no candidate, `current_record` not stored, DNS resolve error, `open_session` error, transport connect error, stale successful connect) **drops the `ConnectReservation` immediately before** the announcement/cleanup and calls `announce_failed_connect(generation)`, which takes `connection.write()` around `claim_teardown_locked(generation)` and only awaits `on_client_disconnected(false)` when it got the guard — so a failed `connect` is announced **exactly once**, by this call or whoever claimed the generation first, and a task woken by that callback can call `connect` immediately without a transient "already in progress" error (the success path drops the reservation at return). `SteamClient::connect`'s spawned task therefore only logs `Failed to connect: {error}`; `CMClient` owns all announcements. A concurrent `connect` is rejected by the `ConnectReservation`: `CMClient::connect` and `SteamClient::connect` both return `Err(SteamError::InvalidArgument("a connection is already in progress"))`.
@@ -6597,7 +6598,7 @@ pub enum WebAPIRequestException {
 
 `load_with_interface` is the part that does not depend on the configuration, which is what lets the discovery module reuse it with a client of its own:
 
-1. The arguments are `cellid` (the cell id), `maxcount` when `max_num_servers` is given, and `cmtype=netfilter` when `protocol_types` does not include `WEB_SOCKET` (upstream `3fd5b411`).
+1. The arguments are `cellid` (the cell id), `maxcount` when `max_num_servers` is given, and `cmtype=netfilter` when `protocol_types` does not include `WEB_SOCKET` (upstream `74c9e843`).
 2. The cancellation token is checked before the call.
 3. `directory.call_with_method(reqwest::Method::GET, "GetCMListForConnect", 1, &args)` performs the request.
 4. The cancellation token is checked again.
@@ -8647,7 +8648,7 @@ test result: ok. 332 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out
 ```
 
 **332 passed, 0 failed, 5 ignored** when this section was written. The current
-suite is **1044 passed, 0 failed, 4 ignored across 78 binaries** (measured
+suite is **1046 passed, 0 failed, 4 ignored across 78 binaries** (measured
 2026-11-04); the breakdown below explains the composition, not the current total.
 At the time, the arithmetic reconciled exactly:
 
@@ -9655,7 +9656,7 @@ $env:CARGO_BUILD_JOBS = 2
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **1044 passed, 0 failed, 4 ignored**. `--no-fail-fast` matters: it lets
+Expect **1046 passed, 0 failed, 4 ignored**. `--no-fail-fast` matters: it lets
 every test binary report, so one failure does not hide the rest. §11.1 of this guide
 governs the build (one shared `target/`, `CARGO_BUILD_JOBS=2`, never two cargo
 runs at once).
@@ -10506,7 +10507,7 @@ $env:CARGO_BUILD_JOBS = 2
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **1044 passed, 0 failed, 4 ignored**.
+Expect **1046 passed, 0 failed, 4 ignored**.
 
 **Always use `--no-fail-fast`.** Without it, cargo stops at the first failing test binary
 and hides every failure after it. That is not a hypothetical: an earlier run of this project
@@ -10698,7 +10699,7 @@ git show 94812dc3:SteamKit2/SteamKit2/Types/SteamID.cs
 | `Resources/ProtobufDumper` | ported; **exercised** — `--protos` round-trips the 72 vendored `steam/` protos (72 in, 72 out, stable) |
 | `Resources/NetHookAnalyzer2` | ported to a CLI; **exercised** — it decodes a real capture produced by the port itself |
 | `Resources/NetHook2` | ported to a `cdylib`; the log format is proven consistent with the analyzer, but the DLL has **never been injected into a real `Steam.exe`** — see [§15.2](#152-what-still-needs-a-person) |
-| `SteamKit2/Tests` | 33 of 34 files ported; `Helpers/*` folded into `tests/common/mod.rs`; plus seven Rust-only files (§7.2.8). **1044 pass, 0 fail, 4 ignored** |
+| `SteamKit2/Tests` | 33 of 34 files ported; `Helpers/*` folded into `tests/common/mod.rs`; plus seven Rust-only files (§7.2.8). **1046 pass, 0 fail, 4 ignored** |
 | Live-network tests | 4 `#[ignore]`d (documented inline) |
 | The CM protocol over TCP | **exercised** — the server answers the logon with a `ClientLogOnResponse`; see [§15](#15-what-has-been-verified-against-live-steam) |
 | The CM protocol over the websocket | **not working** — the server does not answer the hello |
