@@ -55,6 +55,30 @@ const PICS_PRODUCT_ENTRY_OVERHEAD: usize = 64;
 const MAX_LICENSE_LIST_ENTRIES: usize = 4096;
 const MAX_FREE_LICENSE_ENTRIES: usize = 1024;
 
+/// The most beta-password entries a callback copies from one response. Steam
+/// returns a few branches per app, so this is far beyond any real response
+/// and bounds the callback even when every field is at its cap.
+const MAX_BETA_PASSWORD_ENTRIES: usize = 1024;
+
+/// The longest beta branch name kept, in UTF-8 bytes.
+const MAX_BETA_NAME_LEN: usize = 256;
+
+/// The most decoded key material kept per beta branch, in bytes; the hex
+/// text is capped at twice this before decoding.
+const MAX_BETA_PASSWORD_LEN: usize = 4096;
+
+/// The heap charge for one child slot of a decoded `KeyValue` node: the
+/// inline node plus allocator size-class slack once the child `Vec` has been
+/// trimmed by [`shrink_key_value_tree`]. Charging a single node slot per
+/// child, as the original estimate did, under-counted real retained memory
+/// roughly 2-4x because of `Vec` growth slack and allocator rounding.
+const KEY_VALUE_NODE_CHARGE: usize = 2 * std::mem::size_of::<KeyValue>();
+
+/// The least a non-empty decoded string is charged: twice its length covers
+/// `String` growth slack (the text reader pushes tokens one byte at a time)
+/// and the minimum allocation size class.
+const KEY_VALUE_STRING_MIN_BYTES: usize = 24;
+
 /// The most game connect tokens a callback carries, and the largest token it
 /// keeps: the same bounds the auth ticket handler applies to its own cache.
 const MAX_GAME_CONNECT_TOKENS: usize = 64;
@@ -73,28 +97,79 @@ const MAX_HTTP_HOST_LEN: usize = 256;
 /// The longest country code kept on a license.
 const MAX_COUNTRY_CODE_LEN: usize = 32;
 
-/// The most raw bytes of a peer-supplied legacy KeyValue blob (purchase
-/// receipt, private-beta depot section or guest-pass payload) handed to a
-/// decoder. Binary KeyValue entries are only a few wire bytes but become
-/// ~72-byte nodes plus heap strings, so bounding the input bounds the
-/// decoder's transient amplification.
-const MAX_CALLBACK_KEY_VALUE_WIRE_BYTES: usize = 1024 * 1024;
-
 /// The most estimated decoded bytes a legacy KeyValue callback retains;
 /// larger trees are dropped to an empty tree and logged.
 const MAX_CALLBACK_KEY_VALUE_DECODED_BYTES: usize = 4 * 1024 * 1024;
 
 /// Conservative decoded estimate charged per wire byte of a PICS product
-/// buffer before decoding. Binary KeyValue can encode a node in two wire
-/// bytes (type byte plus empty NUL-terminated name) while each node costs
-/// `size_of::<KeyValue>()` plus strings (~36x its input), so bounding the
-/// input by the remaining budget divided by this guard keeps one buffer from
-/// decoding far past the budget before the entry is measured.
-const PICS_KEY_VALUE_WIRE_GUARD: usize = 40;
+/// buffer before decoding. The smallest binary entry is three wire bytes (a
+/// type byte, an empty NUL-terminated name and an empty value or End) and is
+/// charged one [`KEY_VALUE_NODE_CHARGE`] slot; the smallest text entry is
+/// four wire bytes (`k v\n`) charged one node slot plus two minimum string
+/// charges (192 bytes on 64-bit). Both amplify 48x. The text reader adds up
+/// to 8x more transiently (the input copy, a decoded UTF-8 string up to 3x,
+/// and the `Vec<char>` at 4 bytes per character), so bounding the input by
+/// the remaining budget divided by 48 + 8 keeps decode-time and retained
+/// estimates within budget. The legacy KeyValue callback decoders use the
+/// same guard to derive their pre-decode wire limit.
+const PICS_KEY_VALUE_WIRE_GUARD: usize = 56;
+
+/// The most raw bytes of a peer-supplied legacy KeyValue blob (purchase
+/// receipt, private-beta depot section or guest-pass payload) handed to a
+/// decoder. Binary KeyValue entries are only a few wire bytes but become
+/// ~72-byte nodes plus heap strings, and text entries amplify similarly, so a
+/// blob longer than the decoded budget divided by [`PICS_KEY_VALUE_WIRE_GUARD`]
+/// could transiently allocate far past the budget before the post-decode
+/// check runs. Longer blobs are skipped without decoding. Deriving the limit
+/// from the budget and the guard keeps it consistent if either changes.
+const MAX_CALLBACK_KEY_VALUE_WIRE_BYTES: usize =
+    MAX_CALLBACK_KEY_VALUE_DECODED_BYTES / PICS_KEY_VALUE_WIRE_GUARD;
 
 /// Copies at most `max` bytes of a peer-supplied field.
 fn copy_bounded(bytes: &[u8], max: usize) -> Vec<u8> {
     bytes.get(..max).unwrap_or(bytes).to_vec()
+}
+
+/// Truncates a peer-supplied string to at most `max_bytes` bytes on a UTF-8
+/// character boundary.
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    &value[..end]
+}
+
+/// Bounds peer-supplied hex text to the encoded size of
+/// [`MAX_BETA_PASSWORD_LEN`]. An over-long value is cut on a character
+/// boundary and then to an even number of characters, so a valid long hex
+/// password still decodes (truncated) instead of failing the whole response.
+fn bounded_beta_password_hex(hex: Option<&str>) -> Option<&str> {
+    let hex = hex?;
+    let max_bytes = MAX_BETA_PASSWORD_LEN.saturating_mul(2);
+    if hex.len() <= max_bytes {
+        return Some(hex);
+    }
+
+    let mut end = max_bytes;
+    while !hex.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    let mut bounded = &hex[..end];
+    while bounded.len() % 2 != 0 {
+        let Some(last) = bounded.chars().next_back() else {
+            break;
+        };
+        bounded = &bounded[..bounded.len() - last.len_utf8()];
+    }
+
+    Some(bounded)
 }
 
 /// Converts an optional `eresult` into an [`EResult`].
@@ -1416,21 +1491,45 @@ impl PICSProductInfo {
     }
 }
 
+/// Trims a decoded `KeyValue` tree to its exact size: `Vec` growth can leave
+/// child lists up to twice their length and the text reader leaves token
+/// `String`s with similar spare capacity. Reallocating both before measuring
+/// keeps the retained tree at or below [`key_value_retained_bytes`].
+fn shrink_key_value_tree(node: &mut KeyValue) {
+    let name = node.name().map(str::to_owned);
+    let value = node.value().map(str::to_owned);
+    node.set_name(name);
+    node.set_value(value);
+
+    let children = node.children_mut();
+    for child in children.iter_mut() {
+        shrink_key_value_tree(child);
+    }
+    children.shrink_to_fit();
+}
+
+/// The heap bytes one decoded `KeyValue` string is charged: double its
+/// length to cover allocation slack, and at least
+/// [`KEY_VALUE_STRING_MIN_BYTES`] for the smallest non-empty strings.
+fn key_value_string_retained_bytes(value: Option<&str>) -> usize {
+    match value {
+        Some(text) if !text.is_empty() => {
+            text.len().saturating_mul(2).max(KEY_VALUE_STRING_MIN_BYTES)
+        }
+        _ => 0,
+    }
+}
+
 /// Estimates the heap bytes the decoded children of `node` retain: each child
-/// slot in a parent's `Vec` (including the inline node header) plus every
-/// node's name and value strings. The root node lives inline in the product
-/// info and is covered by `size_of::<PICSProductInfo>()`. The key-value
-/// readers bound nesting depth, so this recursion is bounded too.
+/// slot in a parent's `Vec` at [`KEY_VALUE_NODE_CHARGE`] (including the
+/// inline node header and allocator slack) plus every node's name and value
+/// strings. The root node lives inline in the product info and is covered by
+/// `size_of::<PICSProductInfo>()`. The key-value readers bound nesting depth,
+/// so this recursion is bounded too.
 fn key_value_retained_bytes(node: &KeyValue) -> usize {
-    let mut total = node
-        .name()
-        .map_or(0, str::len)
-        .saturating_add(node.value().map_or(0, str::len))
-        .saturating_add(
-            node.children()
-                .len()
-                .saturating_mul(std::mem::size_of::<KeyValue>()),
-        );
+    let mut total = key_value_string_retained_bytes(node.name())
+        .saturating_add(key_value_string_retained_bytes(node.value()))
+        .saturating_add(node.children().len().saturating_mul(KEY_VALUE_NODE_CHARGE));
 
     for child in node.children() {
         total = total.saturating_add(key_value_retained_bytes(child));
@@ -1463,9 +1562,10 @@ fn pics_key_value_wire_fits(wire_len: usize, remaining: usize) -> bool {
 fn decode_callback_binary_key_values(buffer: &[u8], field: &str) -> KeyValue {
     if buffer.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES {
         tracing::debug!(
-            "Dropping oversized {} key values ({} bytes)",
+            "Dropping oversized {} key values ({} bytes, wire limit {})",
             field,
-            buffer.len()
+            buffer.len(),
+            MAX_CALLBACK_KEY_VALUE_WIRE_BYTES
         );
         return KeyValue::new();
     }
@@ -1476,6 +1576,7 @@ fn decode_callback_binary_key_values(buffer: &[u8], field: &str) -> KeyValue {
         tracing::debug!("Failed to parse {} binary key values", field);
         return KeyValue::new();
     }
+    shrink_key_value_tree(&mut key_value);
 
     if key_value_retained_bytes(&key_value) > MAX_CALLBACK_KEY_VALUE_DECODED_BYTES {
         tracing::debug!("Dropping {} key values over the decoded byte budget", field);
@@ -1490,9 +1591,10 @@ fn decode_callback_binary_key_values(buffer: &[u8], field: &str) -> KeyValue {
 fn decode_callback_text_key_values(text: &[u8], field: &str) -> KeyValue {
     if text.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES {
         tracing::debug!(
-            "Dropping oversized {} key values ({} bytes)",
+            "Dropping oversized {} key values ({} bytes, wire limit {})",
             field,
-            text.len()
+            text.len(),
+            MAX_CALLBACK_KEY_VALUE_WIRE_BYTES
         );
         return KeyValue::new();
     }
@@ -1503,6 +1605,7 @@ fn decode_callback_text_key_values(text: &[u8], field: &str) -> KeyValue {
         tracing::debug!("Failed to parse {} key values: {error}", field);
         return KeyValue::new();
     }
+    shrink_key_value_tree(&mut key_value);
 
     if key_value_retained_bytes(&key_value) > MAX_CALLBACK_KEY_VALUE_DECODED_BYTES {
         tracing::debug!("Dropping {} key values over the decoded byte budget", field);
@@ -1534,6 +1637,8 @@ fn decode_text_key_values(buffer: Option<&[u8]>) -> KeyValue {
     if let Err(error) = key_value.read_as_text(&mut cursor) {
         tracing::debug!("Failed to parse PICS text key values: {error}");
         key_value = KeyValue::new();
+    } else {
+        shrink_key_value_tree(&mut key_value);
     }
 
     key_value
@@ -1564,6 +1669,8 @@ fn decode_binary_key_values(buffer: Option<&[u8]>) -> KeyValue {
     if !key_value.try_read_as_binary(&mut cursor) {
         tracing::debug!("Failed to parse PICS binary key values");
         key_value = KeyValue::new();
+    } else {
+        shrink_key_value_tree(&mut key_value);
     }
 
     key_value
@@ -1575,13 +1682,28 @@ const MAX_GUEST_PASS_RESERVATION: usize = 1024;
 
 /// Reads the guest-pass entries. The counts are peer-supplied, so they are
 /// added with saturation, only a small reservation is made, and at most
-/// `MAX_GUEST_PASS_RESERVATION` entries are parsed. The payload bytes handed
-/// to the decoder and the decoded estimate are bounded too.
+/// `MAX_GUEST_PASS_RESERVATION` entries are parsed. A payload longer than the
+/// pre-decode wire limit is skipped without decoding and logged at debug; the
+/// payload bytes handed to the decoder and the decoded estimate are bounded
+/// too.
 fn parse_guest_passes(
     payload: &mut MsgBase,
     count_guest_passes_to_give: i32,
     count_guest_passes_to_redeem: i32,
 ) -> Vec<KeyValue> {
+    let wire_len = payload
+        .payload
+        .len()
+        .saturating_sub(payload.position as usize);
+    if wire_len > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES {
+        tracing::debug!(
+            "Dropping oversized guest passes payload ({} bytes, wire limit {})",
+            wire_len,
+            MAX_CALLBACK_KEY_VALUE_WIRE_BYTES
+        );
+        return Vec::new();
+    }
+
     let total = count_guest_passes_to_give
         .saturating_add(count_guest_passes_to_redeem)
         .max(0) as usize;
@@ -1596,6 +1718,7 @@ fn parse_guest_passes(
         if !key_value.try_read_as_binary(&mut reader) {
             break;
         }
+        shrink_key_value_tree(&mut key_value);
 
         decoded_bytes = decoded_bytes
             .saturating_add(std::mem::size_of::<KeyValue>())
@@ -1877,19 +2000,15 @@ impl CheckAppBetaPasswordCallback {
         let body = response.body();
 
         let mut beta_passwords = BTreeMap::new();
-        for password in body
-            .betapasswords
-            .iter()
-            .take(MAX_PICS_ENTRIES_PER_RESPONSE)
-        {
+        for password in body.betapasswords.iter().take(MAX_BETA_PASSWORD_ENTRIES) {
             let Some(name) = password.betaname.as_deref() else {
                 continue;
             };
 
-            if let Some(decoded) =
-                crate::util::utils::decode_hex_string(password.betapassword.as_deref())?
-            {
-                beta_passwords.insert(name.to_string(), decoded);
+            if let Some(decoded) = crate::util::utils::decode_hex_string(
+                bounded_beta_password_hex(password.betapassword.as_deref()),
+            )? {
+                beta_passwords.insert(truncate_utf8(name, MAX_BETA_NAME_LEN).to_string(), decoded);
             }
         }
 
@@ -2720,10 +2839,13 @@ mod tests {
     }
 
     #[test]
-    fn purchase_response_drops_a_receipt_over_the_decoded_budget() {
+    fn purchase_response_drops_a_receipt_between_the_wire_gate_and_one_mib() {
+        // Enough tiny entries to overrun the decoded budget if decoded; the
+        // pre-decode wire gate drops the receipt before it reaches the reader.
         let children = MAX_CALLBACK_KEY_VALUE_DECODED_BYTES / std::mem::size_of::<KeyValue>() + 100;
         let receipt = binary_empty_entries(children);
-        assert!(receipt.len() <= MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(receipt.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(receipt.len() <= 1024 * 1024);
         let packet = purchase_response_packet(receipt);
 
         let callback =
@@ -2806,9 +2928,12 @@ mod tests {
     }
 
     #[test]
-    fn private_beta_drops_a_depot_section_over_the_decoded_budget() {
+    fn private_beta_drops_a_depot_section_between_the_wire_gate_and_one_mib() {
+        // ~560 KiB of tiny valid entries: under 1 MiB but over the pre-decode
+        // wire gate, so the section must not reach the text decoder.
         let mut section = text_tiny_entries(70_000);
-        assert!(section.len() <= MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(section.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(section.len() <= 1024 * 1024);
         section.push(0);
         let packet = private_beta_packet(section);
 
@@ -2832,7 +2957,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_pass_list_oversized_payload_is_bounded() {
+    fn guest_pass_list_drops_a_payload_between_the_wire_gate_and_one_mib() {
         let mut one_pass = vec![0u8];
         one_pass.extend_from_slice(b"p\0");
         one_pass.push(1); // KeyValueType::String
@@ -2841,30 +2966,44 @@ mod tests {
         one_pass.push(0);
         one_pass.push(8);
         one_pass.push(8);
-        let payload = one_pass.repeat(2000);
+        let payload = one_pass.repeat(200);
         assert!(payload.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(payload.len() <= 1024 * 1024);
         let mut payload = MsgBase::from_bytes(&payload);
 
         let passes = parse_guest_passes(&mut payload, 2000, 0);
 
-        assert!(!passes.is_empty());
-        assert!(
-            passes.len() < MAX_GUEST_PASS_RESERVATION,
-            "payload decoding must stop at the wire budget, got {}",
-            passes.len()
-        );
+        assert!(passes.is_empty());
+        assert_eq!(0, payload.position);
     }
 
     #[test]
-    fn guest_pass_list_drops_passes_over_the_decoded_budget() {
+    fn guest_pass_list_drops_a_pass_between_the_wire_gate_and_one_mib() {
         let children = MAX_CALLBACK_KEY_VALUE_DECODED_BYTES / std::mem::size_of::<KeyValue>() + 100;
         let pass = binary_empty_entries(children);
-        assert!(pass.len() <= MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(pass.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(pass.len() <= 1024 * 1024);
         let mut payload = MsgBase::from_bytes(&pass);
 
         let passes = parse_guest_passes(&mut payload, 1, 0);
 
         assert!(passes.is_empty());
+        assert_eq!(0, payload.position);
+    }
+
+    #[test]
+    fn guest_pass_list_parses_a_payload_at_the_wire_gate() {
+        let children = (MAX_CALLBACK_KEY_VALUE_WIRE_BYTES - 8) / 3;
+        let pass = binary_empty_entries(children);
+        assert!(pass.len() <= MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(pass.len() + 3 > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        let mut payload = MsgBase::from_bytes(&pass);
+
+        let passes = parse_guest_passes(&mut payload, 1, 0);
+
+        assert_eq!(1, passes.len());
+        assert_eq!(children, passes[0].children().len());
+        assert!(key_value_retained_bytes(&passes[0]) <= MAX_CALLBACK_KEY_VALUE_DECODED_BYTES);
     }
 
     #[test]
@@ -2887,5 +3026,264 @@ mod tests {
             Some("value"),
             callback.guest_passes()[0].get("key").as_string()
         );
+    }
+
+    fn beta_password_packet(
+        betapasswords: Vec<
+            steamkit_protos::steam::c_msg_client_check_app_beta_password_response::BetaPassword,
+        >,
+    ) -> PacketClientMsgProtobuf {
+        proto_packet(
+            EMsg::ClientCheckAppBetaPasswordResponse,
+            CMsgClientCheckAppBetaPasswordResponse {
+                eresult: Some(1),
+                betapasswords,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn beta_password(
+        name: impl Into<String>,
+        password_hex: impl Into<String>,
+    ) -> steamkit_protos::steam::c_msg_client_check_app_beta_password_response::BetaPassword {
+        steamkit_protos::steam::c_msg_client_check_app_beta_password_response::BetaPassword {
+            betaname: Some(name.into()),
+            betapassword: Some(password_hex.into()),
+            betadescription: None,
+        }
+    }
+
+    #[test]
+    fn beta_password_callback_parses_a_normal_response() {
+        let packet = beta_password_packet(vec![beta_password("public-beta", "0102ff")]);
+
+        let callback =
+            CheckAppBetaPasswordCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(EResult::OK, callback.result());
+        assert_eq!(1, callback.beta_passwords().len());
+        assert_eq!(
+            Some(&vec![0x01, 0x02, 0xff]),
+            callback.beta_passwords().get("public-beta")
+        );
+    }
+
+    #[test]
+    fn beta_password_callback_truncates_oversized_fields() {
+        let long_password = "ab".repeat(10_000);
+        let packet = beta_password_packet(vec![beta_password("n".repeat(10_000), long_password)]);
+
+        let callback =
+            CheckAppBetaPasswordCallback::from_packet(&packet).expect("the response decodes");
+
+        let (name, password) = callback
+            .beta_passwords()
+            .iter()
+            .next()
+            .expect("the entry is retained");
+        assert_eq!(MAX_BETA_NAME_LEN, name.len());
+        assert_eq!(MAX_BETA_PASSWORD_LEN, password.len());
+        assert!(password.iter().all(|byte| *byte == 0xab));
+    }
+
+    #[test]
+    fn beta_password_callback_truncates_an_odd_overlong_hex_password() {
+        let long_password = "a".repeat(MAX_BETA_PASSWORD_LEN * 2 + 1);
+        let packet = beta_password_packet(vec![beta_password("beta", long_password)]);
+
+        let callback =
+            CheckAppBetaPasswordCallback::from_packet(&packet).expect("the response decodes");
+
+        let password = &callback.beta_passwords()["beta"];
+        assert_eq!(MAX_BETA_PASSWORD_LEN, password.len());
+        assert!(password.iter().all(|byte| *byte == 0xaa));
+    }
+
+    #[test]
+    fn beta_password_callback_truncates_a_multibyte_name_on_a_character_boundary() {
+        let long_name = "\u{e9}".repeat(MAX_BETA_NAME_LEN);
+        let packet = beta_password_packet(vec![beta_password(long_name, "00")]);
+
+        let callback =
+            CheckAppBetaPasswordCallback::from_packet(&packet).expect("the response decodes");
+
+        let name = callback
+            .beta_passwords()
+            .keys()
+            .next()
+            .expect("the entry is retained");
+        assert_eq!(MAX_BETA_NAME_LEN, name.len());
+        assert!(name.chars().all(|ch| ch == '\u{e9}'));
+    }
+
+    #[test]
+    fn beta_password_callback_caps_the_entry_count() {
+        let entries = (0..MAX_BETA_PASSWORD_ENTRIES + 10)
+            .map(|index| beta_password(format!("beta-{index}"), "00"))
+            .collect();
+        let packet = beta_password_packet(entries);
+
+        let callback =
+            CheckAppBetaPasswordCallback::from_packet(&packet).expect("the response decodes");
+
+        assert_eq!(MAX_BETA_PASSWORD_ENTRIES, callback.beta_passwords().len());
+    }
+
+    #[test]
+    fn key_value_byte_accounting_charges_vec_and_string_slack() {
+        let mut tree = KeyValue::new();
+        for _ in 0..100 {
+            tree.children_mut()
+                .push(KeyValue::with_name_and_value("k", "v"));
+        }
+
+        let per_child = KEY_VALUE_NODE_CHARGE + 2 * KEY_VALUE_STRING_MIN_BYTES;
+        assert_eq!(100 * per_child, key_value_retained_bytes(&tree));
+        assert!(key_value_retained_bytes(&tree) > 100 * std::mem::size_of::<KeyValue>());
+    }
+
+    #[test]
+    fn decoded_key_values_are_trimmed_and_charged_at_the_node_slot_rate() {
+        let key_values = decode_text_key_values(Some(&text_tiny_entries(100)));
+        assert_eq!(100, key_values.children().len());
+
+        let root_name = key_value_string_retained_bytes(Some("root"));
+        let per_child = KEY_VALUE_NODE_CHARGE
+            + key_value_string_retained_bytes(Some("k"))
+            + key_value_string_retained_bytes(Some("v"));
+        assert_eq!(
+            root_name + 100 * per_child,
+            key_value_retained_bytes(&key_values)
+        );
+
+        let mut package_buffer = vec![1, 0, 0, 0];
+        package_buffer.extend_from_slice(&binary_empty_entries(100));
+        let binary = decode_binary_key_values(Some(&package_buffer));
+        assert_eq!(100, binary.children().len());
+        assert_eq!(
+            key_value_string_retained_bytes(Some("root")) + 100 * KEY_VALUE_NODE_CHARGE,
+            key_value_retained_bytes(&binary)
+        );
+    }
+
+    #[test]
+    fn minimal_text_entries_charge_within_the_wire_guard_amplification() {
+        let mut text = String::from("root{\n");
+        for _ in 0..100 {
+            text.push_str("k v\n");
+        }
+        text.push('}');
+        let wire_len = text.len();
+
+        let key_values = decode_text_key_values(Some(text.as_bytes()));
+        let charge = key_value_retained_bytes(&key_values);
+
+        assert_eq!(100, key_values.children().len());
+        assert_eq!(
+            key_value_string_retained_bytes(Some("root"))
+                + 100 * (KEY_VALUE_NODE_CHARGE + 2 * KEY_VALUE_STRING_MIN_BYTES),
+            charge
+        );
+        assert!(charge <= wire_len * PICS_KEY_VALUE_WIRE_GUARD);
+    }
+
+    #[test]
+    fn pics_key_value_wire_guard_matches_the_worst_case_amplification() {
+        let remaining = PICS_KEY_VALUE_WIRE_GUARD * 1024;
+        let at_limit = remaining / PICS_KEY_VALUE_WIRE_GUARD;
+
+        assert!(pics_key_value_wire_fits(at_limit, remaining));
+        assert!(!pics_key_value_wire_fits(at_limit + 1, remaining));
+        assert!(pics_key_value_wire_fits(0, 0));
+    }
+
+    #[test]
+    fn legacy_callback_key_value_wire_gate_derives_from_the_decoded_budget() {
+        assert_eq!(
+            MAX_CALLBACK_KEY_VALUE_DECODED_BYTES / PICS_KEY_VALUE_WIRE_GUARD,
+            MAX_CALLBACK_KEY_VALUE_WIRE_BYTES
+        );
+        assert!(MAX_CALLBACK_KEY_VALUE_WIRE_BYTES < 1024 * 1024);
+    }
+
+    #[test]
+    fn decode_callback_binary_key_values_parses_a_blob_at_the_wire_gate() {
+        let children = (MAX_CALLBACK_KEY_VALUE_WIRE_BYTES - 8) / 3;
+        let receipt = binary_empty_entries(children);
+        assert!(receipt.len() <= MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(receipt.len() + 3 > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+
+        let key_values = decode_callback_binary_key_values(&receipt, "test receipt");
+
+        assert_eq!(children, key_values.children().len());
+        assert!(key_value_retained_bytes(&key_values) <= MAX_CALLBACK_KEY_VALUE_DECODED_BYTES);
+    }
+
+    #[test]
+    fn decode_callback_binary_key_values_drops_a_blob_between_the_wire_gate_and_one_mib() {
+        let children = (1024 * 1024 - 8) / 3;
+        let receipt = binary_empty_entries(children);
+        assert!(receipt.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(receipt.len() <= 1024 * 1024);
+
+        let key_values = decode_callback_binary_key_values(&receipt, "test receipt");
+
+        assert!(key_values.name().is_none());
+        assert!(key_values.children().is_empty());
+    }
+
+    #[test]
+    fn decode_callback_text_key_values_parses_a_blob_at_the_wire_gate() {
+        let entries = (MAX_CALLBACK_KEY_VALUE_WIRE_BYTES - 7) / 4;
+        let mut text = String::from("root{\n");
+        for _ in 0..entries {
+            text.push_str("k v\n");
+        }
+        text.push('}');
+        assert!(text.len() <= MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(text.len() + 4 > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+
+        let key_values = decode_callback_text_key_values(text.as_bytes(), "test section");
+
+        assert_eq!(entries, key_values.children().len());
+        assert!(key_value_retained_bytes(&key_values) <= MAX_CALLBACK_KEY_VALUE_DECODED_BYTES);
+    }
+
+    #[test]
+    fn decode_callback_text_key_values_drops_a_200_kib_valid_blob_without_decoding() {
+        let mut text = String::from("root{\n");
+        for _ in 0..50_000 {
+            text.push_str("a b\n");
+        }
+        text.push('}');
+        assert!(text.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+        assert!(text.len() <= 1024 * 1024);
+
+        let key_values = decode_callback_text_key_values(text.as_bytes(), "test section");
+
+        assert!(key_values.name().is_none());
+        assert!(key_values.children().is_empty());
+    }
+
+    #[test]
+    fn decode_callback_text_key_values_drops_a_one_mib_worst_case_blob() {
+        // 4-byte `k v\n` entries amplify about 48x when decoded; 1 MiB of them
+        // would transiently retain tens of MiB before the post-decode check.
+        // The pre-decode gate must reject the blob whole.
+        let mut text = String::from("root{\n");
+        let entries = (1024 * 1024 - 8) / 4;
+        for _ in 0..entries {
+            text.push_str("k v\n");
+        }
+        text.push(' ');
+        text.push('}');
+        assert_eq!(1024 * 1024, text.len());
+        assert!(text.len() > MAX_CALLBACK_KEY_VALUE_WIRE_BYTES);
+
+        let key_values = decode_callback_text_key_values(text.as_bytes(), "test section");
+
+        assert!(key_values.name().is_none());
+        assert!(key_values.children().is_empty());
     }
 }

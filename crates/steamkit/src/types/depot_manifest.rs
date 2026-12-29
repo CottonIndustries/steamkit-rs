@@ -16,7 +16,9 @@ use prost::Message;
 use sha1::{Digest, Sha1};
 use steamkit_protos::steam::content_manifest_payload::file_mapping::ChunkData as ProtoChunkData;
 use steamkit_protos::steam::content_manifest_payload::FileMapping as ProtoFileMapping;
-use steamkit_protos::steam::{ContentManifestMetadata, ContentManifestPayload, ContentManifestSignature};
+use steamkit_protos::steam::{
+    ContentManifestMetadata, ContentManifestPayload, ContentManifestSignature,
+};
 
 use crate::error::SteamError;
 use crate::types::manifest::{
@@ -49,6 +51,16 @@ const MAX_MANIFEST_FILE_MAPPINGS: usize = 1_000_000;
 
 /// The maximum number of chunks accepted across all mappings of one manifest.
 const MAX_MANIFEST_CHUNKS: usize = 10_000_000;
+
+/// The largest file a manifest may declare, in bytes (64 GiB). Real depot files
+/// are far below this; the ceiling stops a hostile manifest from declaring a
+/// multi-gigabyte file that an embedder then allocates from `total_size`.
+const MAX_MANIFEST_FILE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
+
+/// The largest single chunk a manifest may declare, in bytes (1 GiB). Matches
+/// `MAX_DECOMPRESSED_CHUNK_SIZE` in `crate::steam::cdn::depot_chunk`, the
+/// per-chunk decompression ceiling; a unit test keeps the two in sync.
+const MAX_MANIFEST_CHUNK_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// The maximum estimated resident size of a decoded manifest: the serialized
 /// payload plus one decoded record per mapping and chunk. Keeps a hostile
@@ -450,9 +462,7 @@ impl DepotManifest {
             }
 
             // Sort the files alphabetically, like Steam does.
-            files.sort_by(|left, right| {
-                cmp_ordinal_ignore_case(&left.file_name, &right.file_name)
-            });
+            files.sort_by(|left, right| cmp_ordinal_ignore_case(&left.file_name, &right.file_name));
         }
 
         self.filenames_encrypted = false;
@@ -582,7 +592,11 @@ impl DepotManifest {
                 ));
             }
 
-            validate_chunk_layout(&file_data.file_name, file_data.total_size, &file_data.chunks)?;
+            validate_chunk_layout(
+                &file_data.file_name,
+                file_data.total_size,
+                &file_data.chunks,
+            )?;
 
             files.push(file_data);
         }
@@ -641,7 +655,11 @@ impl DepotManifest {
                 ));
             }
 
-            validate_chunk_layout(&file_data.file_name, file_data.total_size, &file_data.chunks)?;
+            validate_chunk_layout(
+                &file_data.file_name,
+                file_data.total_size,
+                &file_data.chunks,
+            )?;
 
             files.push(file_data);
         }
@@ -919,16 +937,32 @@ fn skip_protobuf_bytes(data: &[u8], position: &mut usize, count: usize) -> Resul
 
 /// Rejects a file whose chunks don't exactly cover it: every chunk must lie
 /// inside the file, chunks must be in ascending non-overlapping order and
-/// their lengths must add up to the file size.
+/// their lengths must add up to the file size. Also rejects a file larger than
+/// `MAX_MANIFEST_FILE_SIZE` and any chunk larger than `MAX_MANIFEST_CHUNK_SIZE`,
+/// so a decoded manifest can never declare a size an embedder would be tempted
+/// to allocate before `DepotChunk::process` checks it.
 fn validate_chunk_layout(
     file_name: &str,
     total_size: u64,
     chunks: &[ChunkData],
 ) -> Result<(), SteamError> {
+    if total_size > MAX_MANIFEST_FILE_SIZE {
+        return Err(SteamError::Malformed(format!(
+            "Depot manifest file {file_name:?} declares {total_size} bytes, more than the limit of {MAX_MANIFEST_FILE_SIZE} bytes."
+        )));
+    }
+
     let mut next_offset = 0u64;
     let mut chunks_total = 0u64;
 
     for (index, chunk) in chunks.iter().enumerate() {
+        if u64::from(chunk.uncompressed_length) > MAX_MANIFEST_CHUNK_SIZE {
+            return Err(SteamError::Malformed(format!(
+                "Depot manifest chunk {index} of file {file_name:?} is {} bytes, more than the limit of {MAX_MANIFEST_CHUNK_SIZE} bytes.",
+                chunk.uncompressed_length
+            )));
+        }
+
         if chunk.offset < next_offset {
             return Err(SteamError::Malformed(format!(
                 "Depot manifest chunk {index} of file {file_name:?} overlaps the previous chunk."
@@ -1205,5 +1239,93 @@ mod tests {
         encode_tag(PROTOBUF_MAX_FIELD_NUMBER, 0, &mut boundary);
         boundary.push(0x00);
         validate_protobuf_manifest_payload(&boundary).expect("the maximum field number is valid");
+    }
+
+    #[test]
+    fn manifest_chunk_size_matches_the_decompression_ceiling() {
+        assert_eq!(
+            MAX_MANIFEST_CHUNK_SIZE,
+            crate::steam::cdn::depot_chunk::MAX_DECOMPRESSED_CHUNK_SIZE as u64
+        );
+    }
+
+    #[test]
+    fn validate_chunk_layout_rejects_a_file_above_the_size_limit() {
+        // One byte over the 64 GiB file ceiling is rejected before the chunk
+        // layout is checked, even when the chunks would add up to it.
+        let oversized = MAX_MANIFEST_FILE_SIZE + 1;
+        let chunk = ChunkData::with_values(Vec::new(), 0, 0, 0, 1);
+        match validate_chunk_layout("huge.bin", oversized, &[chunk.clone()]) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("huge.bin"), "got: {message}");
+                assert!(message.contains("more than the limit"), "got: {message}");
+                assert!(message.contains(&oversized.to_string()), "got: {message}");
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+
+        // The same total is rejected even with no chunks at all.
+        match validate_chunk_layout("empty.bin", oversized, &[]) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("empty.bin"), "got: {message}");
+                assert!(message.contains("more than the limit"), "got: {message}");
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_chunk_layout_rejects_a_chunk_above_the_size_limit() {
+        // One chunk of 1 GiB + 1 in a matching file: only the per-chunk
+        // ceiling can reject it.
+        let just_over = MAX_MANIFEST_CHUNK_SIZE + 1;
+        let chunk = ChunkData::with_values(Vec::new(), 0, 0, 0, just_over as u32);
+        match validate_chunk_layout("big-chunk.bin", just_over, &[chunk]) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("chunk 0"), "got: {message}");
+                assert!(message.contains("big-chunk.bin"), "got: {message}");
+                assert!(message.contains(&just_over.to_string()), "got: {message}");
+                assert!(message.contains("limit"), "got: {message}");
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+
+        // The shape reported for the samples: a 0xFFFF_FFFF file filled by one
+        // 0xFFFF_FFFF chunk is under the file ceiling but over the chunk one.
+        let max_u32 = u64::from(u32::MAX);
+        let chunk = ChunkData::with_values(Vec::new(), 0, 0, 0, u32::MAX);
+        match validate_chunk_layout("four-gib.bin", max_u32, &[chunk]) {
+            Err(SteamError::Malformed(message)) => {
+                assert!(message.contains("chunk 0"), "got: {message}");
+                assert!(message.contains("limit"), "got: {message}");
+            }
+            other => panic!("expected a malformed error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_chunk_layout_allows_the_exact_size_limits() {
+        let one_gib = MAX_MANIFEST_CHUNK_SIZE;
+
+        // One chunk of exactly 1 GiB in a 1 GiB file.
+        let chunk = ChunkData::with_values(Vec::new(), 0, 0, 0, one_gib as u32);
+        validate_chunk_layout("one-gib.bin", one_gib, &[chunk])
+            .expect("a 1 GiB chunk is within the chunk ceiling");
+
+        // An empty file is valid.
+        validate_chunk_layout("empty.bin", 0, &[]).expect("an empty file is valid");
+
+        // A file of exactly 64 GiB made of 64 chunks of exactly 1 GiB each.
+        let chunks: Vec<ChunkData> = (0..64u64)
+            .map(|index| ChunkData::with_values(Vec::new(), 0, index * one_gib, 0, one_gib as u32))
+            .collect();
+        validate_chunk_layout("sixty-four-gib.bin", MAX_MANIFEST_FILE_SIZE, &chunks)
+            .expect("a file at the 64 GiB ceiling is within the file ceiling");
+
+        // One byte more in the file is rejected.
+        assert!(matches!(
+            validate_chunk_layout("too-big.bin", MAX_MANIFEST_FILE_SIZE + 1, &chunks),
+            Err(SteamError::Malformed(_))
+        ));
     }
 }

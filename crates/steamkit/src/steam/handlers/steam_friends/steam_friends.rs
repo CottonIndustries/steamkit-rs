@@ -62,6 +62,27 @@ pub(super) const MAX_GAME_NAME_LEN: usize = 256;
 /// The most bytes of the peer-supplied game-data blob kept in a callback.
 pub(super) const MAX_GAME_DATA_BLOB_LEN: usize = 4096;
 
+/// The most bytes of a peer-supplied profile text field kept in a callback.
+pub(super) const MAX_PROFILE_INFO_TEXT_LEN: usize = 4096;
+
+/// The most bytes of a peer-supplied profile summary kept in a callback.
+pub(super) const MAX_PROFILE_SUMMARY_LEN: usize = 64 * 1024;
+
+/// The most bytes of a peer-supplied chat message kept in a callback.
+pub(super) const MAX_CHAT_MESSAGE_LEN: usize = 4096;
+
+/// The most bytes of a peer-supplied clan name kept in a callback.
+pub(super) const MAX_CLAN_NAME_LEN: usize = 256;
+
+/// The most bytes of a peer-supplied clan event headline kept in a callback.
+pub(super) const MAX_CLAN_EVENT_HEADLINE_LEN: usize = 256;
+
+/// The most clan events or announcements kept from one clan-state message.
+pub(super) const MAX_CLAN_EVENTS: usize = 1024;
+
+/// The most friend message history entries kept from one response.
+pub(super) const MAX_FRIEND_MSG_HISTORY: usize = 1024;
+
 /// The friend and clan lists of the local user.
 #[derive(Default)]
 struct FriendLists {

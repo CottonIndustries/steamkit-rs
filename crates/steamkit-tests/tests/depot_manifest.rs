@@ -13,10 +13,8 @@ use steamkit::types::depot_manifest::{ChunkData, DepotManifest, FileData};
 
 /// The decryption key of depot 440.
 const DEPOT440_DECRYPTION_KEY: [u8; 32] = [
-    0x44, 0xCE, 0x5C, 0x52, 0x97, 0xA4, 0x15, 0xA1,
-    0xA6, 0xF6, 0x9C, 0x85, 0x60, 0x37, 0xA5, 0xA2,
-    0xFD, 0xD8, 0x2C, 0xD4, 0x74, 0xFA, 0x65, 0x9E,
-    0xDF, 0xB4, 0xD5, 0x9B, 0x2A, 0xBC, 0x55, 0xFC,
+    0x44, 0xCE, 0x5C, 0x52, 0x97, 0xA4, 0x15, 0xA1, 0xA6, 0xF6, 0x9C, 0x85, 0x60, 0x37, 0xA5, 0xA2,
+    0xFD, 0xD8, 0x2C, 0xD4, 0x74, 0xFA, 0x65, 0x9E, 0xDF, 0xB4, 0xD5, 0x9B, 0x2A, 0xBC, 0x55, 0xFC,
 ];
 
 /// The creation time of the depot 440 manifest: 2013-04-17T20:39:24Z.
@@ -210,7 +208,9 @@ fn rejects_a_chunk_that_lies_outside_the_file() {
     }]));
 
     let mut data = Vec::new();
-    manifest.serialize(&mut data).expect("the manifest serializes");
+    manifest
+        .serialize(&mut data)
+        .expect("the manifest serializes");
 
     match DepotManifest::deserialize(&data) {
         Err(SteamError::Malformed(message)) => {
@@ -235,10 +235,14 @@ fn rejects_overlapping_chunks() {
     }]));
 
     let mut data = Vec::new();
-    manifest.serialize(&mut data).expect("the manifest serializes");
+    manifest
+        .serialize(&mut data)
+        .expect("the manifest serializes");
 
     match DepotManifest::deserialize(&data) {
-        Err(SteamError::Malformed(message)) => assert!(message.contains("overlaps"), "got: {message}"),
+        Err(SteamError::Malformed(message)) => {
+            assert!(message.contains("overlaps"), "got: {message}")
+        }
         other => panic!("expected a malformed error, got: {other:?}"),
     }
 }
@@ -254,10 +258,14 @@ fn rejects_chunks_that_do_not_add_up_to_the_file_size() {
     }]));
 
     let mut data = Vec::new();
-    manifest.serialize(&mut data).expect("the manifest serializes");
+    manifest
+        .serialize(&mut data)
+        .expect("the manifest serializes");
 
     match DepotManifest::deserialize(&data) {
-        Err(SteamError::Malformed(message)) => assert!(message.contains("add up to"), "got: {message}"),
+        Err(SteamError::Malformed(message)) => {
+            assert!(message.contains("add up to"), "got: {message}")
+        }
         other => panic!("expected a malformed error, got: {other:?}"),
     }
 }
@@ -276,7 +284,9 @@ fn accepts_a_file_with_contiguous_chunks() {
     }]));
 
     let mut data = Vec::new();
-    manifest.serialize(&mut data).expect("the manifest serializes");
+    manifest
+        .serialize(&mut data)
+        .expect("the manifest serializes");
 
     let parsed = DepotManifest::deserialize(&data).expect("the manifest is valid");
     let files = parsed.files().expect("the files are present");
@@ -289,8 +299,7 @@ fn accepts_a_file_with_contiguous_chunks() {
 fn rejects_a_manifest_whose_payload_does_not_match_its_crc() {
     let mut manifest_data = read_manifest("depot_440_1118032470228587934_decrypted.manifest");
 
-    let offset =
-        find_subslice(&manifest_data, b"dxsupport").expect("the fixture has a file name");
+    let offset = find_subslice(&manifest_data, b"dxsupport").expect("the fixture has a file name");
     // Keep the protobuf valid: change the string content, not its framing.
     manifest_data[offset] ^= 0x01;
 
@@ -341,4 +350,192 @@ fn roundtrip_serializes_manifest_byte_identical() {
     }
 
     assert_eq!(manifest_data, actual);
+}
+
+/// The largest file a manifest may declare: 64 GiB.
+const MAX_MANIFEST_FILE_SIZE: u64 = 64 * 1024 * 1024 * 1024;
+
+/// The largest chunk a manifest may declare: 1 GiB.
+const MAX_MANIFEST_CHUNK_SIZE: u64 = 1024 * 1024 * 1024;
+
+/// Serializes a manifest holding one file and parses it back.
+fn roundtrip_manifest(
+    total_size: u64,
+    chunks: Vec<ChunkData>,
+) -> Result<DepotManifest, SteamError> {
+    let mut manifest = DepotManifest::new();
+    manifest.set_files(Some(vec![FileData {
+        file_name: "file.bin".to_string(),
+        total_size,
+        chunks,
+        ..Default::default()
+    }]));
+
+    let mut data = Vec::new();
+    manifest
+        .serialize(&mut data)
+        .expect("the manifest serializes");
+    DepotManifest::deserialize(&data)
+}
+
+#[test]
+fn rejects_a_file_above_the_manifest_size_ceiling() {
+    let chunk = ChunkData::with_values(vec![0], 0, 0, 0, 1);
+    match roundtrip_manifest(MAX_MANIFEST_FILE_SIZE + 1, vec![chunk]) {
+        Err(SteamError::Malformed(message)) => {
+            assert!(message.contains("file.bin"), "got: {message}");
+            assert!(message.contains("more than the limit"), "got: {message}");
+            assert!(
+                message.contains(&(MAX_MANIFEST_FILE_SIZE + 1).to_string()),
+                "got: {message}"
+            );
+        }
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_a_chunk_above_the_manifest_chunk_ceiling() {
+    // The shape reported for the samples: one chunk filling a 4 GiB - 1 file.
+    let file_size = u64::from(u32::MAX);
+    let chunk = ChunkData::with_values(vec![0], 0, 0, 0, u32::MAX);
+    match roundtrip_manifest(file_size, vec![chunk]) {
+        Err(SteamError::Malformed(message)) => {
+            assert!(message.contains("chunk 0"), "got: {message}");
+            assert!(message.contains("file.bin"), "got: {message}");
+            assert!(message.contains("limit"), "got: {message}");
+        }
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_an_oversized_chunk_beyond_the_first_chunk() {
+    // The file is within the 64 GiB ceiling and the chunk starts inside it,
+    // but the second chunk is 1 GiB + 1 byte.
+    let just_over = MAX_MANIFEST_CHUNK_SIZE + 1;
+    let chunks = vec![
+        ChunkData::with_values(vec![0], 0, 0, 0, MAX_MANIFEST_CHUNK_SIZE as u32),
+        ChunkData::with_values(vec![1], 0, MAX_MANIFEST_CHUNK_SIZE, 0, just_over as u32),
+    ];
+    match roundtrip_manifest(2 * MAX_MANIFEST_CHUNK_SIZE + 1, chunks) {
+        Err(SteamError::Malformed(message)) => {
+            assert!(message.contains("chunk 1"), "got: {message}");
+            assert!(message.contains("file.bin"), "got: {message}");
+            assert!(message.contains("limit"), "got: {message}");
+        }
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn accepts_files_and_chunks_at_the_manifest_size_limits() {
+    // One chunk of exactly 1 GiB in a 1 GiB file.
+    let one_gib = vec![ChunkData::with_values(
+        vec![0],
+        0,
+        0,
+        0,
+        MAX_MANIFEST_CHUNK_SIZE as u32,
+    )];
+    let parsed =
+        roundtrip_manifest(MAX_MANIFEST_CHUNK_SIZE, one_gib).expect("a 1 GiB chunk is allowed");
+    assert_eq!(
+        MAX_MANIFEST_CHUNK_SIZE,
+        parsed.files().expect("the files are present")[0].total_size
+    );
+
+    // A 64 GiB file made of 64 chunks of exactly 1 GiB each.
+    let chunks: Vec<ChunkData> = (0..64u64)
+        .map(|index| {
+            ChunkData::with_values(
+                vec![index as u8],
+                0,
+                index * MAX_MANIFEST_CHUNK_SIZE,
+                0,
+                MAX_MANIFEST_CHUNK_SIZE as u32,
+            )
+        })
+        .collect();
+    let parsed = roundtrip_manifest(MAX_MANIFEST_FILE_SIZE, chunks)
+        .expect("a file at the 64 GiB ceiling is allowed");
+    assert_eq!(
+        64,
+        parsed.files().expect("the files are present")[0]
+            .chunks
+            .len()
+    );
+}
+
+/// Builds a legacy (v4 binary) manifest holding one file with one chunk.
+fn legacy_v4_manifest(total_size: u64, chunk_uncompressed: u32) -> Vec<u8> {
+    const MAGIC: u32 = 0x1634_9781;
+
+    let mut mapping = Vec::new();
+    mapping.extend_from_slice(b"legacy.bin\0");
+    mapping.extend_from_slice(&total_size.to_le_bytes());
+    mapping.extend_from_slice(&0u32.to_le_bytes()); // flags
+    mapping.extend_from_slice(&[0u8; 20]); // content hash
+    mapping.extend_from_slice(&[0u8; 20]); // file name hash
+    mapping.extend_from_slice(&1u32.to_le_bytes()); // chunk count
+    mapping.extend_from_slice(&[0u8; 20]); // chunk gid
+    mapping.extend_from_slice(&0u32.to_le_bytes()); // checksum
+    mapping.extend_from_slice(&0u64.to_le_bytes()); // offset
+    mapping.extend_from_slice(&chunk_uncompressed.to_le_bytes());
+    mapping.extend_from_slice(&0u32.to_le_bytes()); // compressed size
+
+    let mut data = Vec::new();
+    data.extend_from_slice(&MAGIC.to_le_bytes());
+    data.extend_from_slice(&4u32.to_le_bytes()); // version
+    data.extend_from_slice(&0u32.to_le_bytes()); // depot id
+    data.extend_from_slice(&0u64.to_le_bytes()); // manifest gid
+    data.extend_from_slice(&0u32.to_le_bytes()); // creation time
+    data.extend_from_slice(&0u32.to_le_bytes()); // file names encrypted
+    data.extend_from_slice(&total_size.to_le_bytes()); // total uncompressed
+    data.extend_from_slice(&0u64.to_le_bytes()); // total compressed
+    data.extend_from_slice(&1u32.to_le_bytes()); // chunk count
+    data.extend_from_slice(&1u32.to_le_bytes()); // file entry count
+    data.extend_from_slice(&(mapping.len() as u32).to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes()); // encrypted crc
+    data.extend_from_slice(&0u32.to_le_bytes()); // decrypted crc
+    data.extend_from_slice(&0u32.to_le_bytes()); // flags
+    data.extend_from_slice(&mapping);
+    data.extend_from_slice(&MAGIC.to_le_bytes()); // end-of-message marker
+    data
+}
+
+#[test]
+fn legacy_v4_manifest_accepts_a_small_file() {
+    let data = legacy_v4_manifest(16, 16);
+    let manifest = DepotManifest::deserialize(&data).expect("a small v4 manifest is valid");
+    let files = manifest.files().expect("the files are present");
+    assert_eq!(1, files.len());
+    assert_eq!("legacy.bin", files[0].file_name);
+    assert_eq!(16, files[0].total_size);
+    assert_eq!(1, files[0].chunks.len());
+}
+
+#[test]
+fn legacy_v4_manifest_rejects_a_file_above_the_size_ceiling() {
+    let data = legacy_v4_manifest(MAX_MANIFEST_FILE_SIZE + 1, 1);
+    match DepotManifest::deserialize(&data) {
+        Err(SteamError::Malformed(message)) => {
+            assert!(message.contains("legacy.bin"), "got: {message}");
+            assert!(message.contains("more than the limit"), "got: {message}");
+        }
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn legacy_v4_manifest_rejects_a_chunk_above_the_chunk_ceiling() {
+    let data = legacy_v4_manifest(u64::from(u32::MAX), u32::MAX);
+    match DepotManifest::deserialize(&data) {
+        Err(SteamError::Malformed(message)) => {
+            assert!(message.contains("chunk 0"), "got: {message}");
+            assert!(message.contains("legacy.bin"), "got: {message}");
+            assert!(message.contains("limit"), "got: {message}");
+        }
+        other => panic!("expected a malformed error, got: {other:?}"),
+    }
 }

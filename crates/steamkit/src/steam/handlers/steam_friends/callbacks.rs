@@ -38,8 +38,10 @@ use crate::types::message_object::MessageObject;
 use crate::types::steam_id::SteamID;
 
 use super::steam_friends::{
-    truncate_str, MAX_AVATAR_HASH_LEN, MAX_FRIENDS_LIST_ENTRIES, MAX_GAME_DATA_BLOB_LEN,
-    MAX_GAME_NAME_LEN, MAX_PERSONA_NAME_LEN,
+    truncate_str, MAX_AVATAR_HASH_LEN, MAX_CHAT_MESSAGE_LEN, MAX_CLAN_EVENTS,
+    MAX_CLAN_EVENT_HEADLINE_LEN, MAX_CLAN_NAME_LEN, MAX_FRIENDS_LIST_ENTRIES,
+    MAX_FRIEND_MSG_HISTORY, MAX_GAME_DATA_BLOB_LEN, MAX_GAME_NAME_LEN, MAX_PERSONA_NAME_LEN,
+    MAX_PROFILE_INFO_TEXT_LEN, MAX_PROFILE_SUMMARY_LEN,
 };
 
 /// The most chat members decoded from one `ClientChatEnter` message.
@@ -47,6 +49,9 @@ const MAX_CHAT_MEMBERS: usize = 1024;
 
 /// The most payload bytes one `ChatMemberInfo` may consume.
 const MAX_CHAT_MEMBER_INFO_BYTES: usize = 64 * 1024;
+
+/// Longest chat room name copied from the peer.
+const MAX_CHAT_ROOM_NAME_LEN: usize = 256;
 
 /// Converts a Unix timestamp to a UTC date time.
 fn date_time_from_unix_time(seconds: u64) -> DateTime<Utc> {
@@ -516,7 +521,10 @@ impl ClanEvent {
             event_time: date_time_from_unix_time(u64::from(
                 clan_event.event_time.unwrap_or_default(),
             )),
-            headline: clan_event.headline.clone().unwrap_or_default(),
+            headline: truncate_str(
+                clan_event.headline.as_deref().unwrap_or_default(),
+                MAX_CLAN_EVENT_HEADLINE_LEN,
+            ),
             game_id: GameID::from_value(clan_event.game_id.unwrap_or_default()),
             just_posted: clan_event.just_posted.unwrap_or_default(),
         }
@@ -555,7 +563,16 @@ impl ClanStateCallback {
         let msg = &clan_state.body;
 
         let (clan_name, avatar_hash) = match &msg.name_info {
-            Some(name_info) => (name_info.clan_name.clone(), name_info.sha_avatar.clone()),
+            Some(name_info) => (
+                name_info
+                    .clan_name
+                    .as_deref()
+                    .map(|name| truncate_str(name, MAX_CLAN_NAME_LEN)),
+                name_info
+                    .sha_avatar
+                    .as_ref()
+                    .map(|hash| hash.iter().take(MAX_AVATAR_HASH_LEN).copied().collect()),
+            ),
             None => (None, None),
         };
 
@@ -582,8 +599,18 @@ impl ClanStateCallback {
             member_online_count,
             member_chatting_count,
             member_in_game_count,
-            events: msg.events.iter().map(ClanEvent::new).collect(),
-            announcements: msg.announcements.iter().map(ClanEvent::new).collect(),
+            events: msg
+                .events
+                .iter()
+                .take(MAX_CLAN_EVENTS)
+                .map(ClanEvent::new)
+                .collect(),
+            announcements: msg
+                .announcements
+                .iter()
+                .take(MAX_CLAN_EVENTS)
+                .map(ClanEvent::new)
+                .collect(),
         })
     }
 
@@ -772,9 +799,10 @@ impl FriendMsgCallback {
                 .unwrap_or(EChatEntryType::Invalid),
             from_limited_account: msg.from_limited_account.unwrap_or_default(),
             message: msg.message.as_ref().map(|data| {
-                String::from_utf8_lossy(data)
-                    .trim_end_matches('\0')
-                    .to_string()
+                truncate_str(
+                    String::from_utf8_lossy(data).trim_end_matches('\0'),
+                    MAX_CHAT_MESSAGE_LEN,
+                )
             }),
         })
     }
@@ -842,9 +870,10 @@ impl FriendMsgEchoCallback {
                 .unwrap_or(EChatEntryType::Invalid),
             from_limited_account: msg.from_limited_account.unwrap_or_default(),
             message: msg.message.as_ref().map(|data| {
-                String::from_utf8_lossy(data)
-                    .trim_end_matches('\0')
-                    .to_string()
+                truncate_str(
+                    String::from_utf8_lossy(data).trim_end_matches('\0'),
+                    MAX_CHAT_MESSAGE_LEN,
+                )
             }),
         })
     }
@@ -937,6 +966,7 @@ impl FriendMsgHistoryCallback {
         let messages = msg
             .messages
             .iter()
+            .take(MAX_FRIEND_MSG_HISTORY)
             .map(|m| {
                 let sender_id = SteamID::from_parts(
                     EAccountType::Individual,
@@ -949,7 +979,10 @@ impl FriendMsgHistoryCallback {
                 FriendMessage {
                     steam_id: sender_id,
                     unread: m.unread.unwrap_or_default(),
-                    message: m.message.clone().unwrap_or_default(),
+                    message: truncate_str(
+                        m.message.as_deref().unwrap_or_default(),
+                        MAX_CHAT_MESSAGE_LEN,
+                    ),
                     timestamp,
                 }
             })
@@ -1020,7 +1053,10 @@ impl FriendAddedCallback {
             result: EResult::from_value(msg.eresult.unwrap_or_default())
                 .unwrap_or(EResult::Invalid),
             steam_id: SteamID::from_id(msg.steam_id_added.unwrap_or_default()),
-            persona_name: msg.persona_name_added.clone().unwrap_or_default(),
+            persona_name: truncate_str(
+                msg.persona_name_added.as_deref().unwrap_or_default(),
+                MAX_PERSONA_NAME_LEN,
+            ),
         })
     }
 
@@ -1115,7 +1151,8 @@ impl ChatEnterCallback {
 
         // The Steam client always reads the chat room name, whatever the
         // enter response is.
-        let chat_room_name = payload.read_null_term_string()?;
+        let chat_room_name =
+            truncate_str(&payload.read_null_term_string()?, MAX_CHAT_ROOM_NAME_LEN);
 
         let mut chat_members = None;
         if enter_response == EChatRoomEnterResponse::Success {
@@ -1242,9 +1279,10 @@ impl ChatMsgCallback {
         let chat_msg = ClientMsg::<MsgClientChatMsg>::from_packet(packet_msg)?;
         let msg = &chat_msg.body;
 
-        let message = String::from_utf8_lossy(&chat_msg.payload.payload)
-            .trim_end_matches('\0')
-            .to_string();
+        let message = truncate_str(
+            String::from_utf8_lossy(&chat_msg.payload.payload).trim_end_matches('\0'),
+            MAX_CHAT_MESSAGE_LEN,
+        );
 
         Ok(Self {
             job_id: JobID::new(),
@@ -1561,7 +1599,10 @@ impl ChatInviteCallback {
             chat_room_type: EChatRoomType::from_value(invite.chatroom_type.unwrap_or_default())
                 .unwrap_or(EChatRoomType::Friend),
             friend_chat_id: SteamID::from_id(invite.steam_id_friend_chat.unwrap_or_default()),
-            chat_room_name: invite.chat_name.clone().unwrap_or_default(),
+            chat_room_name: truncate_str(
+                invite.chat_name.as_deref().unwrap_or_default(),
+                MAX_CHAT_ROOM_NAME_LEN,
+            ),
             game_id: GameID::from_value(invite.game_id.unwrap_or_default()),
         })
     }
@@ -1692,12 +1733,30 @@ impl ProfileInfoCallback {
             time_created: date_time_from_unix_time(u64::from(
                 response.time_created.unwrap_or_default(),
             )),
-            real_name: response.real_name.clone().unwrap_or_default(),
-            city_name: response.city_name.clone().unwrap_or_default(),
-            state_name: response.state_name.clone().unwrap_or_default(),
-            country_name: response.country_name.clone().unwrap_or_default(),
-            headline: response.headline.clone().unwrap_or_default(),
-            summary: response.summary.clone().unwrap_or_default(),
+            real_name: truncate_str(
+                response.real_name.as_deref().unwrap_or_default(),
+                MAX_PROFILE_INFO_TEXT_LEN,
+            ),
+            city_name: truncate_str(
+                response.city_name.as_deref().unwrap_or_default(),
+                MAX_PROFILE_INFO_TEXT_LEN,
+            ),
+            state_name: truncate_str(
+                response.state_name.as_deref().unwrap_or_default(),
+                MAX_PROFILE_INFO_TEXT_LEN,
+            ),
+            country_name: truncate_str(
+                response.country_name.as_deref().unwrap_or_default(),
+                MAX_PROFILE_INFO_TEXT_LEN,
+            ),
+            headline: truncate_str(
+                response.headline.as_deref().unwrap_or_default(),
+                MAX_PROFILE_INFO_TEXT_LEN,
+            ),
+            summary: truncate_str(
+                response.summary.as_deref().unwrap_or_default(),
+                MAX_PROFILE_SUMMARY_LEN,
+            ),
         })
     }
 
@@ -1823,7 +1882,19 @@ mod tests {
     use super::*;
     use crate::base::client_msg::IClientMsg;
     use crate::base::generated::steam_language::EMsg;
-    use crate::base::packet_base::PacketClientMsg;
+    use crate::base::packet_base::{PacketClientMsg, PacketClientMsgProtobuf};
+    use steamkit_protos::steam::c_msg_client_chat_get_friend_message_history_response;
+
+    fn proto_packet<T>(e_msg: EMsg, body: T) -> PacketClientMsgProtobuf
+    where
+        T: prost::Message + Default,
+    {
+        let mut msg = ClientMsgProtobuf::<T>::new(e_msg);
+        msg.set_body(body);
+
+        PacketClientMsgProtobuf::new(e_msg, msg.serialize())
+            .expect("the crafted message must serialize into a packet")
+    }
 
     #[test]
     fn chat_enter_with_huge_member_count_and_empty_payload_returns_no_members() {
@@ -2025,5 +2096,354 @@ mod tests {
                 .expect("the chat id is read from the header"),
             SteamID::from_id(chat_id)
         );
+    }
+
+    fn clan_event(headline: &str) -> c_msg_client_clan_state::Event {
+        c_msg_client_clan_state::Event {
+            headline: Some(headline.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn profile_info_callback_fields_are_bounded() {
+        let long_text = "t".repeat(MAX_PROFILE_INFO_TEXT_LEN * 2);
+        let packet = proto_packet(
+            EMsg::ClientFriendProfileInfoResponse,
+            CMsgClientFriendProfileInfoResponse {
+                eresult: Some(1),
+                steamid_friend: Some(1),
+                time_created: Some(0),
+                real_name: Some("r".repeat(MAX_PROFILE_INFO_TEXT_LEN * 2)),
+                city_name: Some(long_text.clone()),
+                state_name: Some(long_text.clone()),
+                country_name: Some(long_text),
+                headline: Some("€".repeat(MAX_PROFILE_INFO_TEXT_LEN)),
+                summary: Some("s".repeat(MAX_PROFILE_SUMMARY_LEN * 2)),
+            },
+        );
+
+        let callback =
+            ProfileInfoCallback::from_packet(&packet).expect("the profile callback must parse");
+
+        assert_eq!(callback.real_name().len(), MAX_PROFILE_INFO_TEXT_LEN);
+        assert_eq!(callback.city_name().len(), MAX_PROFILE_INFO_TEXT_LEN);
+        assert_eq!(callback.state_name().len(), MAX_PROFILE_INFO_TEXT_LEN);
+        assert_eq!(callback.country_name().len(), MAX_PROFILE_INFO_TEXT_LEN);
+        assert!(callback.headline().len() <= MAX_PROFILE_INFO_TEXT_LEN);
+        assert_eq!(callback.headline().len(), MAX_PROFILE_INFO_TEXT_LEN - 1);
+        assert!("€"
+            .repeat(MAX_PROFILE_INFO_TEXT_LEN)
+            .starts_with(callback.headline()));
+        assert_eq!(callback.summary().len(), MAX_PROFILE_SUMMARY_LEN);
+    }
+
+    #[test]
+    fn clan_state_callback_fields_are_bounded() {
+        let long_headline = "h".repeat(MAX_CLAN_EVENT_HEADLINE_LEN * 2);
+        let events = (0..MAX_CLAN_EVENTS + 10)
+            .map(|_| clan_event(&long_headline))
+            .collect();
+        let announcements = (0..MAX_CLAN_EVENTS + 10)
+            .map(|_| clan_event(&long_headline))
+            .collect();
+        let packet = proto_packet(
+            EMsg::ClientClanState,
+            CMsgClientClanState {
+                steamid_clan: Some(1),
+                name_info: Some(c_msg_client_clan_state::NameInfo {
+                    clan_name: Some("c".repeat(MAX_CLAN_NAME_LEN * 2)),
+                    sha_avatar: Some(vec![0xAB; MAX_AVATAR_HASH_LEN * 2]),
+                }),
+                events,
+                announcements,
+                ..Default::default()
+            },
+        );
+
+        let callback =
+            ClanStateCallback::from_packet(&packet).expect("the clan state callback must parse");
+
+        assert_eq!(
+            callback
+                .clan_name()
+                .expect("the clan name is present")
+                .len(),
+            MAX_CLAN_NAME_LEN
+        );
+        assert_eq!(
+            callback
+                .avatar_hash()
+                .expect("the avatar hash is present")
+                .len(),
+            MAX_AVATAR_HASH_LEN
+        );
+        assert_eq!(callback.events().len(), MAX_CLAN_EVENTS);
+        assert_eq!(callback.announcements().len(), MAX_CLAN_EVENTS);
+        assert_eq!(
+            callback.events()[0].headline().len(),
+            MAX_CLAN_EVENT_HEADLINE_LEN
+        );
+        assert_eq!(
+            callback.announcements()[MAX_CLAN_EVENTS - 1]
+                .headline()
+                .len(),
+            MAX_CLAN_EVENT_HEADLINE_LEN
+        );
+    }
+
+    #[test]
+    fn friend_msg_and_history_callbacks_are_bounded() {
+        let long_message = "€".repeat(MAX_CHAT_MESSAGE_LEN);
+        let mut bytes = long_message.clone().into_bytes();
+        bytes.push(0);
+        let packet = proto_packet(
+            EMsg::ClientFriendMsgIncoming,
+            CMsgClientFriendMsgIncoming {
+                message: Some(bytes),
+                ..Default::default()
+            },
+        );
+
+        let callback = FriendMsgCallback::from_packet(&packet)
+            .expect("the friend message callback must parse");
+        let message = callback.message().expect("the message is present");
+        assert!(message.len() <= MAX_CHAT_MESSAGE_LEN);
+        assert_eq!(message.len(), MAX_CHAT_MESSAGE_LEN - 1);
+        assert!(long_message.starts_with(message));
+
+        let messages = (0..MAX_FRIEND_MSG_HISTORY + 5)
+            .map(
+                |index| c_msg_client_chat_get_friend_message_history_response::FriendMessage {
+                    accountid: Some(index as u32),
+                    timestamp: Some(0),
+                    message: Some("h".repeat(MAX_CHAT_MESSAGE_LEN * 2)),
+                    unread: Some(false),
+                },
+            )
+            .collect();
+        let response = CMsgClientChatGetFriendMessageHistoryResponse {
+            steamid: Some(1),
+            success: Some(1),
+            messages,
+        };
+
+        let callback = FriendMsgHistoryCallback::new(&response, EUniverse::Public);
+
+        assert_eq!(callback.messages().len(), MAX_FRIEND_MSG_HISTORY);
+        assert_eq!(callback.messages()[0].message().len(), MAX_CHAT_MESSAGE_LEN);
+        assert_eq!(
+            callback.messages()[MAX_FRIEND_MSG_HISTORY - 1]
+                .message()
+                .len(),
+            MAX_CHAT_MESSAGE_LEN
+        );
+    }
+
+    #[test]
+    fn short_profile_and_clan_fields_are_kept() {
+        let packet = proto_packet(
+            EMsg::ClientFriendProfileInfoResponse,
+            CMsgClientFriendProfileInfoResponse {
+                eresult: Some(1),
+                real_name: Some("Real Name".to_string()),
+                city_name: Some("City".to_string()),
+                state_name: Some("State".to_string()),
+                country_name: Some("Country".to_string()),
+                headline: Some("Headline".to_string()),
+                summary: Some("Summary".to_string()),
+                ..Default::default()
+            },
+        );
+        let callback =
+            ProfileInfoCallback::from_packet(&packet).expect("the profile callback must parse");
+        assert_eq!(callback.real_name(), "Real Name");
+        assert_eq!(callback.city_name(), "City");
+        assert_eq!(callback.state_name(), "State");
+        assert_eq!(callback.country_name(), "Country");
+        assert_eq!(callback.headline(), "Headline");
+        assert_eq!(callback.summary(), "Summary");
+
+        let packet = proto_packet(
+            EMsg::ClientClanState,
+            CMsgClientClanState {
+                name_info: Some(c_msg_client_clan_state::NameInfo {
+                    clan_name: Some("Clan".to_string()),
+                    sha_avatar: Some(vec![1, 2, 3]),
+                }),
+                events: vec![clan_event("Event")],
+                announcements: vec![clan_event("Announcement")],
+                ..Default::default()
+            },
+        );
+        let callback =
+            ClanStateCallback::from_packet(&packet).expect("the clan state callback must parse");
+        assert_eq!(callback.clan_name(), Some("Clan"));
+        assert_eq!(callback.avatar_hash(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(callback.events().len(), 1);
+        assert_eq!(callback.events()[0].headline(), "Event");
+        assert_eq!(callback.announcements().len(), 1);
+        assert_eq!(callback.announcements()[0].headline(), "Announcement");
+
+        let packet = proto_packet(
+            EMsg::ClientFriendMsgIncoming,
+            CMsgClientFriendMsgIncoming {
+                message: Some(b"hello\0".to_vec()),
+                ..Default::default()
+            },
+        );
+        let callback = FriendMsgCallback::from_packet(&packet)
+            .expect("the friend message callback must parse");
+        assert_eq!(callback.message(), Some("hello"));
+
+        let response = CMsgClientChatGetFriendMessageHistoryResponse {
+            steamid: Some(1),
+            success: Some(1),
+            messages: vec![
+                c_msg_client_chat_get_friend_message_history_response::FriendMessage {
+                    accountid: Some(1),
+                    timestamp: Some(0),
+                    message: Some("hi".to_string()),
+                    unread: Some(true),
+                },
+            ],
+        };
+        let callback = FriendMsgHistoryCallback::new(&response, EUniverse::Public);
+        assert_eq!(callback.messages().len(), 1);
+        assert_eq!(callback.messages()[0].message(), "hi");
+        assert!(callback.messages()[0].unread());
+    }
+
+    #[test]
+    fn friend_added_persona_name_is_bounded() {
+        let packet = proto_packet(
+            EMsg::ClientAddFriendResponse,
+            CMsgClientAddFriendResponse {
+                eresult: Some(1),
+                steam_id_added: Some(1),
+                persona_name_added: Some("p".repeat(MAX_PERSONA_NAME_LEN * 2)),
+            },
+        );
+
+        let callback = FriendAddedCallback::from_packet(&packet)
+            .expect("the friend added callback must parse");
+        assert_eq!(callback.persona_name().len(), MAX_PERSONA_NAME_LEN);
+
+        let packet = proto_packet(
+            EMsg::ClientAddFriendResponse,
+            CMsgClientAddFriendResponse {
+                eresult: Some(1),
+                steam_id_added: Some(1),
+                persona_name_added: Some("Alice".to_string()),
+            },
+        );
+        let callback = FriendAddedCallback::from_packet(&packet)
+            .expect("the friend added callback must parse");
+        assert_eq!(callback.persona_name(), "Alice");
+    }
+
+    #[test]
+    fn friend_msg_echo_and_chat_msg_are_bounded() {
+        let long_message = "m".repeat(MAX_CHAT_MESSAGE_LEN * 2);
+
+        let packet = proto_packet(
+            EMsg::ClientFriendMsgEchoToSender,
+            CMsgClientFriendMsgIncoming {
+                message: Some(long_message.as_bytes().to_vec()),
+                ..Default::default()
+            },
+        );
+        let callback =
+            FriendMsgEchoCallback::from_packet(&packet).expect("the friend echo must parse");
+        assert_eq!(
+            callback.message().expect("the message is present").len(),
+            MAX_CHAT_MESSAGE_LEN
+        );
+
+        let packet = proto_packet(
+            EMsg::ClientFriendMsgEchoToSender,
+            CMsgClientFriendMsgIncoming {
+                message: Some(b"hello\0".to_vec()),
+                ..Default::default()
+            },
+        );
+        let callback =
+            FriendMsgEchoCallback::from_packet(&packet).expect("the friend echo must parse");
+        assert_eq!(callback.message(), Some("hello"));
+
+        let mut msg = ClientMsg::<MsgClientChatMsg>::new(EMsg::ClientChatMsg);
+        msg.payload.write_null_term_string(&long_message);
+        let packet = PacketClientMsg::new(EMsg::ClientChatMsg, msg.serialize())
+            .expect("the crafted chat message must serialize into a packet");
+        let callback = ChatMsgCallback::from_packet(&packet).expect("the chat message must parse");
+        assert_eq!(callback.message().len(), MAX_CHAT_MESSAGE_LEN);
+
+        let mut msg = ClientMsg::<MsgClientChatMsg>::new(EMsg::ClientChatMsg);
+        msg.payload.write_null_term_string("hello");
+        let packet = PacketClientMsg::new(EMsg::ClientChatMsg, msg.serialize())
+            .expect("the crafted chat message must serialize into a packet");
+        let callback = ChatMsgCallback::from_packet(&packet).expect("the chat message must parse");
+        assert_eq!(callback.message(), "hello");
+    }
+
+    #[test]
+    fn chat_enter_room_name_is_bounded_on_char_boundaries() {
+        let long_name = "€".repeat(MAX_CHAT_ROOM_NAME_LEN);
+        let mut msg = ClientMsg::<MsgClientChatEnter>::new(EMsg::ClientChatEnter);
+        msg.body.enter_response = EChatRoomEnterResponse::Success;
+        msg.body.num_members = 0;
+        msg.payload.write_null_term_string(&long_name);
+        let packet = PacketClientMsg::new(EMsg::ClientChatEnter, msg.serialize())
+            .expect("the crafted chat enter message must serialize into a packet");
+
+        let callback =
+            ChatEnterCallback::from_packet(&packet).expect("the chat enter callback must parse");
+        assert!(callback.chat_room_name().len() <= MAX_CHAT_ROOM_NAME_LEN);
+        assert_eq!(callback.chat_room_name().len(), MAX_CHAT_ROOM_NAME_LEN - 1);
+        assert!(long_name.starts_with(callback.chat_room_name()));
+
+        let mut msg = ClientMsg::<MsgClientChatEnter>::new(EMsg::ClientChatEnter);
+        msg.body.enter_response = EChatRoomEnterResponse::Success;
+        msg.body.num_members = 0;
+        msg.payload.write_null_term_string("room");
+        let packet = PacketClientMsg::new(EMsg::ClientChatEnter, msg.serialize())
+            .expect("the crafted chat enter message must serialize into a packet");
+        let callback =
+            ChatEnterCallback::from_packet(&packet).expect("the chat enter callback must parse");
+        assert_eq!(callback.chat_room_name(), "room");
+    }
+
+    #[test]
+    fn chat_invite_room_name_is_bounded_on_char_boundaries() {
+        let long_name = "€".repeat(MAX_CHAT_ROOM_NAME_LEN);
+        let packet = proto_packet(
+            EMsg::ClientChatInvite,
+            CMsgClientChatInvite {
+                steam_id_invited: Some(1),
+                steam_id_chat: Some(2),
+                steam_id_patron: Some(3),
+                chatroom_type: Some(0),
+                steam_id_friend_chat: Some(4),
+                chat_name: Some(long_name.clone()),
+                game_id: Some(0),
+            },
+        );
+
+        let callback =
+            ChatInviteCallback::from_packet(&packet).expect("the chat invite must parse");
+        assert!(callback.chat_room_name().len() <= MAX_CHAT_ROOM_NAME_LEN);
+        assert_eq!(callback.chat_room_name().len(), MAX_CHAT_ROOM_NAME_LEN - 1);
+        assert!(long_name.starts_with(callback.chat_room_name()));
+
+        let packet = proto_packet(
+            EMsg::ClientChatInvite,
+            CMsgClientChatInvite {
+                chat_name: Some("Lobby".to_string()),
+                ..Default::default()
+            },
+        );
+        let callback =
+            ChatInviteCallback::from_packet(&packet).expect("the chat invite must parse");
+        assert_eq!(callback.chat_room_name(), "Lobby");
     }
 }

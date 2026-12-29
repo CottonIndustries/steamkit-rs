@@ -8,8 +8,8 @@
 > |---|---|
 > | C# source | `SteamKit2` 4.0.0-Beta.1, commit `94812dc3` (2026-11-02), plus the post-Beta.1 fixes through `3fd5b411` (`4.0.0-Beta.3` + 1); **still pre-`ProtoClient`** — it uses `CMClient` + `AsyncJobManager` + `CallbackMgr`, *not* `ProtoClient`/`ProtoHandler` |
 > | Valve protobuf source | commit `bdb3957d`, vendored at `vendor/Protobufs/` |
-> | Crates | 6 · **264** source files · **109,773** lines (all crates' `src/`, including unit tests and generated enums) |
-> | Tests | **981 passed, 0 failed**; 4 ignored entries |
+> | Crates | 6 · **264** source files · **112,203** lines (all crates' `src/`, including unit tests and generated enums) |
+> | Tests | **1044 passed, 0 failed**; 4 ignored entries |
 > | Unsafe | forbidden in the library (`#![forbid(unsafe_code)]`); only `steamkit-nethook` uses it |
 > | Status | over **TCP** the port completes the whole CM flow and the server answers the logon; **a credentialed login (QR flow) succeeded on 2026-10-22**, and a logged-on session passed 9 of 9 live checks on 2026-10-23 |
 
@@ -43,7 +43,7 @@
   - [5.1 crates/steamkit/src/types/ — the value types](#51-cratessteamkitsrctypes--the-value-types)
   - [5.2 crates/steamkit/src/base/ — message framing and the wire format](#52-cratessteamkitsrcbase--message-framing-and-the-wire-format)
     - [crates/steamkit/src/types/ — directory overview](#cratessteamkitsrctypes--directory-overview)
-    - [crates/steamkit/src/types/depot_manifest.rs — 1209 lines](#cratessteamkitsrctypesdepot_manifestrs--1209-lines)
+    - [crates/steamkit/src/types/depot_manifest.rs — 1331 lines](#cratessteamkitsrctypesdepot_manifestrs--1331-lines)
     - [crates/steamkit/src/types/game_id.rs — 179 lines](#cratessteamkitsrctypesgame_idrs--179-lines)
     - [crates/steamkit/src/types/global_id.rs — 168 lines](#cratessteamkitsrctypesglobal_idrs--168-lines)
     - [crates/steamkit/src/types/job_id.rs — 515 lines](#cratessteamkitsrctypesjob_idrs--515-lines)
@@ -70,8 +70,8 @@
     - [crates/steamkit/src/util/crypto_helper.rs — 88 lines](#cratessteamkitsrcutilcrypto_helperrs--88-lines)
     - [crates/steamkit/src/util/date_utils.rs — 50 lines](#cratessteamkitsrcutildate_utilsrs--50-lines)
     - [crates/steamkit/src/util/debug_log.rs — 255 lines](#cratessteamkitsrcutildebug_logrs--255-lines)
-    - [crates/steamkit/src/util/debug_network_listener.rs — 159 lines](#cratessteamkitsrcutildebug_network_listenerrs--159-lines)
-    - [crates/steamkit/src/util/hardware_utils.rs — 618 lines](#cratessteamkitsrcutilhardware_utilsrs--618-lines)
+    - [crates/steamkit/src/util/debug_network_listener.rs — 330 lines](#cratessteamkitsrcutildebug_network_listenerrs--330-lines)
+    - [crates/steamkit/src/util/hardware_utils.rs — 620 lines](#cratessteamkitsrcutilhardware_utilsrs--620-lines)
     - [crates/steamkit/src/util/i_log_context.rs — 38 lines](#cratessteamkitsrcutili_log_contextrs--38-lines)
     - [crates/steamkit/src/util/key_dictionary.rs — 84 lines](#cratessteamkitsrcutilkey_dictionaryrs--84-lines)
     - [crates/steamkit/src/util/lzma_decoder.rs — 493 lines](#cratessteamkitsrcutillzma_decoderrs--493-lines)
@@ -155,7 +155,7 @@
     - [The JobID correlation](#the-jobid-correlation)
     - [The C# class versus the Rust trait + struct pair](#the-c-class-versus-the-rust-trait--struct-pair)
     - [crates/steamkit/src/steam/handlers/client_msg_handler.rs — 26 lines](#cratessteamkitsrcsteamhandlersclient_msg_handlerrs--26-lines)
-    - [crates/steamkit/src/steam/handlers/steam_apps/callbacks.rs — 2891 lines](#cratessteamkitsrcsteamhandlerssteam_appscallbacksrs--2891-lines)
+    - [crates/steamkit/src/steam/handlers/steam_apps/callbacks.rs — 3289 lines](#cratessteamkitsrcsteamhandlerssteam_appscallbacksrs--3289-lines)
     - [crates/steamkit/src/steam/handlers/steam_apps/steam_apps.rs — 1326 lines](#cratessteamkitsrcsteamhandlerssteam_appssteam_appsrs--1326-lines)
     - [crates/steamkit/src/steam/handlers/steam_auth_ticket/callbacks.rs — 206 lines](#cratessteamkitsrcsteamhandlerssteam_auth_ticketcallbacksrs--206-lines)
     - [crates/steamkit/src/steam/handlers/steam_auth_ticket/steam_auth_ticket.rs — 777 lines](#cratessteamkitsrcsteamhandlerssteam_auth_ticketsteam_auth_ticketrs--777-lines)
@@ -163,9 +163,9 @@
     - [crates/steamkit/src/steam/handlers/steam_cloud/callbacks.rs — 314 lines](#cratessteamkitsrcsteamhandlerssteam_cloudcallbacksrs--314-lines)
     - [crates/steamkit/src/steam/handlers/steam_cloud/steam_cloud.rs — 157 lines](#cratessteamkitsrcsteamhandlerssteam_cloudsteam_cloudrs--157-lines)
     - [crates/steamkit/src/steam/handlers/steam_content/steam_content.rs — 240 lines](#cratessteamkitsrcsteamhandlerssteam_contentsteam_contentrs--240-lines)
-    - [crates/steamkit/src/steam/handlers/steam_friends/callbacks.rs — 2029 lines](#cratessteamkitsrcsteamhandlerssteam_friendscallbacksrs--2029-lines)
+    - [crates/steamkit/src/steam/handlers/steam_friends/callbacks.rs — 2449 lines](#cratessteamkitsrcsteamhandlerssteam_friendscallbacksrs--2449-lines)
     - [crates/steamkit/src/steam/handlers/steam_friends/friend_cache.rs — 220 lines](#cratessteamkitsrcsteamhandlerssteam_friendsfriend_cachers--220-lines)
-    - [crates/steamkit/src/steam/handlers/steam_friends/steam_friends.rs — 1442 lines](#cratessteamkitsrcsteamhandlerssteam_friendssteam_friendsrs--1442-lines)
+    - [crates/steamkit/src/steam/handlers/steam_friends/steam_friends.rs — 1463 lines](#cratessteamkitsrcsteamhandlerssteam_friendssteam_friendsrs--1463-lines)
     - [crates/steamkit/src/steam/handlers/steam_game_coordinator/callbacks.rs — 263 lines](#cratessteamkitsrcsteamhandlerssteam_game_coordinatorcallbacksrs--263-lines)
     - [crates/steamkit/src/steam/handlers/steam_game_coordinator/steam_game_coordinator.rs — 133 lines](#cratessteamkitsrcsteamhandlerssteam_game_coordinatorsteam_game_coordinatorrs--133-lines)
     - [crates/steamkit/src/steam/handlers/steam_game_server/callbacks.rs — 145 lines](#cratessteamkitsrcsteamhandlerssteam_game_servercallbacksrs--145-lines)
@@ -175,7 +175,7 @@
     - [crates/steamkit/src/steam/handlers/steam_matchmaking/callbacks.rs — 516 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakingcallbacksrs--516-lines)
     - [crates/steamkit/src/steam/handlers/steam_matchmaking/lobby_cache.rs — 345 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakinglobby_cachers--345-lines)
     - [crates/steamkit/src/steam/handlers/steam_matchmaking/lobby.rs — 598 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakinglobbyrs--598-lines)
-    - [crates/steamkit/src/steam/handlers/steam_matchmaking/steam_matchmaking.rs — 2666 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakingsteam_matchmakingrs--2666-lines)
+    - [crates/steamkit/src/steam/handlers/steam_matchmaking/steam_matchmaking.rs — 2806 lines](#cratessteamkitsrcsteamhandlerssteam_matchmakingsteam_matchmakingrs--2806-lines)
     - [crates/steamkit/src/steam/handlers/steam_networking/callbacks.rs — 138 lines](#cratessteamkitsrcsteamhandlerssteam_networkingcallbacksrs--138-lines)
     - [crates/steamkit/src/steam/handlers/steam_networking/steam_networking.rs — 85 lines](#cratessteamkitsrcsteamhandlerssteam_networkingsteam_networkingrs--85-lines)
     - [crates/steamkit/src/steam/handlers/steam_screenshots/callbacks.rs — 64 lines](#cratessteamkitsrcsteamhandlerssteam_screenshotscallbacksrs--64-lines)
@@ -200,18 +200,18 @@
     - [crates/steamkit/src/steam/discovery/basic_server_list_proto.rs — 313 lines](#cratessteamkitsrcsteamdiscoverybasic_server_list_protors--313-lines)
     - [crates/steamkit/src/steam/discovery/i_server_list_provider.rs — 39 lines](#cratessteamkitsrcsteamdiscoveryi_server_list_providerrs--39-lines)
     - [crates/steamkit/src/steam/discovery/file_storage_server_list_provider.rs — 136 lines](#cratessteamkitsrcsteamdiscoveryfile_storage_server_list_providerrs--136-lines)
-    - [crates/steamkit/src/steam/discovery/isolated_storage_server_list_provider.rs — 766 lines](#cratessteamkitsrcsteamdiscoveryisolated_storage_server_list_providerrs--766-lines)
+    - [crates/steamkit/src/steam/discovery/isolated_storage_server_list_provider.rs — 765 lines](#cratessteamkitsrcsteamdiscoveryisolated_storage_server_list_providerrs--765-lines)
     - [crates/steamkit/src/steam/discovery/memory_server_list_provider.rs — 50 lines](#cratessteamkitsrcsteamdiscoverymemory_server_list_providerrs--50-lines)
     - [crates/steamkit/src/steam/discovery/null_server_list_provider.rs — 40 lines](#cratessteamkitsrcsteamdiscoverynull_server_list_providerrs--40-lines)
     - [5.2 cdn/ — content servers, manifests and chunks](#52-cdn--content-servers-manifests-and-chunks)
     - [crates/steamkit/src/steam/cdn/mod.rs — 4 lines](#cratessteamkitsrcsteamcdnmodrs--4-lines)
     - [crates/steamkit/src/steam/cdn/server.rs — 180 lines](#cratessteamkitsrcsteamcdnserverrs--180-lines)
-    - [crates/steamkit/src/steam/cdn/depot_chunk.rs — 804 lines](#cratessteamkitsrcsteamcdndepot_chunkrs--804-lines)
+    - [crates/steamkit/src/steam/cdn/depot_chunk.rs — 812 lines](#cratessteamkitsrcsteamcdndepot_chunkrs--812-lines)
     - [crates/steamkit/src/steam/cdn/client.rs — 1055 lines](#cratessteamkitsrcsteamcdnclientrs--1055-lines)
     - [crates/steamkit/src/steam/cdn/client_lancache.rs — 121 lines](#cratessteamkitsrcsteamcdnclient_lancachers--121-lines)
     - [5.3 webapi/ — the Steam Web API client](#53-webapi--the-steam-web-api-client)
     - [crates/steamkit/src/steam/webapi/mod.rs — 5 lines](#cratessteamkitsrcsteamwebapimodrs--5-lines)
-    - [crates/steamkit/src/steam/webapi/web_api.rs — 1012 lines](#cratessteamkitsrcsteamwebapiweb_apirs--1012-lines)
+    - [crates/steamkit/src/steam/webapi/web_api.rs — 1780 lines](#cratessteamkitsrcsteamwebapiweb_apirs--1780-lines)
     - [crates/steamkit/src/steam/webapi/steam_configuration_web_api_extensions.rs — 71 lines](#cratessteamkitsrcsteamwebapisteam_configuration_web_api_extensionsrs--71-lines)
     - [crates/steamkit/src/steam/webapi/web_api_request_exception.rs — 54 lines](#cratessteamkitsrcsteamwebapiweb_api_request_exceptionrs--54-lines)
     - [crates/steamkit/src/steam/webapi/steam_directory.rs — 223 lines](#cratessteamkitsrcsteamwebapisteam_directoryrs--223-lines)
@@ -853,7 +853,7 @@ by duplication (`GlobalID` and `JobID` share a field layout but are unrelated ty
 every C# property becomes an accessor method pair (`name()`/`set_name()`), because Rust
 has no properties (the porting notes §1.4).
 
-#### `crates/steamkit/src/types/depot_manifest.rs` — 1209 lines
+#### `crates/steamkit/src/types/depot_manifest.rs` — 1331 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Types/DepotManifest.cs` (the legacy v4 binary
 manifest it also parses lives in `Types/Manifest.cs`, ported to `types/manifest.rs`)
 **Purpose:** Models a Steam3 depot manifest — the description of the file and chunk layout
@@ -929,7 +929,7 @@ reuses the bytes; the C# serialises it twice (once for the CRC, once for the wir
 same result here, but the Rust cannot desynchronise the two. `unique_chunks` uses a
 `HashSet<Vec<u8>>`; the C# uses a `HashSet<byte[]>` with a comparer that hashes only the
 first four bytes of the SHA-1 (a speed optimisation) but compares the whole array — same
-result, different hash function. *Every file's chunk layout is validated* — `parse_binary_manifest` and `parse_protobuf_manifest_payload` now return `Result`, and each file goes through `validate_chunk_layout`: chunks must be in ascending, non-overlapping order, `offset + uncompressed_length` must not overflow (`checked_add`) and must stay within `total_size`, and the chunk lengths must add up to it exactly; a violation is `SteamError::Malformed` naming the file (and the chunk index where one is responsible). *The payload CRC is verified against the metadata* when the matching field is non-zero: `crc32fast` over the `u32` length prefix and the payload bytes (the same input `serialize` hashes) is compared with `crc_encrypted` for encrypted names or `crc_clear` otherwise (`verify_payload_crc`), and a mismatch is `Malformed`. *Manifest decode budgets* — before `prost` materialises the payload, `validate_protobuf_manifest_payload` walks the raw wire bytes (varints, field numbers `1..=2^29-1`, matching groups up to `PROTOBUF_MAX_GROUP_DEPTH = 100`, unknown fields skipped by `skip_protobuf_field`) and counts mappings and chunks while `check_manifest_budget` enforces `MAX_MANIFEST_FILE_MAPPINGS = 1_000_000`, `MAX_MANIFEST_CHUNKS = 10_000_000` and an estimated decoded-size cap of `MAX_MANIFEST_DECODED_SIZE = 256 MiB` (the larger of wire and decoded record sizes plus the serialized payload). `parse_binary_manifest` applies the same budget to legacy v4 manifests; any violation is `SteamError::Malformed`.
+result, different hash function. *Every file's chunk layout is validated* — `parse_binary_manifest` and `parse_protobuf_manifest_payload` now return `Result`, and each file goes through `validate_chunk_layout`: chunks must be in ascending, non-overlapping order, `offset + uncompressed_length` must not overflow (`checked_add`) and must stay within `total_size`, and the chunk lengths must add up to it exactly; a violation is `SteamError::Malformed` naming the file (and the chunk index where one is responsible). The same function enforces the absolute size ceilings (Rust-only hardening): `total_size > MAX_MANIFEST_FILE_SIZE` (64 GiB) or any `chunk.uncompressed_length > MAX_MANIFEST_CHUNK_SIZE` (1 GiB) is `SteamError::Malformed` naming the file, the value and the limit, rejected before the overlap/bounds/sum checks, and both the protobuf and legacy v4 decode paths pass every file through it. `MAX_MANIFEST_CHUNK_SIZE` mirrors `MAX_DECOMPRESSED_CHUNK_SIZE` in `steam/cdn/depot_chunk.rs` and a unit test pins `MAX_MANIFEST_CHUNK_SIZE == MAX_DECOMPRESSED_CHUNK_SIZE as u64`. Unit tests cover one byte over each ceiling, the exact 1 GiB and 64 GiB boundaries and an empty file; the integration tests in `crates/steamkit-tests/tests/depot_manifest.rs` add manifest-level cases (file > 64 GiB rejected, chunk > 1 GiB rejected including a later chunk, legacy v4 crafted manifests, boundaries accepted). *The payload CRC is verified against the metadata* when the matching field is non-zero: `crc32fast` over the `u32` length prefix and the payload bytes (the same input `serialize` hashes) is compared with `crc_encrypted` for encrypted names or `crc_clear` otherwise (`verify_payload_crc`), and a mismatch is `Malformed`. *Manifest decode budgets* — before `prost` materialises the payload, `validate_protobuf_manifest_payload` walks the raw wire bytes (varints, field numbers `1..=2^29-1`, matching groups up to `PROTOBUF_MAX_GROUP_DEPTH = 100`, unknown fields skipped by `skip_protobuf_field`) and counts mappings and chunks while `check_manifest_budget` enforces `MAX_MANIFEST_FILE_MAPPINGS = 1_000_000`, `MAX_MANIFEST_CHUNKS = 10_000_000` and an estimated decoded-size cap of `MAX_MANIFEST_DECODED_SIZE = 256 MiB` (the larger of wire and decoded record sizes plus the serialized payload). `parse_binary_manifest` applies the same budget to legacy v4 manifests; any violation is `SteamError::Malformed`.
 
 #### `crates/steamkit/src/types/game_id.rs` — 179 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Types/GameID.cs`
@@ -1179,7 +1179,7 @@ as a line comment, matching Valve's own reference implementation (the C# comment
 explicitly). The C# text reader caps an unquoted token at 1024 characters and throws
 "ReadToken overflow"; the Rust has no cap. `read_null_term_string` uses
 `String::from_utf8_lossy`, so invalid UTF-8 becomes `U+FFFD` instead of failing the
-parse — the same as the C# `Encoding.UTF8` decoder. *Nesting is depth-bounded*: both recursive readers enforce `MAX_DEPTH = 256`, the text reader returning `SteamError::Malformed("RecursiveLoadFromBuffer: nesting too deep")` and the binary reader failing (`false`), so a hostile document cannot exhaust the stack. Binary documents are additionally bounded by `MAX_BINARY_ENTRIES` (65,536 entries), `MAX_BINARY_BYTES` (16 MiB of decoded name/value bytes) and `MAX_BINARY_STRING_LEN` (16 MiB per NUL-terminated string); `ByteReader::read_null_term_string` fails the parse at the string cap and any cap violation makes `try_read_as_binary` return `false`.
+parse — the same as the C# `Encoding.UTF8` decoder. *Nesting is depth-bounded*: both recursive readers enforce `MAX_DEPTH = 256`, the text reader returning `SteamError::Malformed("RecursiveLoadFromBuffer: nesting too deep")` and the binary reader failing (`false`), so a hostile document cannot exhaust the stack. Binary documents are additionally bounded by `MAX_BINARY_ENTRIES` (65,536 entries), `MAX_BINARY_BYTES` (16 MiB of decoded name/value bytes) and `MAX_BINARY_STRING_LEN` (16 MiB per NUL-terminated string); `ByteReader::read_null_term_string` fails the parse at the string cap and any cap violation makes `try_read_as_binary` return `false`. The text reader has no intrinsic entry or decoded-byte counter (unlike the binary reader): callers accepting peer text VDF pre-validate it at their own layer — the Web API client with `WEB_API_VDF_LIMITS` in `web_api.rs`, PICS with `PICS_KEY_VALUE_WIRE_GUARD` plus exact-size tree trimming in `steam_apps/callbacks.rs`.
 
 #### `crates/steamkit/src/types/manifest.rs` — 387 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Types/Manifest.cs` (the `internal sealed class
@@ -2063,7 +2063,7 @@ in release builds, so the observable behaviour is the same.
 * The broadcast channel is lossy by design: a receiver that lags behind gets
   `RecvError::Lagged` and misses messages. `BROADCAST_CAPACITY = 1024` is the ring size.
 
-#### `crates/steamkit/src/util/debug_network_listener.rs` — 159 lines
+#### `crates/steamkit/src/util/debug_network_listener.rs` — 330 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Util/DebugNetworkListener.cs`
 **Purpose:** Dumps every packet that goes over the wire to and from the CM server into a directory
 of raw `.bin` files, so that a session can be replayed and analysed offline. It is a debugging aid,
@@ -2076,14 +2076,17 @@ not a business-logic component.
 `AtomicU64` counter.
 
 * `NetHookNetworkListener::new(log)` creates `<exe dir>/nethook/<unix seconds>/` with
-  `std::fs::create_dir_all`, and logs `"Created nethook directory: {path}"` under the category
-  `"NetHook"`. This is the C# `AppContext.BaseDirectory` + `"nethook"` + `DateTimeToUnixTime
-  (DateTime.Now)` layout.
+  `create_private_dir_all` (`std::fs::DirBuilder` recursive, Unix mode `0o700`; on Windows the
+  directory inherits its parent's ACLs), and logs `"Created nethook directory: {path}"` under the
+  category `"NetHook"`. This is the C# `AppContext.BaseDirectory` + `"nethook"` +
+  `DateTimeToUnixTime(DateTime.Now)` layout.
 * `NetHookNetworkListener::with_path(path, log)` uses an existing directory and returns
   `SteamError::NotFound("{path} does not exist.")` when it is not a directory — the C# throws
   `DirectoryNotFoundException` with the same message.
-* `log_net_message(direction, msg_type, data)` writes the raw bytes with `std::fs::write`; a
-  write failure is logged, not propagated (the C# `File.WriteAllBytes` would throw).
+* `log_net_message(direction, msg_type, data)` writes the raw bytes with `write_private`
+  (`OpenOptions` write/create/truncate, Unix mode `0o600`; an existing file is also
+  `set_permissions(0o600)` before the data is written); a write failure is logged, not propagated
+  (the C# `File.WriteAllBytes` would throw).
 * `file_name(direction, msg_type)` produces the on-disk name:
   `"{number:03}_{direction}_{emsg_number}_k_EMsg{EMsgName}.bin"`, e.g.
   `001_in_2_k_EMsgClientLogon.bin`. The number is `message_number.fetch_add(1) + 1`, so it is
@@ -2101,6 +2104,14 @@ not a business-logic component.
   direction second, the two tools agree on the file layout without any further coordination.
   The analyzer's own test cases use the shorter `001_in_2_ProtoBuf.bin` shape, which shows that
   the trailing `_k_EMsg…` part is genuinely optional.
+* **Dumps are secret-bearing (Rust-only hardening).** The listener sits on the plaintext side of
+  the channel, so an outgoing `ClientLogOn` packet can contain the account password or access
+  token verbatim. On Unix the dump directory is created `0o700` and each file `0o600`; Windows
+  relies on the inherited directory ACLs. Dump files are never deleted automatically - remove the
+  dump directory when it is no longer needed. The `NetHookNetworkListener` doc comment says the
+  same, and unit tests cover the owner-only modes on Unix and the listener's dump writes on all
+  platforms. The builder/options bindings carry `#[cfg_attr(not(unix), allow(unused_mut))]` so
+  non-Unix builds stay warning-free.
 * **The EMsg number in the file name is the *unflagged* number.** The C# writes
   `(int)msgType` from the `EMsg` enum, which never carries the protobuf bit; the Rust writes
   `msg_type.value()`, likewise unflagged. The protobuf flag `0x8000_0000` is therefore *not*
@@ -2122,7 +2133,7 @@ not a business-logic component.
 * The directory name is the Unix timestamp of the moment the listener was created, so two
   listeners created in the same second share a directory. The C# has the same property.
 
-#### `crates/steamkit/src/util/hardware_utils.rs` — 618 lines
+#### `crates/steamkit/src/util/hardware_utils.rs` — 620 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Util/HardwareUtils.cs`
 **Purpose:** Collects the machine identity that Steam uses to recognise a machine, and builds the
 "well formed" machine `MessageObject` that the logon message carries.
@@ -2132,8 +2143,13 @@ not a business-logic component.
 
 `MachineInfoProvider::get_default_provider()` returns the provider for the current platform:
 `WindowsMachineInfoProvider` on Windows, `MacOSMachineInfoProvider` on macOS,
-`LinuxMachineInfoProvider` on Linux, `DefaultMachineInfoProvider` everywhere else. Each provider
-implements the `IMachineInfoProvider` trait (which lives outside `util/`, in
+`LinuxMachineInfoProvider` on Linux, `DefaultMachineInfoProvider` everywhere else. Only the
+selected provider is compiled per target: `WindowsMachineInfoProvider` and its
+`IMachineInfoProvider` impl are both `#[cfg(target_os = "windows")]`, because they call the
+`cfg(windows)`-gated `query_machine_guid` and `read_physical_mac_addresses` helpers (v1.4.0 left
+them ungated, which broke the Linux build with `E0425` - unresolved function calls in the
+`cfg(not(windows))` fallbacks; the gate is the v1.4.0 Linux build fix). Each provider implements
+the `IMachineInfoProvider` trait (which lives outside `util/`, in
 `steam/steam_client/configuration/i_machine_info_provider.rs`) with three methods:
 `machine_guid()`, `mac_address()` and `disk_id()`, each returning `Option<Vec<u8>>`.
 
@@ -4937,7 +4953,7 @@ trait shape is frozen by the porting contract §12.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_apps/callbacks.rs` — 2891 lines
+#### `crates/steamkit/src/steam/handlers/steam_apps/callbacks.rs` — 3289 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamApps/Callbacks.cs`
 **Purpose:** The callback family of the apps/packages handler. It covers everything Steam
 reports about a user's licences and about PICS (the package/app metadata service): the
@@ -4972,13 +4988,23 @@ fn` accessors, and an `impl CallbackMsg` block. The five that matter most:
   charged `PICSProductInfo::retained_bytes()` (its inline size, `PICS_PRODUCT_ENTRY_OVERHEAD`,
   `sha_hash` and `http_host`, and the recursive `key_value_retained_bytes` over its decoded
   tree); before handing a buffer to the decoder, `pics_key_value_wire_fits` requires
-  `wire_len <= remaining / PICS_KEY_VALUE_WIRE_GUARD` (40) unless the buffer is empty, and after
+  `wire_len <= remaining / PICS_KEY_VALUE_WIRE_GUARD` (56) unless the buffer is empty, and after
   decoding the entry must still fit in `remaining`. An entry that cannot fit is skipped,
   `truncated` is set, and the remaining entries are not decoded; list caps set the same flag.
   `retained_bytes` is recomputed from the fixed charge plus the kept products and the
   unknown-id capacities. Counting decoded nodes rather than the wire buffer keeps many tiny
-  entries from undercounting what they retain, while the 40× wire guard stops a small buffer
-  from triggering an over-budget decode.
+  entries from undercounting what they retain, while the 56× wire guard stops a small buffer
+  from triggering an over-budget decode. `key_value_retained_bytes` charges every child slot
+  `KEY_VALUE_NODE_CHARGE` (`2 * size_of::<KeyValue>()`, 144 bytes on 64-bit) and every non-empty
+  name/value string `max(2 * len, KEY_VALUE_STRING_MIN_BYTES)` (minimum 24 bytes) to cover `Vec`
+  growth slack and allocator size-class rounding, and `shrink_key_value_tree` trims every decoded
+  PICS/legacy binary/text tree and each guest-pass entry to exact size (`set_name`/`set_value`,
+  `children_mut().shrink_to_fit()`) before measuring. The wire guard is 56 because the smallest
+  binary entry is 3 wire bytes for one node slot (48×), the smallest text entry is 4 wire bytes
+  for a node slot plus two minimum strings (48×), and the text reader's transient staging (input
+  copy, decoded UTF-8, `Vec<char>`) adds up to 8×. The text `KeyValue` reader itself still has no
+  intrinsic entry/byte cap (only depth 256); PICS bounds it at the callback layer with the wire
+  guard, the trimming and the post-decode budget.
 * **`PICSChangesCallback`** — the change-number bookkeeping: `last_change_number`,
   `current_change_number`, the three `requires_full_*_update` flags and
   `BTreeMap<u32, PICSChangeData>` for the app and package changes. `PICSChangeData` is the
@@ -5010,7 +5036,7 @@ consumes it as it goes, while the Rust binary `KeyValue` reader buffers 4 KiB at
 would move the payload position far past the entry actually parsed, corrupting every entry
 after the first.
 
-**Bounds.** Every constructor copies at most a fixed amount of peer-supplied data. The PICS lists (`package_access_tokens`, `app_access_tokens`, `package_denied_tokens`, `app_denied_tokens`, `package_changes`, `app_changes`, `packages`, `apps`, `unknown_packageids`, `unknown_appids`) are truncated to `MAX_PICS_ENTRIES_PER_RESPONSE` = 16 384 — the PICS product budget, equal to the job manager's `MAX_RESULTS_PER_JOB` — and `PICSTokensCallback`, `PICSChangesCallback` and `PICSProductInfoCallback` expose `is_truncated()` so the apps handler can fail the request instead of silently using a partial set. `LicenseListCallback` keeps at most `MAX_LICENSE_LIST_ENTRIES` (4096) licences and bounds `purchase_country_code` to `MAX_COUNTRY_CODE_LEN` (32) chars; `FreeLicenseCallback` keeps at most `MAX_FREE_LICENSE_ENTRIES` (1024) granted apps and packages; `GameConnectTokensCallback` keeps the newest `MAX_GAME_CONNECT_TOKENS` (64) tokens that are at most `MAX_GAME_CONNECT_TOKEN_LEN` (1024) bytes, dropping oversized ones; `DepotKeyCallback` copies at most `MAX_DEPOT_KEY_LEN` (32) key bytes; `AppOwnershipTicketCallback` at most `MAX_APP_OWNERSHIP_TICKET_LEN` (1024) ticket bytes; PICS SHA hashes at most `MAX_PICS_SHA_LEN` (64) bytes and `PICSProductInfo::http_host` is dropped when longer than `MAX_HTTP_HOST_LEN` (256). The truncation helpers are `copy_bounded` and `pics_list_truncated`. `PICSChangesCallback` and `PICSTokensCallback` are otherwise unchanged: their entries are fixed-size (`PICSChangeData` triples, `u64` tokens, `u32` ids), so the 16 384-entry list cap bounds them by itself; only `PICSProductInfoCallback` retains variable-size decoded trees and therefore records `retained_bytes()`. The legacy KeyValue callbacks are budgeted separately: `MAX_CALLBACK_KEY_VALUE_WIRE_BYTES = 1 MiB` and `MAX_CALLBACK_KEY_VALUE_DECODED_BYTES = 4 MiB`; `decode_callback_binary_key_values` (used by `PurchaseResponseCallback`) and `decode_callback_text_key_values` (used by `PrivateBetaCallback`) drop an oversized buffer before decoding and return an empty `KeyValue` on oversize or malformed input, and `parse_guest_passes` reads at most 1 MiB of wire bytes, parses at most `MAX_GUEST_PASS_RESERVATION = 1024` entries and returns empty when the estimated decoded bytes exceed 4 MiB. This is Rust-only hardening — the C# copies the protobuf fields verbatim.
+**Bounds.** Every constructor copies at most a fixed amount of peer-supplied data. The PICS lists (`package_access_tokens`, `app_access_tokens`, `package_denied_tokens`, `app_denied_tokens`, `package_changes`, `app_changes`, `packages`, `apps`, `unknown_packageids`, `unknown_appids`) are truncated to `MAX_PICS_ENTRIES_PER_RESPONSE` = 16 384 — the PICS product budget, equal to the job manager's `MAX_RESULTS_PER_JOB` — and `PICSTokensCallback`, `PICSChangesCallback` and `PICSProductInfoCallback` expose `is_truncated()` so the apps handler can fail the request instead of silently using a partial set. `LicenseListCallback` keeps at most `MAX_LICENSE_LIST_ENTRIES` (4096) licences and bounds `purchase_country_code` to `MAX_COUNTRY_CODE_LEN` (32) chars; `FreeLicenseCallback` keeps at most `MAX_FREE_LICENSE_ENTRIES` (1024) granted apps and packages; `GameConnectTokensCallback` keeps the newest `MAX_GAME_CONNECT_TOKENS` (64) tokens that are at most `MAX_GAME_CONNECT_TOKEN_LEN` (1024) bytes, dropping oversized ones; `DepotKeyCallback` copies at most `MAX_DEPOT_KEY_LEN` (32) key bytes; `AppOwnershipTicketCallback` at most `MAX_APP_OWNERSHIP_TICKET_LEN` (1024) ticket bytes; PICS SHA hashes at most `MAX_PICS_SHA_LEN` (64) bytes and `PICSProductInfo::http_host` is dropped when longer than `MAX_HTTP_HOST_LEN` (256). The truncation helpers are `copy_bounded` and `pics_list_truncated`. `PICSChangesCallback` and `PICSTokensCallback` are otherwise unchanged: their entries are fixed-size (`PICSChangeData` triples, `u64` tokens, `u32` ids), so the 16 384-entry list cap bounds them by itself; only `PICSProductInfoCallback` retains variable-size decoded trees and therefore records `retained_bytes()`. The legacy KeyValue callbacks are budgeted separately: `MAX_CALLBACK_KEY_VALUE_DECODED_BYTES = 4 MiB` and a pre-decode wire gate `MAX_CALLBACK_KEY_VALUE_WIRE_BYTES = MAX_CALLBACK_KEY_VALUE_DECODED_BYTES / PICS_KEY_VALUE_WIRE_GUARD` (4 MiB / 56 = 74,898 bytes, replacing the former fixed 1 MiB cap, so a blob inside the gate can transiently allocate at most the decoded budget times the guard); `decode_callback_binary_key_values` (used by `PurchaseResponseCallback`) and `decode_callback_text_key_values` (used by `PrivateBetaCallback`) skip an over-gate buffer without decoding and return an empty `KeyValue` on oversize or malformed input, and `parse_guest_passes` applies the same gate to the remaining payload before decoding (returning empty), keeps the `.take(guard)` reader bound as defence in depth, parses at most `MAX_GUEST_PASS_RESERVATION = 1024` entries and returns empty when the estimated decoded bytes exceed 4 MiB. `CheckAppBetaPasswordCallback` keeps at most `MAX_BETA_PASSWORD_ENTRIES` (1024) entries, truncates each `betaname` to `MAX_BETA_NAME_LEN` (256) UTF-8 bytes with `truncate_utf8`, and bounds `betapassword` hex text with `bounded_beta_password_hex` to `MAX_BETA_PASSWORD_LEN * 2` bytes (4096 decoded bytes), cut on a UTF-8 boundary and to an even character count before `decode_hex_string`, so a long valid hex password is truncated rather than rejected. This is Rust-only hardening - the C# copies the protobuf fields verbatim.
 
 ---
 
@@ -5111,7 +5137,7 @@ logged as a warning and the ticket is returned anyway, because it validates serv
 `BeginAuthSession`. The waiters are `tokio::sync::Notify` rather than
 `TaskCompletionSource<bool>`. `combine_tickets` pads a Web API ticket to exactly 2560 bytes
 (`WEB_API_TICKET_SIZE`) and fills the padding with random bytes, because the C# leaves
-uninitialised heap memory there. `CheckAppBetaPasswordCallback::from_packet` decodes each beta password from hex and returns an error on malformed input, which the client turns into a disconnect like the C# `Convert.FromHexString` exception.
+uninitialised heap memory there. `CheckAppBetaPasswordCallback::from_packet` decodes each beta password from hex and returns an error on malformed input, which the client turns into a disconnect like the C# `Convert.FromHexString` exception; before decoding it keeps at most `MAX_BETA_PASSWORD_ENTRIES` (1024) entries, truncates `betaname` to `MAX_BETA_NAME_LEN` (256) UTF-8 bytes (`truncate_utf8`), and truncates `betapassword` hex text to `MAX_BETA_PASSWORD_LEN * 2` bytes (4096 decoded bytes) on a UTF-8 boundary and to an even character count (`bounded_beta_password_hex`), so an over-long valid password decodes truncated instead of failing the response.
 
 ---
 
@@ -5197,7 +5223,7 @@ that the C#'s `GetServersForSteamPipe` is the alternative to the web API's
 `ContentServerDirectoryService.Load` — the same data over the CM connection instead of over
 HTTPS.
 
-#### `crates/steamkit/src/steam/handlers/steam_friends/callbacks.rs` — 2029 lines
+#### `crates/steamkit/src/steam/handlers/steam_friends/callbacks.rs` — 2449 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamFriends/Callbacks.cs`
 **Purpose:** The callback family of the friends handler. It covers three overlapping
 conversations: the **friend list** (who is my friend, what is their relationship, what is their
@@ -5256,7 +5282,7 @@ sent from another instance), `FriendAddedCallback`, `ChatMsgCallback`,
   reads only the extended header and `MsgClientChatEnter` to obtain the chat id without copying
   the payload or decoding members; `StateChangeDetails` keeps a `member_info` only when
   `read_from_stream` succeeded.
-* **Peer-supplied strings and blobs are bounded (Rust-only hardening).** `PersonaStateCallback` truncates `name`, `clan_tag` and `game_name` to `MAX_PERSONA_NAME_LEN`/`MAX_GAME_NAME_LEN` (256 bytes, on a character boundary via `truncate_str`) and copies at most `MAX_AVATAR_HASH_LEN` (512) bytes of `avatar_hash` and `MAX_GAME_DATA_BLOB_LEN` (4096) bytes of `game_data_blob`; `FriendsListCallback` keeps at most `MAX_FRIENDS_LIST_ENTRIES` (50 000) entries; `PersonaChangeCallback` truncates its `name` to 256 bytes. The cache copy is truncated the same way in `steam_friends.rs`.
+* **Peer-supplied strings and blobs are bounded (Rust-only hardening).** `PersonaStateCallback` truncates `name`, `clan_tag` and `game_name` to `MAX_PERSONA_NAME_LEN`/`MAX_GAME_NAME_LEN` (256 bytes, on a character boundary via `truncate_str`) and copies at most `MAX_AVATAR_HASH_LEN` (512) bytes of `avatar_hash` and `MAX_GAME_DATA_BLOB_LEN` (4096) bytes of `game_data_blob`; `FriendsListCallback` keeps at most `MAX_FRIENDS_LIST_ENTRIES` (50 000) entries; `PersonaChangeCallback` truncates its `name` to 256 bytes. The cache copy is truncated the same way in `steam_friends.rs`. Every other constructor with peer text is capped too: `ProfileInfoCallback` truncates `real_name`, `city_name`, `state_name`, `country_name` and `headline` to `MAX_PROFILE_INFO_TEXT_LEN` (4096) and `summary` to `MAX_PROFILE_SUMMARY_LEN` (64 KiB); `ClanEvent::new` truncates `headline` to `MAX_CLAN_EVENT_HEADLINE_LEN` (256); `ClanStateCallback` truncates `clan_name` to `MAX_CLAN_NAME_LEN` (256), takes at most `MAX_AVATAR_HASH_LEN` bytes of `sha_avatar` and at most `MAX_CLAN_EVENTS` (1024) `events` and `announcements`; `FriendAddedCallback` truncates `persona_name` to `MAX_PERSONA_NAME_LEN` (256); `FriendMsgCallback`, `FriendMsgEchoCallback` and `ChatMsgCallback` truncate the message body to `MAX_CHAT_MESSAGE_LEN` (4096); `FriendMsgHistoryCallback::new` keeps at most `MAX_FRIEND_MSG_HISTORY` (1024) messages and truncates each to `MAX_CHAT_MESSAGE_LEN`; `ChatEnterCallback` and `ChatInviteCallback` truncate `chat_room_name` to `MAX_CHAT_ROOM_NAME_LEN` (256). All of these constants except `MAX_CHAT_ROOM_NAME_LEN` (local to `callbacks.rs`) live in `steam_friends.rs` as `pub(super)`.
 
 ---
 
@@ -5303,7 +5329,7 @@ the map. The local user's SteamID is only known once a `ClientFriendsList` arriv
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_friends/steam_friends.rs` — 1442 lines
+#### `crates/steamkit/src/steam/handlers/steam_friends/steam_friends.rs` — 1463 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamFriends/SteamFriends.cs`
 **Purpose:** Everything that involves other people on the Steam network: the friend and clan
 lists, the local persona name and state, friend requests, direct messages, and chat rooms
@@ -5340,7 +5366,11 @@ client or to the cache:
   requested through `request_friend_info`), at most `MAX_PERSONA_STATE_ENTRIES = 10 000` per
   message, and peer-supplied data is truncated on both the cache and the callback path:
   `MAX_PERSONA_NAME_LEN = 256` (player name, clan tag), `MAX_AVATAR_HASH_LEN = 512`,
-  `MAX_GAME_NAME_LEN = 256` and `MAX_GAME_DATA_BLOB_LEN = 4096`.
+  `MAX_GAME_NAME_LEN = 256` and `MAX_GAME_DATA_BLOB_LEN = 4096`. The module also declares the
+  callback caps used by `callbacks.rs`: `MAX_PROFILE_INFO_TEXT_LEN = 4096`,
+  `MAX_PROFILE_SUMMARY_LEN = 64 KiB`, `MAX_CHAT_MESSAGE_LEN = 4096`, `MAX_CLAN_NAME_LEN = 256`,
+  `MAX_CLAN_EVENT_HEADLINE_LEN = 256`, `MAX_CLAN_EVENTS = 1024`, `MAX_FRIEND_MSG_HISTORY = 1024`
+  (`MAX_CHAT_ROOM_NAME_LEN = 256` is local to `callbacks.rs`).
 * `ClientFriendsList` → `handle_friends_list`, which sets the local user's SteamID, clears the
   lists on a non-incremental update, classifies every entry as an individual or a clan,
   updates the relationships in the cache, removes the friends and clans whose relationship
@@ -5609,7 +5639,7 @@ that ignores the persona name and the metadata.
 
 ---
 
-#### `crates/steamkit/src/steam/handlers/steam_matchmaking/steam_matchmaking.rs` — 2666 lines
+#### `crates/steamkit/src/steam/handlers/steam_matchmaking/steam_matchmaking.rs` — 2806 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Handlers/SteamMatchmaking/SteamMatchmaking.cs`
 **Purpose:** Creating, joining, leaving, listing and updating Steam lobbies — the modern
 matchmaking service (`ClientMMS*` messages).
@@ -5619,7 +5649,7 @@ DashMap<JobID, PendingLobbyRequest>, lobby_cache: LobbyCache, joined_lobbies:
 DashMap<SteamID, u32> }`, where `PendingLobbyRequest` records a `get_lobby_list` (`app_id`,
 `max_lobbies`), `get_lobby_data` (`app_id`, `lobby_steam_id`), `join_lobby` (`app_id`,
 `lobby_steam_id`) or `leave_lobby` (`app_id`, `lobby_steam_id`) call until its response arrives,
-and `joined_lobbies` maps each lobby the local user created or successfully joined to its app id.
+and `joined_lobbies` maps each lobby the local user created or successfully joined to its app id, capped at `MAX_JOINED_LOBBIES = 256`.
 
 The public API is eight async methods plus one sync one:
 
@@ -5649,8 +5679,9 @@ updates the cache and posts the matching callback.
 **Notes and gotchas:**
 
 * **The pending lobby-request registry and lobby-data gate.** `get_lobby_list`, `get_lobby_data`, `join_lobby` and `leave_lobby` record their request in `pending_lobby_requests` (with a `PendingLobbyGuard` that removes the entry on error or cancellation); the response is processed only when it matches the recorded `job_id` and request kind, and the entry is consumed when the matching response arrives, so an unsolicited `GetLobbyList`/`JoinLobby`/`LeaveLobby` response cannot grow the cache or post a callback. `ClientMMSLobbyData` is accepted either as the reply to a matching pending `GetLobbyData` request (same lobby id; app id from the request) or for a lobby in `joined_lobbies` (app id from the tracked membership); the body's `app_id` is unused, so a cached-but-unjoined lobby cannot be rewritten.
-* **Join and leave responses are bound to the requested ids, not the peer's.** `handle_join_lobby_response` takes `app_id` and `lobby_steam_id` from the pending `JoinLobby` entry — never from `body.app_id` / `body.steam_id_lobby` — and keys the cached `Lobby` and the `JoinLobbyCallback` lobby on them; a successful create (matching create request) or join (`EChatRoomEnterResponse::Success`) records `(lobby_steam_id, app_id)` in `joined_lobbies`, and `handle_leave_lobby_response` removes it and clears the cache entry for the pending `LeaveLobby`'s `app_id`/`lobby_steam_id` on success. The body's member list is truncated to `MAX_LOBBY_MEMBERS` (1024), persona names are truncated to `MAX_PERSONA_NAME_LEN` (256) bytes and per-message raw metadata is capped at `MAX_METADATA_BYTES_PER_MESSAGE = 1 MiB`; `create_lobby`'s owner name and the lobby-data member names are truncated the same way.
+* **Join and leave responses are bound to the requested ids, not the peer's.** `handle_join_lobby_response` takes `app_id` and `lobby_steam_id` from the pending `JoinLobby` entry — never from `body.app_id` / `body.steam_id_lobby` — and keys the cached `Lobby` and the `JoinLobbyCallback` lobby on them; a successful create (matching create request) or join (`EChatRoomEnterResponse::Success`) records `(lobby_steam_id, app_id)` in `joined_lobbies` through `track_joined_lobby` (capped at `MAX_JOINED_LOBBIES = 256`), and `handle_leave_lobby_response` removes it and clears the cache entry for the pending `LeaveLobby`'s `app_id`/`lobby_steam_id` on success. The body's member list is truncated to `MAX_LOBBY_MEMBERS` (1024), persona names are truncated to `MAX_PERSONA_NAME_LEN` (256) bytes and per-message raw metadata is capped at `MAX_METADATA_BYTES_PER_MESSAGE = 1 MiB`; `create_lobby`'s owner name and the lobby-data member names are truncated the same way.
 * **Peer-supplied counts and sizes are capped.** A lobby-list response caches and returns at most `MAX_LOBBIES_PER_RESPONSE = 1000` lobbies, a lobby-data or join response reads at most `MAX_LOBBY_MEMBERS = 1024` members, and `LobbyCache` keeps at most `MAX_LOBBIES_PER_APP = 4096` lobbies per app and enforces `MAX_LOBBY_MEMBERS` / the lobby's own `max_members` on every member insertion. Each lobby/member metadata map is capped at `MAX_METADATA_PAIRS = 4096` pairs and `MAX_METADATA_BYTES = 64 KiB`, and each lobby-list/join/lobby-data message at `MAX_METADATA_BYTES_PER_MESSAGE = 1 MiB` of raw member metadata.
+* **Joined-lobby membership is capped.** `track_joined_lobby` inserts only while `joined_lobbies.len() < MAX_JOINED_LOBBIES` (256); a lobby already tracked is still accepted, so a repeat join of a known lobby succeeds at the cap. A create or join response past the cap still completes its job and posts its callback, but the lobby is not tracked as joined, so unsolicited `ClientMMSLobbyData` and member updates for it are ignored. Leaving a tracked lobby frees a slot.
 * **The pending-manipulation table.** The C# stores the request body in a
   `ConcurrentDictionary<JobID, IExtensible>` and casts it back to the concrete protobuf type
   when the response arrives. Rust cannot downcast a trait object back to a concrete type, so
@@ -6215,7 +6246,7 @@ Three provided (defaulted) aliases exist: `load_servers` and `resolve_servers` b
 - **The C# does the work on a thread pool** (`Task.Run`); the Rust uses `tokio::fs`, which dispatches to the blocking pool.
 - **The Rust catches every I/O error, the C# only `IOException`.** Permission errors and the like are `IOException`s on both platforms, so the observable difference is minimal.
 
-#### `crates/steamkit/src/steam/discovery/isolated_storage_server_list_provider.rs` — 766 lines
+#### `crates/steamkit/src/steam/discovery/isolated_storage_server_list_provider.rs` — 765 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/Discovery/IsolatedStorageServerListProvider.cs`
 **Purpose:** Persists the server list in a per-user store, so that two applications using the library do not fight over the same cache file.
 **How it works:** The struct is `{ filename: PathBuf }`; `new()` uses `default_filename()`, which resolves to `<temp dir>/steamkit/serverlist.protobuf` (`FILE_NAME = "serverlist.protobuf"`, `DIRECTORY_NAME = "steamkit"`, joined onto `std::env::temp_dir()`, falling back to `"."` when the temp dir is empty). `Default` delegates to `new()`. On read, `read_server_list` on Unix first calls `cache_owner_is_current_user()`: the parent must be a real directory (not a symlink) owned by the current uid and not writable by group or others (`private_directory_uid`, with ownership probed without `unsafe` by creating a `create_new` probe file in `std::env::temp_dir()` — not inside the cache directory, so an owned read-only `0o500` private directory can still be verified — and reading its uid), and the cache file must be a regular file owned by the same uid; a foreign or unsafe path fails closed to an empty list. It then uses the shared `read_server_list_file` reader, protobuf codec, caps and fail-closed semantics (`NotAFile`, `TooLarge`, `Io`, corrupt → warning + empty list; at most `MAX_SERVER_LIST_ENTRIES` entries). On write it creates the parent with `tokio::fs::create_dir_all`; on Unix it then requires a real directory owned by the current user (`owned_directory_uid`) and a successful `set_permissions(…, 0o700)` (a refusal or failed chmod logs a warning and returns `Ok(())` without writing). Windows keeps the previous per-user temp directory behaviour. The `IServerListProvider` impl reports the file's modification time as the refresh timestamp.
@@ -6255,6 +6286,8 @@ Three provided (defaulted) aliases exist: `load_servers` and `resolve_servers` b
 #### 5.2 `cdn/` — content servers, manifests and chunks
 
 The CDN module downloads game content from Steam's Steampipe servers. It has four responsibilities: talking HTTP to a content server (`client.rs`), knowing what a content server is (`server.rs`), decrypting and decompressing a downloaded chunk (`depot_chunk.rs`), and optionally routing the traffic through a LAN cache (`client_lancache.rs`).
+
+Manifest decoding bounds both the structure (`1,000,000` mappings, `10,000,000` chunks, a 256 MiB estimated decoded size) and the declared sizes (`MAX_MANIFEST_FILE_SIZE = 64 GiB` per file, `MAX_MANIFEST_CHUNK_SIZE = 1 GiB` per chunk, equal to the public `MAX_DECOMPRESSED_CHUNK_SIZE`); chunk decompression is capped at the expected length under that same 1 GiB ceiling.
 
 The C# spells the module `SteamKit2.CDN` and splits the client across two files (`Client.cs` and `ClientLancache.cs`) because C# has partial classes. Rust has no partial classes, so the port puts the Lancache members in their own file and attaches them with a second `impl Client` block — the same trick is used for `discovery`, where the C#'s `partial` classes are split the same way.
 
@@ -6301,7 +6334,7 @@ The C# spells the module `SteamKit2.CDN` and splits the client across two files 
 - **`host` and `v_host` are separate in the data model but identical in the two constructors.** The C#'s directory service is what sets them apart: `Host` is the machine to connect to, `VHost` is the name to put in the URL and the `Host` header.
 - **The C#'s `Server` is `sealed` and mutable;** the Rust's is `Clone` and immutable from the outside.
 
-#### `crates/steamkit/src/steam/cdn/depot_chunk.rs` — 804 lines
+#### `crates/steamkit/src/steam/cdn/depot_chunk.rs` — 812 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/CDN/DepotChunk.cs`
 **Purpose:** Decrypts and decompresses a single depot chunk, and verifies the result against the chunk metadata that came with the depot manifest.
 **How it works:**
@@ -6321,7 +6354,7 @@ A chunk has no header of its own; its metadata (the SHA-1 chunk id, the Adler32 
 
 *`DepotChunk::process(info: &ChunkData, data: &[u8], destination: &mut [u8], depot_key: &[u8]) -> Result<usize, SteamError>`*:
 
-1. `info.uncompressed_length` is converted with `usize::try_from` (a value that does not fit in memory is `SteamError::InvalidArgument("The chunk UncompressedLength (N) does not fit in memory on this platform.")`) and must not exceed `MAX_DECOMPRESSED_CHUNK_SIZE` (**1 GiB**), otherwise `SteamError::Decompression("The chunk UncompressedLength (N) exceeds the maximum allowed size of 1073741824 bytes.")`. `destination.len()` must be at least that expected length, otherwise `SteamError::InvalidArgument`.
+1. `info.uncompressed_length` is converted with `usize::try_from` (a value that does not fit in memory is `SteamError::InvalidArgument("The chunk UncompressedLength (N) does not fit in memory on this platform.")`) and must not exceed the `pub const MAX_DECOMPRESSED_CHUNK_SIZE` (**1 GiB**, documented as the shared per-chunk decompressed ceiling for embedders that allocate from `ChunkData::uncompressed_length`, and mirrored by `MAX_MANIFEST_CHUNK_SIZE` at manifest decode), otherwise `SteamError::Decompression("The chunk UncompressedLength (N) exceeds the maximum allowed size of 1073741824 bytes.")`. `destination.len()` must be at least that expected length, otherwise `SteamError::InvalidArgument`.
 2. `depot_key.len()` must be exactly 32 (`DEPOT_KEY_SIZE`), otherwise `SteamError::InvalidArgument("Tried to decrypt depot chunk with non 32 byte key!")`. The C# only asserts this in a `DebugLog.Assert`, i.e. in debug builds.
 3. `data.len()` must be at least 16 (`AES_BLOCK_SIZE`), otherwise `SteamError::Malformed`.
 4. The cipher is `aes::Aes256` with the depot key as the raw 256-bit key. **The IV is derived by decrypting the first 16 bytes of the input with AES in ECB mode**: `cipher.decrypt_block(&mut block)` over `data[..16]`. This is the "key derivation" step of the format — the depot key is used directly as the AES key, and the IV is stored encrypted under that same key.
@@ -6343,7 +6376,7 @@ A chunk has no header of its own; its metadata (the SHA-1 chunk id, the Adler32 
 - **`DecryptCbc` vs `decrypt_padded_mut`.** The C#'s `aes.DecryptCbc(input, iv, buffer, PaddingMode.PKCS7)` returns the plaintext length and removes the padding in one step. The Rust's `decrypt_padded_mut::<Pkcs7>` does the same but returns a borrow into the buffer, which is why the plaintext length has to be captured before the borrow ends.
 - **The key length check is a hard error in Rust and a debug-only assert in C#.** A 16-byte key would have been silently accepted by a release build of the C#.
 - **`destination` must be at least `uncompressed_length`**, not `compressed_length`: with a depot key the output is the *decompressed* chunk. The callers in `cdn/client.rs` enforce this before the download starts.
-- **The chunk path does not use `VZstdUtil::decompress` or `ZipUtil::decompress`.** Both have their own 64 MiB ceilings, which are too small for a depot chunk; `decompress_vzstd_capped` and `decompress_pkzip_capped` instead cap output at `min(container declaration, expected_length)` under the 1 GiB `MAX_DECOMPRESSED_CHUNK_SIZE` ceiling on the manifest's `uncompressed_length`. A hostile manifest cannot request a >1 GiB decompression, and a hostile compressed chunk cannot inflate past the small expected length — the zstd window log is bounded to the output size and both decoders read through `take(limit + 1)` to detect over-inflation before copying into `destination`. The VZip branch pre-reads the frame with `VZipUtil::read_frame(buffer, VZIP_VERSION)`, rejects a declared size different from `expected_length` with `SteamError::Decompression` before any LZMA decode, and passes `destination[..expected_length]`. This is Rust-only hardening: the C# hands the chunk to `ZstdSharp`/`ZipArchive` with no ceiling.
+- **The chunk path does not use `VZstdUtil::decompress` or `ZipUtil::decompress`.** Both have their own 64 MiB ceilings, which are too small for a depot chunk; `decompress_vzstd_capped` and `decompress_pkzip_capped` instead cap output at `min(container declaration, expected_length)` under the 1 GiB `MAX_DECOMPRESSED_CHUNK_SIZE` ceiling on the manifest's `uncompressed_length`; that constant is public and the same ceiling is enforced earlier at manifest decode (`MAX_MANIFEST_CHUNK_SIZE` in `types/depot_manifest.rs`). A hostile manifest cannot request a >1 GiB decompression, and a hostile compressed chunk cannot inflate past the small expected length — the zstd window log is bounded to the output size and both decoders read through `take(limit + 1)` to detect over-inflation before copying into `destination`. The VZip branch pre-reads the frame with `VZipUtil::read_frame(buffer, VZIP_VERSION)`, rejects a declared size different from `expected_length` with `SteamError::Decompression` before any LZMA decode, and passes `destination[..expected_length]`. This is Rust-only hardening: the C# hands the chunk to `ZstdSharp`/`ZipArchive` with no ceiling.
 
 #### `crates/steamkit/src/steam/cdn/client.rs` — 1055 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/CDN/Client.cs` (the first half; the Lancache half is `ClientLancache.cs`)
@@ -6363,7 +6396,7 @@ A chunk has no header of its own; its metadata (the SHA-1 chunk id, the Adler32 
 3. `send_request` performs the request under a `tokio::time::timeout(request_timeout)`; a non-2xx status becomes `SteamError::Other("Response status code does not indicate success: {status}")`.
 4. `read_body_capped(response, MAX_MANIFEST_SIZE as u64)` reads the body under `tokio::time::timeout(response_body_timeout)`: a declared `Content-Length` above the cap is `SteamError::Malformed("Response Content-Length … exceeds the maximum allowed size of … bytes.")` before any byte is read, and the chunks are accumulated by `CappedBody`, which fails with `SteamError::Malformed("Response body exceeds the maximum allowed size of … bytes.")` if the stream would pass the cap (the capacity hint is clamped to the cap too).
 5. `extract_first_zip_entry(&body)` inflates the manifest: the manifest is a ZIP archive with exactly one entry.
-6. `DepotManifest::deserialize(&manifest_data)` parses it.
+6. `DepotManifest::deserialize(&manifest_data)` parses it; `validate_chunk_layout` rejects a manifest declaring a file over `MAX_MANIFEST_FILE_SIZE` (64 GiB) or a chunk over `MAX_MANIFEST_CHUNK_SIZE` (1 GiB) with `SteamError::Malformed`, before the names are decrypted or any embedder sizes a buffer from `uncompressed_length`.
 7. When a depot key was supplied, `depot_manifest.decrypt_filenames(depot_key)` decrypts the file names.
 
 *`download_depot_chunk_async(depot_id, chunk, server, destination, depot_key, proxy_server, cdn_auth_token)`*:
@@ -6436,12 +6469,12 @@ There are two "interfaces" in the C# sense, and they are what the task means by 
 **How it works:** `pub mod content_server_directory_service; pub mod steam_configuration_web_api_extensions; pub mod steam_directory; pub mod web_api; pub mod web_api_request_exception;`
 **Notes and gotchas:** `steam_directory.rs` and `content_server_directory_service.rs` are the two "service" helpers; `web_api.rs` is the transport; `steam_configuration_web_api_extensions.rs` is the glue to `SteamConfiguration`; `web_api_request_exception.rs` is the error type.
 
-#### `crates/steamkit/src/steam/webapi/web_api.rs` — 1012 lines
+#### `crates/steamkit/src/steam/webapi/web_api.rs` — 1780 lines
 **C# counterpart:** `SteamKit2/SteamKit2/Steam/WebAPI/WebAPI.cs`
 **Purpose:** The transport for the Steam Web API: builds the request URL, encodes the arguments, performs the request under a timeout, and decodes the response as VDF (`KeyValue`) or protobuf.
 **How it works:**
 
-*Constants.* `DEFAULT_BASE_ADDRESS = "https://api.steampowered.com/"`, `DEFAULT_TIMEOUT = Duration::from_secs(100)` and `MAX_WEB_API_RESPONSE_SIZE: u64 = 64 MiB` (the largest response body accepted). `WebAPI::default_base_address()` parses the constant (a parse failure is impossible, so it is `expect`ed) and `WebAPI::default_timeout()` returns the timeout.
+*Constants.* `DEFAULT_BASE_ADDRESS = "https://api.steampowered.com/"`, `DEFAULT_TIMEOUT = Duration::from_secs(100)`, `MAX_WEB_API_RESPONSE_SIZE: u64 = 64 MiB` (the largest response body accepted) and `WEB_API_VDF_LIMITS: VdfLimits` — the budgets a VDF body must fit before it reaches the text KeyValues reader: `wire_bytes` 16 MiB, `entries` 65 536, `bytes` 16 MiB of decoded name/value bytes and `depth` 256 (the binary reader's entry/byte caps and the text reader's depth cap; the wire cap bounds the text reader's `Vec<char>` staging at four bytes per input byte). `WebAPI::default_base_address()` parses the constant (a parse failure is impossible, so it is `expect`ed) and `WebAPI::default_timeout()` returns the timeout.
 
 *Escaping.* `uri_unreserved()` builds the character set that `System.Uri.EscapeDataString` leaves untouched — `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~` — out of `percent_encoding`'s `NON_ALPHANUMERIC`, and caches it in a `OnceLock<AsciiSet>` because `percent_encoding` ships no constant for exactly that set. `escape_data_string(value)` applies it. `url_encode_bytes(bytes)` is the counterpart of `HttpUtility.UrlEncode` for a `byte[]`: every byte becomes `%XX` with upper-case hex.
 
@@ -6467,7 +6500,7 @@ pub type WebApiArgs = Vec<WebApiArgument>;
 
 *The call methods.*
 
-- `call(func, version, args)` — a GET in the `vdf` format; the response is parsed with `KeyValue::read_as_text` and a parse failure becomes `SteamError::Malformed("An internal error occurred when attempting to parse the response from the WebAPI server. This can indicate a change in the VDF format. …")`.
+- `call(func, version, args)` — a GET in the `vdf` format; the response goes through `parse_vdf_response`, which pre-validates it against `WEB_API_VDF_LIMITS` with a non-allocating guard (`check_vdf_response`, `guard_vdf_document` / `guard_vdf_children`, `VdfBudget`, a tokenizer mirroring the text reader's BOMs, lossy UTF-8, comments, quotes, escapes, `[cond]` and braces) before calling `KeyValue::read_as_text`; a guard overrun or parse failure becomes `SteamError::Malformed("An internal error occurred when attempting to parse the response from the WebAPI server. This can indicate a change in the VDF format. …")`.
 - `call_with_method(method, func, version, args)` — the same, with an explicit HTTP method.
 - `call_protobuf<T>(method, func, version, args)` — a request in the `protobuf_raw` format; the body is decoded with `T::decode` (`T: prost::Message + Default`). The C#'s `CallProtobufAsync<T>` is the counterpart.
 - `call_protobuf_with_request<TResponse, TRequest>(method, func, request, version, extra_args)` — the request message is serialised with `prost`, base64-encoded and sent as the `input_protobuf_encoded` argument. Extra arguments are appended, skipping any whose name is already present. The result code is read from the **`x-eresult` response header** and defaults to `EResult::Invalid` when the header is missing or unparsable. The C#'s `CallProtobufAsync<TResponse, TRequest>` is the counterpart.
@@ -6484,6 +6517,7 @@ pub type WebApiArgs = Vec<WebApiArgument>;
 
 - **No dynamic dispatch.** The C#'s `TryInvokeMember` parses the member name with `(?<name>[a-zA-Z]+)(?<version>[0-9]*)` (so `GetCMListForConnect001` means version 1), flattens `IEnumerable` arguments into `name[0]`, `name[1]`, …, and treats an argument literally named `method` as the HTTP method. The Rust caller must pass the method name, the version and the argument list explicitly. This is the single largest API-shape difference in the port.
 - **The per-request timeout covers the headers and the body, and the body is capped.** `call_internal` wraps `request.send()` in the per-call timeout, and `read_capped_response_body` wraps the chunked body read in the same `self.timeout()`, so a slow body or a slow chunk stream times out with `SteamError::Timeout` instead of hanging until the `reqwest` client's own timeout. A body (declared or actual) above `MAX_WEB_API_RESPONSE_SIZE` (64 MiB) is `SteamError::Malformed`; the capacity hint is clamped to the cap. The C#'s `HttpClient.Timeout` also covers the whole operation, but it has no response-size ceiling.
+- **VDF responses are pre-validated without allocating.** `check_vdf_response` decodes the body through `VdfChars` (`LossyUtf8Chars` / `Utf16Chars`, no allocation) and walks it with `guard_vdf_document` / `guard_vdf_children`, charging entries, decoded name/value bytes and nesting depth before `KeyValue::read_as_text` runs; a body over 16 MiB wire, 65 536 entries, 16 MiB decoded bytes or depth 256 is `SteamError::Malformed` with the Web API's surrounding message. The text reader in `types/key_value.rs` still has no intrinsic entry/byte cap (out of scope); the Web API VDF path is bounded at the client layer.
 - **The C#'s `Interface.Call` throws `TimeoutException`**; the Rust returns `SteamError::Timeout`.
 - **The base address cannot be set on the client.** The C# assigns `client.BaseAddress = config.WebAPIBaseAddress` on the `HttpClient`; a `reqwest::Client` is immutable once built, so the base address travels on the interface and the URL is built with `Url::join`.
 - **The `format` check differs from the C#** (see step 1 above): the Rust compares against the format the call actually needs, the C# always compares against `"vdf"`.
@@ -7886,6 +7920,16 @@ sample hands the initial `LoginSvg` to its refresh task, so a refreshed challeng
 deletes the previous file immediately; when the refresh task ends (session end, `QrLogon::cancel`
 or scan timeout) its guard drops the last file and directory.
 
+**The live CDN checks treat the manifest as peer data.** `901_live_cdn.rs` and
+`902_live_account.rs` (Rust-only live checks that download a free depot and check every file
+against its manifest) refuse a file whose declared `total_size` exceeds `MAX_SAMPLE_FILE_SIZE`
+(64 MiB) or a chunk whose `uncompressed_length` exceeds `MAX_SAMPLE_CHUNK_SIZE` (64 MiB)
+(`checked_file_size`, `chunk_buffer`; both check `usize::try_from` before allocating), and hash
+each chunk into a per-chunk SHA-1 instead of pre-sizing a whole-file buffer from the manifest.
+`download_file` also checks chunk-offset contiguity, `checked_add` offset overflow, a write
+larger than the chunk buffer, and that the chunks cover exactly `total_size`. Each binary has
+unit tests for the size helpers.
+
 Fifteen binaries - the fourteen ports plus the Rust-only `900_live_check`: six executed,
 nine compiled but not run.
 `001_authentication_with_qr_code` performed the port's first credentialed login. That run
@@ -8354,13 +8398,16 @@ It prints no token, no key and no SteamID, only counts and results. It needs a p
 with the Steam mobile app, so it cannot run in CI. The first run (2026-10-23) passed all
 nine checks (§15.1).
 
-##### `crates/steamkit-samples/src/bin/999_test_bed.rs` - 101 lines
+##### `crates/steamkit-samples/src/bin/999_test_bed.rs` - 148 lines
 **C# counterpart:** `Samples/999_TestBed/Program.cs`
 **Purpose:** A test bed to nethook various packets for later use in tests.
-**How it works:** takes **no arguments**. It attaches a
-`NetHookNetworkListener` with `steam_client.set_debug_network_listener(...)`,
-fetches the `SteamUser` and `SteamApps` handlers, and on `ConnectedCallback`
-calls `steam_user.log_on_anonymous()`. On `LoggedOnCallback` it requests the
+**How it works:** takes no required arguments; `--nethook` opts in to the packet dumper
+(`dumper_enabled(args)` matches the flag exactly). Only with `--nethook` does it attach a
+`NetHookNetworkListener` with `steam_client.set_debug_network_listener(...)`, after printing a
+warning that dumps are written in plaintext next to the executable and may contain credentials
+(Unix `0o700` directory, `0o600` files, never deleted); without the flag it prints a hint that the
+dumper is disabled and how to enable it. It fetches the `SteamUser` and `SteamApps` handlers, and
+on `ConnectedCallback` calls `steam_user.log_on_anonymous()`. On `LoggedOnCallback` it requests the
 product info of app 480 (Spacewar) twice - once with `pics_get_product_info(
 Some(&request), None, false)` and once with `true` as the last argument - and
 then logs off. The main loop is
@@ -8383,7 +8430,10 @@ frequently refuses anonymous logons from datacentre IP ranges); the C# handles
 `EMsg.ClientServerUnavailable` exactly the same way, by logging and
 disconnecting. The whole exchange was decoded with the port's own
 `steamkit-nethook-analyzer`, which is itself the proof that the analyzer works.
-The nethook dump files that the listener writes contain the machine id.
+The nethook dumper is opt-in (`--nethook`); with it enabled, the dump files contain the machine id -
+and, for a credentialed logon, the password or access token in plaintext. On Unix the dump directory is created `0o700`
+and each dump file `0o600` (Windows inherits the directory's ACLs), and the files are never
+deleted automatically.
 
 **That capture is a record of one run, not a statement about the transports
 today.** It was taken when the websocket transport had just been wired up, which
@@ -8597,7 +8647,7 @@ test result: ok. 332 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out
 ```
 
 **332 passed, 0 failed, 5 ignored** when this section was written. The current
-suite is **981 passed, 0 failed, 4 ignored across 78 binaries** (measured
+suite is **1044 passed, 0 failed, 4 ignored across 78 binaries** (measured
 2026-11-04); the breakdown below explains the composition, not the current total.
 At the time, the arithmetic reconciled exactly:
 
@@ -8873,7 +8923,7 @@ match on the error variant the port reports.
 zeroed-buffer bug (the IV was decrypted from a zeroed `iv` instead of
 `data[..16]`) and the `lzma` `bit - 1` underflow.
 
-##### `crates/steamkit-tests/tests/depot_manifest.rs` - 344 lines
+##### `crates/steamkit-tests/tests/depot_manifest.rs` - 541 lines
 **C# counterpart:** `SteamKit2/Tests/DepotManifestFacts.cs`
 **Purpose:** Parsing and decrypting depot manifests, and the binary
 serialisation round trip.
@@ -9605,7 +9655,7 @@ $env:CARGO_BUILD_JOBS = 2
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **981 passed, 0 failed, 4 ignored**. `--no-fail-fast` matters: it lets
+Expect **1044 passed, 0 failed, 4 ignored**. `--no-fail-fast` matters: it lets
 every test binary report, so one failure does not hide the rest. §11.1 of this guide
 governs the build (one shared `target/`, `CARGO_BUILD_JOBS=2`, never two cargo
 runs at once).
@@ -10342,8 +10392,10 @@ the porting notes §17.2 has the full comparison.
 
 ### 10.7 macOS and Windows-only machine info
 
-The machine-ID collection has per-platform implementations. The macOS (IOKit) and Windows
-(WMI) paths are ported; the Linux path falls back to a generic implementation.
+The machine-ID collection has per-platform implementations, each compiled only on its target
+(`WindowsMachineInfoProvider` and its impl are `#[cfg(target_os = "windows")]`). The macOS and
+Windows paths are ported; Linux reads `/var/lib/dbus/machine-id`, `/sys/class/net/*/address` and
+`/proc/cmdline`; other platforms use `DefaultMachineInfoProvider`.
 
 ### 10.8 DNS is resolved eagerly
 
@@ -10399,6 +10451,10 @@ $env:CARGO_BUILD_JOBS = 2
 cargo build --workspace
 ```
 
+On Linux the workspace additionally needs `libssl-dev` and `pkg-config` (the TLS backend is
+`native-tls`). `steamkit-nethook` is `#![cfg(windows)]` with a Windows-only `windows` dependency,
+so it compiles as an empty crate on the other platforms.
+
 ### 11.3 The four verification gates
 
 These are the automated checks that the port still matches the C#. Run all four.
@@ -10450,12 +10506,18 @@ $env:CARGO_BUILD_JOBS = 2
 cargo test --workspace --no-fail-fast
 ```
 
-Expect **981 passed, 0 failed, 4 ignored**.
+Expect **1044 passed, 0 failed, 4 ignored**.
 
 **Always use `--no-fail-fast`.** Without it, cargo stops at the first failing test binary
 and hides every failure after it. That is not a hypothetical: an earlier run of this project
 reported "4 failed" when the real number was 8, because the run had stopped at the first
 failure.
+
+**CI.** `.github/workflows/linux-ci.yml` (workflow "Linux CI") runs on `ubuntu-latest` for
+pushes and pull requests to `main` and for `workflow_dispatch`: it installs `libssl-dev` and
+`pkg-config`, sets up stable Rust (`dtolnay/rust-toolchain@stable`) with `Swatinem/rust-cache@v2`,
+then runs `cargo check --locked --workspace --all-targets` and `cargo test --locked --workspace --no-fail-fast` (`--locked` keeps CI on the committed `Cargo.lock`).
+`steamkit-nethook` contributes no tests there: its crate root is `#![cfg(windows)]`.
 
 The five ignored tests are ignored on purpose and each says why in its source:
 two in `cdn_client.rs` need a mock HTTP transport that `reqwest` cannot be given without a
@@ -10636,7 +10698,7 @@ git show 94812dc3:SteamKit2/SteamKit2/Types/SteamID.cs
 | `Resources/ProtobufDumper` | ported; **exercised** — `--protos` round-trips the 72 vendored `steam/` protos (72 in, 72 out, stable) |
 | `Resources/NetHookAnalyzer2` | ported to a CLI; **exercised** — it decodes a real capture produced by the port itself |
 | `Resources/NetHook2` | ported to a `cdylib`; the log format is proven consistent with the analyzer, but the DLL has **never been injected into a real `Steam.exe`** — see [§15.2](#152-what-still-needs-a-person) |
-| `SteamKit2/Tests` | 33 of 34 files ported; `Helpers/*` folded into `tests/common/mod.rs`; plus seven Rust-only files (§7.2.8). **981 pass, 0 fail, 4 ignored** |
+| `SteamKit2/Tests` | 33 of 34 files ported; `Helpers/*` folded into `tests/common/mod.rs`; plus seven Rust-only files (§7.2.8). **1044 pass, 0 fail, 4 ignored** |
 | Live-network tests | 4 `#[ignore]`d (documented inline) |
 | The CM protocol over TCP | **exercised** — the server answers the logon with a `ClientLogOnResponse`; see [§15](#15-what-has-been-verified-against-live-steam) |
 | The CM protocol over the websocket | **not working** — the server does not answer the hello |

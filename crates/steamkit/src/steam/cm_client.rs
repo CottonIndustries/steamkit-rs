@@ -45,7 +45,7 @@ use crate::util::debug_network_listener::IDebugNetworkListener;
 use crate::util::net_helpers::NetHelpers;
 use steamkit_protos::steam::{
     CMsgClientHeartBeat, CMsgClientHello, CMsgClientLoggedOff, CMsgClientLogonResponse,
-    CMsgClientSessionToken, CMsgMulti, CMsgProtoBufHeader,
+    CMsgClientSessionToken, CMsgProtoBufHeader,
 };
 
 /// The protocol version sent in `ClientHello` (same value as
@@ -2580,7 +2580,7 @@ mod tests {
     }
 
     fn multi_bytes(payload: Vec<u8>, size_unzipped: u32) -> Vec<u8> {
-        let mut message = ClientMsgProtobuf::<CMsgMulti>::new(EMsg::Multi);
+        let mut message = ClientMsgProtobuf::<steamkit_protos::steam::CMsgMulti>::new(EMsg::Multi);
         message.body_mut().message_body = Some(payload);
         message.body_mut().size_unzipped = Some(size_unzipped);
 

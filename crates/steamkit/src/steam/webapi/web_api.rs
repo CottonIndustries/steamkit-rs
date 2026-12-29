@@ -34,6 +34,32 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(100);
 /// responses while keeping a hostile server from exhausting memory.
 const MAX_WEB_API_RESPONSE_SIZE: u64 = 64 * 1024 * 1024;
 
+/// The budgets a Web API VDF response body must fit before it is handed to
+/// the text KeyValues reader. The reader builds one heap node per entry and
+/// stages the whole document as `Vec<char>`; these bounds keep a hostile
+/// endpoint from inflating a small response into an unbounded tree.
+#[derive(Clone, Copy, Debug)]
+struct VdfLimits {
+    /// Maximum raw body size in bytes.
+    wire_bytes: usize,
+    /// Maximum number of entries (nodes other than the root).
+    entries: usize,
+    /// Maximum total decoded name and value bytes.
+    bytes: usize,
+    /// Maximum nesting depth.
+    depth: usize,
+}
+
+/// The VDF response budgets: the same entry and byte caps as the binary
+/// KeyValues reader, the text reader's depth cap, and a wire size that bounds
+/// the text reader's `Vec<char>` staging buffer (four bytes per input byte).
+const WEB_API_VDF_LIMITS: VdfLimits = VdfLimits {
+    wire_bytes: 16 * 1024 * 1024,
+    entries: 65_536,
+    bytes: 16 * 1024 * 1024,
+    depth: 256,
+};
+
 /// The characters `Uri.EscapeDataString` leaves alone: `A-Z`, `a-z`, `0-9`,
 /// `-`, `_`, `.` and `~`. `percent_encoding` has no constant for exactly this
 /// set.
@@ -397,18 +423,7 @@ impl AsyncInterface {
             .await?;
         let body = self.read_response_body(response).await?;
 
-        let mut key_value = KeyValue::new();
-        let mut cursor = Cursor::new(body.as_slice());
-
-        key_value
-            .read_as_text(&mut cursor)
-            .map(|()| key_value)
-            .map_err(|error| {
-                SteamError::Malformed(format!(
-                    "An internal error occurred when attempting to parse the response from the WebAPI server. \
-                     This can indicate a change in the VDF format. {error}"
-                ))
-            })
+        parse_vdf_response(&body)
     }
 
     /// Calls a Web API function and parses the protobuf response.
@@ -652,6 +667,523 @@ async fn read_capped_response_body(
         Ok(result) => result.map(|()| body.into_bytes()),
         Err(_) => Err(SteamError::Timeout(timeout)),
     }
+}
+
+/// Parses a Web API VDF response body into a [`KeyValue`].
+///
+/// The body is peer data and the text KeyValues reader has no entry or byte
+/// budget, so the document is checked against [`WEB_API_VDF_LIMITS`] without
+/// allocating before the reader builds the tree. A parse failure becomes the
+/// same [`SteamError::Malformed`] the Web API client has always reported.
+fn parse_vdf_response(body: &[u8]) -> Result<KeyValue, SteamError> {
+    let parsed = check_vdf_response(body, WEB_API_VDF_LIMITS).and_then(|()| {
+        let mut key_value = KeyValue::new();
+        let mut cursor = Cursor::new(body);
+
+        key_value.read_as_text(&mut cursor).map(|()| key_value)
+    });
+
+    parsed.map_err(|error| {
+        SteamError::Malformed(format!(
+            "An internal error occurred when attempting to parse the response from the WebAPI server. \
+             This can indicate a change in the VDF format. {error}"
+        ))
+    })
+}
+
+/// Rejects a VDF document whose raw size, entry count, decoded name/value
+/// bytes or nesting depth exceeds `limits`.
+fn check_vdf_response(body: &[u8], limits: VdfLimits) -> Result<(), SteamError> {
+    if body.len() > limits.wire_bytes {
+        return Err(SteamError::Malformed(format!(
+            "Web API VDF response is {} bytes, more than the maximum allowed size of {} bytes.",
+            body.len(),
+            limits.wire_bytes
+        )));
+    }
+
+    let chars = VdfChars::new(body)?;
+    let mut reader = VdfGuardReader::new(chars);
+    let mut budget = VdfBudget::default();
+
+    guard_vdf_document(&mut reader, &mut budget, limits)
+}
+
+/// Decoded characters of a VDF document, matching the text reader's encoding
+/// detection: UTF-8 BOM, UTF-16 LE/BE BOM, otherwise lossy UTF-8.
+enum VdfChars<'a> {
+    Utf8(LossyUtf8Chars<'a>),
+    Utf16(Utf16Chars<'a>),
+}
+
+impl<'a> VdfChars<'a> {
+    fn new(bytes: &'a [u8]) -> Result<Self, SteamError> {
+        if bytes.starts_with(b"\xEF\xBB\xBF") {
+            return Ok(VdfChars::Utf8(LossyUtf8Chars::new(&bytes[3..])));
+        }
+
+        if bytes.starts_with(b"\xFF\xFE") {
+            return Ok(VdfChars::Utf16(Utf16Chars::new(&bytes[2..], false)?));
+        }
+
+        if bytes.starts_with(b"\xFE\xFF") {
+            return Ok(VdfChars::Utf16(Utf16Chars::new(&bytes[2..], true)?));
+        }
+
+        Ok(VdfChars::Utf8(LossyUtf8Chars::new(bytes)))
+    }
+}
+
+impl Iterator for VdfChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        match self {
+            VdfChars::Utf8(chars) => chars.next(),
+            VdfChars::Utf16(chars) => chars.next(),
+        }
+    }
+}
+
+/// Lossy UTF-8 decoding to `char`s without allocating, matching
+/// `String::from_utf8_lossy`.
+struct LossyUtf8Chars<'a> {
+    remaining: &'a [u8],
+    valid: std::str::Chars<'a>,
+    replacement_pending: bool,
+}
+
+impl<'a> LossyUtf8Chars<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        let mut chars = LossyUtf8Chars {
+            remaining: bytes,
+            valid: "".chars(),
+            replacement_pending: false,
+        };
+        chars.refill();
+        chars
+    }
+
+    /// Loads the next valid prefix and queues one replacement character for
+    /// the invalid sequence (if any) that follows it.
+    fn refill(&mut self) {
+        if self.remaining.is_empty() {
+            return;
+        }
+
+        match std::str::from_utf8(self.remaining) {
+            Ok(text) => {
+                self.valid = text.chars();
+                self.remaining = &[];
+            }
+            Err(error) => {
+                let (valid, rest) = self.remaining.split_at(error.valid_up_to());
+                // The prefix before the reported error is valid UTF-8.
+                self.valid = std::str::from_utf8(valid).unwrap_or("").chars();
+                let invalid_len = error.error_len().unwrap_or(rest.len());
+                self.remaining = &rest[invalid_len..];
+                self.replacement_pending = true;
+            }
+        }
+    }
+}
+
+impl Iterator for LossyUtf8Chars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        loop {
+            if let Some(ch) = self.valid.next() {
+                return Some(ch);
+            }
+
+            if self.replacement_pending {
+                self.replacement_pending = false;
+                self.refill();
+                return Some('\u{FFFD}');
+            }
+
+            if self.remaining.is_empty() {
+                return None;
+            }
+
+            self.refill();
+        }
+    }
+}
+
+/// UTF-16 decoding to `char`s without allocating, matching the text reader's
+/// UTF-16 decoding (unpaired surrogates become U+FFFD).
+struct Utf16Chars<'a> {
+    bytes: &'a [u8],
+    position: usize,
+    big_endian: bool,
+}
+
+impl<'a> Utf16Chars<'a> {
+    fn new(bytes: &'a [u8], big_endian: bool) -> Result<Self, SteamError> {
+        if bytes.len() % 2 != 0 {
+            return Err(SteamError::Malformed(
+                "Web API VDF response is a UTF-16 document with an incomplete code unit."
+                    .to_string(),
+            ));
+        }
+
+        Ok(Utf16Chars {
+            bytes,
+            position: 0,
+            big_endian,
+        })
+    }
+
+    fn unit_at(&self, position: usize) -> Option<u16> {
+        let pair = self.bytes.get(position..position + 2)?;
+        let pair = [pair[0], pair[1]];
+
+        Some(if self.big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        })
+    }
+}
+
+impl Iterator for Utf16Chars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let unit = self.unit_at(self.position)?;
+        self.position += 2;
+
+        if !(0xD800..=0xDBFF).contains(&unit) {
+            if (0xDC00..=0xDFFF).contains(&unit) {
+                return Some('\u{FFFD}');
+            }
+
+            return Some(char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}'));
+        }
+
+        if let Some(low) = self.unit_at(self.position) {
+            if (0xDC00..=0xDFFF).contains(&low) {
+                self.position += 2;
+                let code =
+                    0x1_0000 + (u32::from(unit) - 0xD800) * 0x400 + (u32::from(low) - 0xDC00);
+                return Some(char::from_u32(code).unwrap_or('\u{FFFD}'));
+            }
+        }
+
+        Some('\u{FFFD}')
+    }
+}
+
+/// A token as the VDF guard needs to see it. The variants mirror what the
+/// text reader's `read_token` produces so the guard counts the same entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VdfToken {
+    /// A quoted empty string (`""`).
+    Empty,
+    /// An unquoted `{`.
+    OpenBrace,
+    /// An unquoted `}`.
+    CloseBrace,
+    /// Any other token, with its decoded length in UTF-8 bytes.
+    Text {
+        quoted: bool,
+        conditional: bool,
+        bytes: usize,
+    },
+}
+
+impl VdfToken {
+    fn is_empty(self) -> bool {
+        self == VdfToken::Empty
+    }
+
+    fn is_conditional(self) -> bool {
+        matches!(
+            self,
+            VdfToken::Text {
+                conditional: true,
+                ..
+            }
+        )
+    }
+
+    fn byte_len(self) -> usize {
+        match self {
+            VdfToken::Empty => 0,
+            VdfToken::OpenBrace | VdfToken::CloseBrace => 1,
+            VdfToken::Text { bytes, .. } => bytes,
+        }
+    }
+}
+
+/// The tokenizer half of the text KeyValues reader, reproducing its token
+/// rules over a decoded character stream without allocating tokens.
+struct VdfGuardReader<I: Iterator<Item = char>> {
+    chars: std::iter::Peekable<I>,
+}
+
+impl<I: Iterator<Item = char>> VdfGuardReader<I> {
+    fn new(chars: I) -> Self {
+        VdfGuardReader {
+            chars: chars.peekable(),
+        }
+    }
+
+    fn is_end(&mut self) -> bool {
+        self.chars.peek().is_none()
+    }
+
+    fn skip_line(&mut self) {
+        while let Some(ch) = self.chars.next() {
+            if ch == '\n' {
+                break;
+            }
+        }
+    }
+
+    fn eat_white_space_and_comments(&mut self) {
+        loop {
+            while let Some(&ch) = self.chars.peek() {
+                if ch.is_whitespace() {
+                    self.chars.next();
+                } else {
+                    break;
+                }
+            }
+
+            if self.chars.peek() == Some(&'/') {
+                self.skip_line();
+                continue;
+            }
+
+            break;
+        }
+    }
+
+    /// Reads the next token; `None` at end of input.
+    fn read_token(&mut self) -> Option<VdfToken> {
+        self.eat_white_space_and_comments();
+
+        let next = *self.chars.peek()?;
+
+        if next == '"' {
+            self.chars.next();
+            let mut bytes = 0usize;
+
+            while let Some(&ch) = self.chars.peek() {
+                if ch == '\\' {
+                    self.chars.next();
+                    match self.chars.next() {
+                        Some('\\') | Some('n') | Some('r') | Some('t') => bytes += 1,
+                        Some(other) => bytes += other.len_utf8(),
+                        None => break,
+                    }
+                    continue;
+                }
+
+                if ch == '"' {
+                    break;
+                }
+
+                self.chars.next();
+                bytes += ch.len_utf8();
+            }
+
+            // The closing quote, or `None` at the end of input.
+            self.chars.next();
+
+            return Some(if bytes == 0 {
+                VdfToken::Empty
+            } else {
+                VdfToken::Text {
+                    quoted: true,
+                    conditional: false,
+                    bytes,
+                }
+            });
+        }
+
+        if next == '{' {
+            self.chars.next();
+            return Some(VdfToken::OpenBrace);
+        }
+
+        if next == '}' {
+            self.chars.next();
+            return Some(VdfToken::CloseBrace);
+        }
+
+        let mut conditional_start = false;
+        let mut conditional = false;
+        let mut bytes = 0usize;
+
+        while let Some(&ch) = self.chars.peek() {
+            if ch == '"' || ch == '{' || ch == '}' {
+                break;
+            }
+
+            if ch == '[' {
+                conditional_start = true;
+            }
+
+            if ch == ']' && conditional_start {
+                conditional = true;
+            }
+
+            if ch.is_whitespace() {
+                break;
+            }
+
+            bytes += ch.len_utf8();
+            self.chars.next();
+        }
+
+        Some(VdfToken::Text {
+            quoted: false,
+            conditional,
+            bytes,
+        })
+    }
+}
+
+/// Counts the entries and decoded name/value bytes the text reader would
+/// allocate.
+#[derive(Default)]
+struct VdfBudget {
+    entries: usize,
+    bytes: usize,
+}
+
+impl VdfBudget {
+    fn charge(
+        &mut self,
+        entries: usize,
+        bytes: usize,
+        limits: VdfLimits,
+    ) -> Result<(), SteamError> {
+        self.entries = self.entries.saturating_add(entries);
+        if self.entries > limits.entries {
+            return Err(SteamError::Malformed(format!(
+                "Web API VDF response exceeds the maximum of {} entries.",
+                limits.entries
+            )));
+        }
+
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > limits.bytes {
+            return Err(SteamError::Malformed(format!(
+                "Web API VDF response exceeds the maximum of {} decoded bytes.",
+                limits.bytes
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+/// Walks a VDF document without allocating, charging the entries and decoded
+/// bytes the text reader would build. Malformed documents are left for the
+/// reader to reject; only budget overruns are reported here.
+fn guard_vdf_document<I: Iterator<Item = char>>(
+    reader: &mut VdfGuardReader<I>,
+    budget: &mut VdfBudget,
+    limits: VdfLimits,
+) -> Result<(), SteamError> {
+    loop {
+        let Some(root_name) = reader.read_token() else {
+            break;
+        };
+
+        if root_name.is_empty() {
+            break;
+        }
+
+        let mut value = match reader.read_token() {
+            Some(token) => token,
+            None => return Ok(()),
+        };
+
+        if value.is_conditional() {
+            value = match reader.read_token() {
+                Some(token) => token,
+                None => return Ok(()),
+            };
+        }
+
+        if value != VdfToken::OpenBrace {
+            return Ok(());
+        }
+
+        guard_vdf_children(reader, 0, budget, limits)?;
+
+        if reader.is_end() {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Walks the children of one VDF node, matching the text reader's
+/// `recursive_load_from_buffer`.
+fn guard_vdf_children<I: Iterator<Item = char>>(
+    reader: &mut VdfGuardReader<I>,
+    depth: usize,
+    budget: &mut VdfBudget,
+    limits: VdfLimits,
+) -> Result<(), SteamError> {
+    if depth > limits.depth {
+        return Err(SteamError::Malformed(format!(
+            "Web API VDF response exceeds the maximum nesting depth of {}.",
+            limits.depth
+        )));
+    }
+
+    loop {
+        let name = match reader.read_token() {
+            Some(token) => token,
+            None => return Ok(()),
+        };
+
+        if name.is_empty() {
+            return Ok(());
+        }
+
+        if name == VdfToken::CloseBrace {
+            break;
+        }
+
+        let mut value = match reader.read_token() {
+            Some(token) => token,
+            None => return Ok(()),
+        };
+
+        if value.is_conditional() {
+            value = match reader.read_token() {
+                Some(token) => token,
+                None => return Ok(()),
+            };
+        }
+
+        if value == VdfToken::CloseBrace {
+            return Ok(());
+        }
+
+        if value == VdfToken::OpenBrace {
+            budget.charge(1, name.byte_len(), limits)?;
+            guard_vdf_children(reader, depth + 1, budget, limits)?;
+        } else {
+            if value.is_conditional() {
+                return Ok(());
+            }
+
+            budget.charge(1, name.byte_len().saturating_add(value.byte_len()), limits)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Builds the query string: the API key first, then the format (unless the
@@ -1007,6 +1539,242 @@ mod tests {
         assert!(
             followed.is_none(),
             "the default Web API client must not follow any redirect, got: {followed:?}"
+        );
+    }
+
+    fn small_vdf_limits() -> VdfLimits {
+        VdfLimits {
+            wire_bytes: 64,
+            entries: 3,
+            bytes: 8,
+            depth: 2,
+        }
+    }
+
+    #[test]
+    fn vdf_response_parses_a_normal_document() {
+        let body = br#"
+            // A directory response.
+            "response"
+            {
+                "success" "1"
+                "serverlist"
+                {
+                    "0"
+                    {
+                        "endpoint" "ext1-sea1.steamserver.net:27017"
+                        "type" "netfilter"
+                    }
+                }
+            }
+        "#;
+
+        let parsed = parse_vdf_response(body).expect("a normal VDF response parses");
+        let server = parsed.get("serverlist").get("0");
+
+        assert_eq!(parsed.get("success").as_string(), Some("1"));
+        assert_eq!(
+            server.get("endpoint").as_string(),
+            Some("ext1-sea1.steamserver.net:27017")
+        );
+        assert_eq!(server.get("type").as_string(), Some("netfilter"));
+    }
+
+    #[test]
+    fn vdf_response_parses_conditional_entries() {
+        let body = b"\"response\" { \"key\" [$WIN32] \"value\"\n \"plain\" \"leaf\" }";
+
+        let parsed = parse_vdf_response(body).expect("conditional entries parse");
+
+        assert_eq!(parsed.get("key").as_string(), Some("value"));
+        assert_eq!(parsed.get("plain").as_string(), Some("leaf"));
+    }
+
+    #[test]
+    fn vdf_response_parses_utf16_documents() {
+        let text = "\"response\" { \"key\" \"value\" }";
+        let mut body = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+
+        let parsed = parse_vdf_response(&body).expect("a UTF-16 document parses");
+
+        assert_eq!(parsed.get("key").as_string(), Some("value"));
+    }
+
+    #[test]
+    fn vdf_response_with_an_unterminated_quote_fails_as_malformed() {
+        let error = parse_vdf_response(b"\"response\" { \"key\" \"unterminated")
+            .expect_err("the parser must reject the document");
+
+        assert!(matches!(error, SteamError::Malformed(_)));
+    }
+
+    #[test]
+    fn vdf_guard_accepts_exactly_the_entry_cap() {
+        let body = b"\"r\" { a 1\n b 2\n c 3\n }";
+        assert!(check_vdf_response(body, small_vdf_limits()).is_ok());
+
+        let body = b"\"r\" { a 1\n b 2\n c 3\n d 4\n }";
+        let error = check_vdf_response(body, small_vdf_limits())
+            .expect_err("a fourth entry must exceed the entry cap");
+
+        assert!(matches!(
+            error,
+            SteamError::Malformed(message) if message.contains("entries")
+        ));
+    }
+
+    #[test]
+    fn vdf_guard_rejects_a_decoded_byte_budget_overrun() {
+        // `key` and `value` are 8 decoded bytes; `k` pushes the total to 9.
+        let body = b"\"r\" { \"key\" \"value\"\n \"k\" \"\" }";
+        let error = check_vdf_response(body, small_vdf_limits())
+            .expect_err("decoded bytes over the cap must be rejected");
+
+        assert!(matches!(
+            error,
+            SteamError::Malformed(message) if message.contains("decoded bytes")
+        ));
+    }
+
+    #[test]
+    fn vdf_guard_counts_escapes_as_decoded_bytes() {
+        // `a\nb` decodes to three bytes: `a`, newline and `b`; with `k` four.
+        let body = b"\"r\" { \"k\" \"a\\nb\" }";
+        let limits = VdfLimits {
+            bytes: 4,
+            ..small_vdf_limits()
+        };
+        assert!(check_vdf_response(body, limits).is_ok());
+
+        let limits = VdfLimits {
+            bytes: 3,
+            ..small_vdf_limits()
+        };
+        let error = check_vdf_response(body, limits).expect_err("four decoded bytes exceed three");
+
+        assert!(matches!(
+            error,
+            SteamError::Malformed(message) if message.contains("decoded bytes")
+        ));
+    }
+
+    #[test]
+    fn vdf_guard_rejects_nesting_past_the_depth_cap() {
+        let limits = VdfLimits {
+            depth: 2,
+            ..small_vdf_limits()
+        };
+        let at_cap = b"\"r\" { a { b { c 1 } } }";
+        assert!(check_vdf_response(at_cap, limits).is_ok());
+
+        let too_deep = b"\"r\" { a { b { c { d 1 } } } }";
+        let error = check_vdf_response(too_deep, limits).expect_err("depth three exceeds two");
+
+        assert!(matches!(
+            error,
+            SteamError::Malformed(message) if message.contains("nesting depth")
+        ));
+    }
+
+    #[test]
+    fn vdf_guard_rejects_a_body_past_the_wire_cap() {
+        let body =
+            b"\"r\" { \"k\" \"012345678901234567890123456789012345678901234567890123456789\" }";
+        assert!(body.len() > small_vdf_limits().wire_bytes);
+
+        let error = check_vdf_response(body, small_vdf_limits())
+            .expect_err("a body past the wire cap must be rejected");
+
+        assert!(matches!(
+            error,
+            SteamError::Malformed(message) if message.contains("maximum allowed size")
+        ));
+    }
+
+    #[test]
+    fn vdf_response_rejects_an_entry_flood() {
+        // The smallest pair is four wire bytes: `a b\n`.
+        let mut body = String::from("\"response\"\n{\n");
+        for _ in 0..=WEB_API_VDF_LIMITS.entries {
+            body.push_str("a b\n");
+        }
+        body.push_str("}\n");
+
+        let error = parse_vdf_response(body.as_bytes()).expect_err("a flood must be rejected");
+
+        assert!(
+            matches!(&error, SteamError::Malformed(message) if message.contains("entries")),
+            "got: {error}"
+        );
+    }
+
+    /// Serves one raw HTTP response to a single request and returns the
+    /// answer of `AsyncInterface::call` through the default Web API client.
+    async fn call_against_response(server_response: Vec<u8>) -> Result<KeyValue, SteamError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the test server binds");
+        let address = listener
+            .local_addr()
+            .expect("the test server has an address");
+
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+
+            let _ = read_request_head(&mut socket).await;
+            let _ = socket.write_all(&server_response).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let interface = default_interface(address);
+        let result = interface.call("GetFoo", 1, &[]).await;
+        let _ = server.await;
+
+        result
+    }
+
+    fn http_response(body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    #[tokio::test]
+    async fn call_parses_a_normal_vdf_response() {
+        let parsed = call_against_response(http_response(
+            b"\"response\"\n{\n\t\"success\"\t\t\"1\"\n\t\"message\"\t\"ok\"\n}\n",
+        ))
+        .await
+        .expect("a normal VDF response parses");
+
+        assert_eq!(parsed.get("success").as_string(), Some("1"));
+        assert_eq!(parsed.get("message").as_string(), Some("ok"));
+    }
+
+    #[tokio::test]
+    async fn call_rejects_a_vdf_entry_flood() {
+        let mut body = String::from("\"response\"\n{\n");
+        for _ in 0..=WEB_API_VDF_LIMITS.entries {
+            body.push_str("a b\n");
+        }
+        body.push_str("}\n");
+
+        let error = call_against_response(http_response(body.as_bytes()))
+            .await
+            .expect_err("a flood must be rejected");
+
+        assert!(
+            matches!(&error, SteamError::Malformed(message) if message.contains("entries")),
+            "got: {error}"
         );
     }
 }

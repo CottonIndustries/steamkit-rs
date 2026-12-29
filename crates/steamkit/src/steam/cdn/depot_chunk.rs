@@ -35,7 +35,13 @@ const DEPOT_KEY_SIZE: usize = 32;
 
 /// The largest decompressed depot chunk accepted, in bytes. Real chunks are a
 /// few MiB at most; this is a sanity ceiling against hostile manifests.
-const MAX_DECOMPRESSED_CHUNK_SIZE: usize = 1024 * 1024 * 1024;
+///
+/// The same ceiling is enforced when a manifest is decoded
+/// (`MAX_MANIFEST_CHUNK_SIZE` in [`crate::types::depot_manifest`]), so a chunk
+/// declaring more is rejected before an embedder sizes a buffer from
+/// `uncompressed_length`. Embedders that allocate from
+/// [`ChunkData::uncompressed_length`] can use this constant as their bound.
+pub const MAX_DECOMPRESSED_CHUNK_SIZE: usize = 1024 * 1024 * 1024;
 
 /// Decrypts and decompresses depot chunks.
 pub struct DepotChunk;
@@ -113,7 +119,9 @@ impl DepotChunk {
 
             let plaintext = decryptor
                 .decrypt_padded::<Pkcs7>(&mut buffer)
-                .map_err(|_| SteamError::Crypto("Failed to decrypt the depot chunk.".to_string()))?;
+                .map_err(|_| {
+                    SteamError::Crypto("Failed to decrypt the depot chunk.".to_string())
+                })?;
 
             plaintext.len()
         };

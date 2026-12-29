@@ -378,7 +378,6 @@ mod tests {
 
     use crate::networking::steam3::protocol_type::ProtocolTypes;
     use crate::steam::discovery::basic_server_list_proto::BasicServerListProto;
-    use crate::steam::discovery::i_server_list_provider::IServerListProvider;
     use crate::steam::discovery::server_record::MAX_HOST_LENGTH;
 
     use super::*;

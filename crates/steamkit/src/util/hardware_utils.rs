@@ -107,9 +107,11 @@ impl IMachineInfoProvider for DefaultMachineInfoProvider {
 }
 
 /// The provider for Windows.
+#[cfg(target_os = "windows")]
 #[derive(Debug)]
 pub struct WindowsMachineInfoProvider;
 
+#[cfg(target_os = "windows")]
 impl IMachineInfoProvider for WindowsMachineInfoProvider {
     fn machine_guid(&self) -> Option<Vec<u8>> {
         query_machine_guid().map(|guid| guid.into_bytes())

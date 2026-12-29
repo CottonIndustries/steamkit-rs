@@ -25,7 +25,7 @@ use steamkit::steam::handlers::steam_user::steam_user::SteamUser;
 use steamkit::steam::steam_client::callbacks::{ConnectedCallback, DisconnectedCallback};
 use steamkit::steam::steam_client::steam_client::SteamClient;
 use steamkit::steam::webapi::content_server_directory_service::ContentServerDirectoryService;
-use steamkit::types::depot_manifest::{DepotManifest, FileData};
+use steamkit::types::depot_manifest::{ChunkData, DepotManifest, FileData};
 
 const APP_ID: u32 = 480;
 const DEPOT_ID: u32 = 481;
@@ -40,6 +40,15 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How many servers are tried for each download before giving up.
 const MAX_SERVER_TRIES: usize = 5;
+
+/// The largest file, in bytes, the sample will download for its SHA-1 check.
+/// The manifest comes from an unauthenticated content server, so its declared
+/// sizes are peer data.
+const MAX_SAMPLE_FILE_SIZE: u64 = 64 * 1024 * 1024;
+
+/// The largest uncompressed chunk, in bytes, the sample will allocate a
+/// destination buffer for. Real chunks are a few MiB at most.
+const MAX_SAMPLE_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct Report {
@@ -84,8 +93,48 @@ fn public_manifest_id(depot: &steamkit::types::key_value::KeyValue) -> Option<u6
         .and_then(|gid| gid.parse().ok())
 }
 
+/// The declared size of `file`, or an error when it is past the sample budget
+/// or does not fit in memory.
+fn checked_file_size(file: &FileData) -> Result<usize, String> {
+    if file.total_size > MAX_SAMPLE_FILE_SIZE {
+        return Err(format!(
+            "file {:?} declares {} bytes, above the sample budget of {} bytes",
+            file.file_name, file.total_size, MAX_SAMPLE_FILE_SIZE
+        ));
+    }
+
+    usize::try_from(file.total_size).map_err(|_| {
+        format!(
+            "file {:?} declares {} bytes, which does not fit in memory on this platform",
+            file.file_name, file.total_size
+        )
+    })
+}
+
+/// A destination buffer sized from `chunk`'s declared uncompressed length, or
+/// an error when that length is past the sample budget or does not fit in
+/// memory. The manifest is peer data, so the length is checked before the
+/// buffer is allocated.
+fn chunk_buffer(chunk: &ChunkData) -> Result<Vec<u8>, String> {
+    let length = usize::try_from(chunk.uncompressed_length).map_err(|_| {
+        format!(
+            "chunk declares {} bytes, which does not fit in memory on this platform",
+            chunk.uncompressed_length
+        )
+    })?;
+
+    if length > MAX_SAMPLE_CHUNK_SIZE {
+        return Err(format!(
+            "chunk declares {length} bytes, above the sample chunk budget of {MAX_SAMPLE_CHUNK_SIZE} bytes"
+        ));
+    }
+
+    Ok(vec![0u8; length])
+}
+
 /// Downloads every chunk of `file` from the first server that works and
-/// returns the SHA-1 of the reassembled file.
+/// returns the SHA-1 of the reassembled file. Chunks are hashed as they
+/// arrive, so no buffer is sized from the manifest's declared file size.
 async fn download_file(
     cdn: &CdnClient,
     depot_id: u32,
@@ -93,20 +142,62 @@ async fn download_file(
     file: &FileData,
     depot_key: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let mut data = vec![0u8; file.total_size as usize];
+    let expected_size = checked_file_size(file)?;
     let mut last_error = String::from("no server to try");
 
     for server in servers.iter().take(MAX_SERVER_TRIES) {
         let mut failed = None;
+        let mut hasher = Sha1::new();
+        let mut offset = 0usize;
+
         for chunk in &file.chunks {
-            let mut buffer = vec![0u8; chunk.uncompressed_length as usize];
+            let chunk_offset = match usize::try_from(chunk.offset) {
+                Ok(chunk_offset) => chunk_offset,
+                Err(_) => {
+                    failed = Some(format!(
+                        "chunk offset {} does not fit in memory on this platform",
+                        chunk.offset
+                    ));
+                    break;
+                }
+            };
+
+            if chunk_offset != offset {
+                failed = Some(format!(
+                    "chunk at offset {chunk_offset} does not continue the file at offset {offset}"
+                ));
+                break;
+            }
+
+            let mut buffer = match chunk_buffer(chunk) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            };
+
             match cdn
                 .download_depot_chunk_async(depot_id, chunk, server, &mut buffer, Some(depot_key), None, None)
                 .await
             {
                 Ok(written) => {
-                    let start = chunk.offset as usize;
-                    data[start..start + written].copy_from_slice(&buffer[..written]);
+                    let Some(part) = buffer.get(..written) else {
+                        failed = Some(format!(
+                            "the server wrote {written} bytes into a {}-byte chunk buffer",
+                            buffer.len()
+                        ));
+                        break;
+                    };
+
+                    hasher.update(part);
+                    offset = match offset.checked_add(written) {
+                        Some(offset) => offset,
+                        None => {
+                            failed = Some("file offset overflow".to_string());
+                            break;
+                        }
+                    };
                 }
                 Err(error) => {
                     failed = Some(error.to_string());
@@ -116,7 +207,13 @@ async fn download_file(
         }
 
         match failed {
-            None => return Ok(Sha1::digest(&data).to_vec()),
+            None if offset == expected_size => return Ok(hasher.finalize().to_vec()),
+            None => {
+                last_error = format!(
+                    "{}: chunks cover {offset} bytes, but the manifest declares {expected_size}",
+                    server.host().unwrap_or("?")
+                );
+            }
             Some(error) => {
                 last_error = format!("{}: {error}", server.host().unwrap_or("?"));
             }
@@ -333,13 +430,15 @@ async fn run_checks(
     let mut wrong_key = depot_key.clone();
     wrong_key[0] ^= 0xFF;
     let chunk = &file.chunks[0];
-    let mut buffer = vec![0u8; chunk.uncompressed_length as usize];
-    match cdn
-        .download_depot_chunk_async(DEPOT_ID, chunk, &servers[0], &mut buffer, Some(&wrong_key), None, None)
-        .await
-    {
-        Err(error) => report.pass("Wrong depot key rejected", error.to_string()),
-        Ok(_) => report.fail("Wrong depot key rejected", "the chunk was accepted"),
+    match chunk_buffer(chunk) {
+        Ok(mut buffer) => match cdn
+            .download_depot_chunk_async(DEPOT_ID, chunk, &servers[0], &mut buffer, Some(&wrong_key), None, None)
+            .await
+        {
+            Err(error) => report.pass("Wrong depot key rejected", error.to_string()),
+            Ok(_) => report.fail("Wrong depot key rejected", "the chunk was accepted"),
+        },
+        Err(error) => report.fail("Wrong depot key rejected", error),
     }
 
     // A CDN auth token: many servers don't need one, so only the answer is shown.
@@ -528,4 +627,72 @@ async fn main() -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_file_size_accepts_a_file_at_the_budget() {
+        let file = FileData {
+            file_name: "small.bin".to_string(),
+            total_size: MAX_SAMPLE_FILE_SIZE,
+            ..FileData::default()
+        };
+
+        assert_eq!(
+            checked_file_size(&file),
+            Ok(usize::try_from(MAX_SAMPLE_FILE_SIZE).expect("the budget fits in usize"))
+        );
+    }
+
+    #[test]
+    fn checked_file_size_rejects_a_file_above_the_budget() {
+        let file = FileData {
+            file_name: "huge.bin".to_string(),
+            total_size: MAX_SAMPLE_FILE_SIZE + 1,
+            ..FileData::default()
+        };
+
+        let error = checked_file_size(&file).expect_err("a file over the budget is refused");
+        assert!(error.contains("above the sample budget"), "got: {error}");
+    }
+
+    #[test]
+    fn checked_file_size_rejects_a_hostile_u64_max_file() {
+        let file = FileData {
+            file_name: "hostile.bin".to_string(),
+            total_size: u64::MAX,
+            ..FileData::default()
+        };
+
+        let error = checked_file_size(&file).expect_err("a u64::MAX file is refused");
+        assert!(error.contains("above the sample budget"), "got: {error}");
+    }
+
+    #[test]
+    fn chunk_buffer_accepts_a_small_chunk() {
+        let chunk = ChunkData {
+            uncompressed_length: 1024,
+            ..ChunkData::default()
+        };
+
+        let buffer = chunk_buffer(&chunk).expect("a small chunk fits the budget");
+        assert_eq!(buffer.len(), 1024);
+    }
+
+    #[test]
+    fn chunk_buffer_rejects_a_chunk_above_the_budget_before_allocating() {
+        let chunk = ChunkData {
+            uncompressed_length: u32::MAX,
+            ..ChunkData::default()
+        };
+
+        let error = chunk_buffer(&chunk).expect_err("a hostile chunk length is refused");
+        assert!(
+            error.contains("above the sample chunk budget"),
+            "got: {error}"
+        );
+    }
 }

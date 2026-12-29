@@ -69,6 +69,11 @@ impl Drop for ManipulationGuard<'_> {
 /// The most lobbies cached or returned from one lobby-list response.
 const MAX_LOBBIES_PER_RESPONSE: usize = 1000;
 
+/// The most lobbies the local user is tracked as being in at once. A hostile
+/// CM decides which join and create responses succeed, so the membership set
+/// needs its own bound instead of growing with every accepted reply.
+const MAX_JOINED_LOBBIES: usize = 256;
+
 /// The most members read from one lobby-data message.
 pub(super) const MAX_LOBBY_MEMBERS: usize = 1024;
 
@@ -568,6 +573,17 @@ impl SteamMatchmaking {
         self.joined_lobbies.clear();
     }
 
+    /// Records that the local user is in a lobby, unless the membership set is
+    /// already at `MAX_JOINED_LOBBIES`. Re-recording a known lobby is always
+    /// allowed.
+    fn track_joined_lobby(&self, lobby_steam_id: SteamID, app_id: u32) {
+        if self.joined_lobbies.contains_key(&lobby_steam_id)
+            || self.joined_lobbies.len() < MAX_JOINED_LOBBIES
+        {
+            self.joined_lobbies.insert(lobby_steam_id, app_id);
+        }
+    }
+
     /// Finishes a lobby manipulation job. Handled responses remove their
     /// request from the pending ones; this also removes it when the job fails
     /// or is cancelled (on disconnect, for example).
@@ -630,7 +646,7 @@ impl SteamMatchmaking {
                         ),
                     );
                     // Creating a lobby puts the local user in it.
-                    self.joined_lobbies.insert(lobby_steam_id, app_id);
+                    self.track_joined_lobby(lobby_steam_id, app_id);
                 }
             }
         }
@@ -929,7 +945,7 @@ impl SteamMatchmaking {
 
             self.lobby_cache.cache_lobby(app_id, lobby.clone());
             if enter_response == EChatRoomEnterResponse::Success {
-                self.joined_lobbies.insert(lobby_steam_id, app_id);
+                self.track_joined_lobby(lobby_steam_id, app_id);
             }
             joined_lobby = Some(lobby);
         }
@@ -2662,5 +2678,129 @@ mod tests {
             .downcast_ref::<LobbyDataCallback>()
             .expect("the callback is a LobbyDataCallback");
         assert_eq!(callback.app_id(), APP_ID);
+    }
+
+    #[tokio::test]
+    async fn joined_lobbies_are_capped_across_join_responses() {
+        let (client, handler) = handler_and_client();
+        let overflow = 16usize;
+
+        for index in 0..MAX_JOINED_LOBBIES + overflow {
+            let lobby_id = SteamID::from_id(1_000 + index as u64);
+            join_lobby_for_test(
+                &client,
+                &handler,
+                JobID::from_value(1_000 + index as u64),
+                lobby_id,
+                1,
+            )
+            .await;
+            let _ = client.get_callback();
+        }
+
+        assert_eq!(handler.joined_lobbies.len(), MAX_JOINED_LOBBIES);
+        assert!(handler
+            .joined_lobbies
+            .contains_key(&SteamID::from_id(1_000)));
+        let overflow_id = SteamID::from_id(1_000 + MAX_JOINED_LOBBIES as u64);
+        assert!(!handler.joined_lobbies.contains_key(&overflow_id));
+
+        // A lobby beyond the cap is not tracked, so its unsolicited lobby
+        // data is not accepted as a membership update.
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(EMsg::ClientMMSLobbyData, None, lobby_data(overflow_id, 2)),
+            )
+            .await
+            .expect("lobby data must be handled");
+        assert!(client.get_callback().is_none());
+    }
+
+    #[tokio::test]
+    async fn joined_lobby_cap_frees_a_slot_and_covers_create() {
+        let (client, handler) = handler_and_client();
+
+        for index in 0..MAX_JOINED_LOBBIES {
+            let lobby_id = SteamID::from_id(2_000 + index as u64);
+            join_lobby_for_test(
+                &client,
+                &handler,
+                JobID::from_value(2_000 + index as u64),
+                lobby_id,
+                1,
+            )
+            .await;
+            let _ = client.get_callback();
+        }
+        assert_eq!(handler.joined_lobbies.len(), MAX_JOINED_LOBBIES);
+
+        let overflow_id = SteamID::from_id(3_000);
+        join_lobby_for_test(&client, &handler, JobID::from_value(3_000), overflow_id, 1).await;
+        let _ = client.get_callback();
+        assert!(!handler.joined_lobbies.contains_key(&overflow_id));
+
+        // Leaving a tracked lobby frees a slot for a later join.
+        let first_id = SteamID::from_id(2_000);
+        let leave_job = JobID::from_value(3_001);
+        handler.pending_lobby_requests.insert(
+            leave_job,
+            PendingLobbyRequest::LeaveLobby {
+                app_id: APP_ID,
+                lobby_steam_id: first_id,
+            },
+        );
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSLeaveLobbyResponse,
+                    Some(leave_job),
+                    leave_response(first_id),
+                ),
+            )
+            .await
+            .expect("leave lobby response must be handled");
+        let _ = client.get_callback();
+        assert!(!handler.joined_lobbies.contains_key(&first_id));
+
+        join_lobby_for_test(&client, &handler, JobID::from_value(3_002), overflow_id, 1).await;
+        let _ = client.get_callback();
+        assert_eq!(handler.joined_lobbies.len(), MAX_JOINED_LOBBIES);
+        assert!(handler.joined_lobbies.contains_key(&overflow_id));
+
+        // A successful create response at the cap must not grow the set.
+        let created_id = SteamID::from_id(5_000);
+        let create_job = JobID::from_value(5_000);
+        handler.lobby_manipulation_requests.insert(
+            create_job,
+            LobbyManipulationRequest::CreateLobby(CMsgClientMmsCreateLobby {
+                app_id: Some(APP_ID),
+                lobby_type: Some(ELobbyType::Private.value()),
+                max_members: Some(4),
+                lobby_flags: Some(0),
+                persona_name_owner: Some("owner".to_string()),
+                ..Default::default()
+            }),
+        );
+        let response = CMsgClientMmsCreateLobbyResponse {
+            app_id: Some(APP_ID),
+            eresult: Some(EResult::OK.value()),
+            steam_id_lobby: Some(created_id.convert_to_u64()),
+        };
+        handler
+            .handle_msg(
+                &client,
+                &proto_packet(
+                    EMsg::ClientMMSCreateLobbyResponse,
+                    Some(create_job),
+                    response,
+                ),
+            )
+            .await
+            .expect("create lobby response must be handled");
+        assert_eq!(handler.joined_lobbies.len(), MAX_JOINED_LOBBIES);
+        assert!(!handler.joined_lobbies.contains_key(&created_id));
+        assert!(client.get_callback().is_some());
     }
 }

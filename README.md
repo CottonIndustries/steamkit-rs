@@ -6,7 +6,7 @@ A Rust port of [SteamKit2](https://github.com/SteamRE/SteamKit), the .NET librar
 
 **Complete.** This is a full port of SteamKit2 **4.0.0-Beta.1** (commit `94812dc3`), including the post-Beta.1 fixes through `3fd5b411` (`4.0.0-Beta.3` + 1): every public type, all 14 samples, all 5 tools and all 33 C# test files are ported, with no known behavioural gaps. The crate is **1.4.0**.
 
-- 981 tests pass (`cargo test --workspace --no-fail-fast`); the 4 live tests are `#[ignore]`d. v1.2.0 shipped with 575, v1.3.0 with 855 and v1.4.0 with 981.
+- 1044 tests pass (`cargo test --workspace --no-fail-fast`); the 4 live tests are `#[ignore]`d. v1.2.0 shipped with 575, v1.3.0 with 855, v1.4.0 with 981 and the current tree has 1044.
 - Protocol pins: SteamKit2 `94812dc3` (base) + fixes through `3fd5b411`, Protobufs `bdb3957d`.
 - Port includes the Steam mobile-app enum sync (EOSType/OS/EResult renames and new TVOS values), the 1.1.0 dependency refresh (prost 0.14.6, windows 0.101.0, zstd 0.14.5 with zstd 1.6.0 CVE fix) and the 1.1.1 refresh (serde 1.0.230, serde_json 1.0.157, chrono 0.4.46, rand 0.10.5, tracing 0.1.45) and later bumps (tokio 1.55.0, thiserror 2.0.24, zstd 0.14.6).
 
@@ -33,6 +33,11 @@ cargo test --workspace --no-fail-fast
 ```
 
 The test suite needs no network access; the few live tests are `#[ignore]`d.
+
+On Linux the workspace needs `libssl-dev` and `pkg-config` (see Platform support). GitHub Actions
+runs `cargo check --locked --workspace --all-targets` and `cargo test --locked --workspace --no-fail-fast` on
+`ubuntu-latest` via `.github/workflows/linux-ci.yml` (on pushes and pull requests to `main`, and
+`workflow_dispatch`).
 
 ## Documentation
 
@@ -66,6 +71,8 @@ Three more samples run PASS/FAIL checks against live Steam:
 - `900_live_check` logs on with a QR code and checks a logged-on session. It doesn't change anything on the account.
 - `901_live_cdn` logs on anonymously (no QR code, no account) and downloads a small free depot through the CDN, checking every file against the manifest.
 - `902_live_account` logs on with a QR code and checks persona state (only `Invisible`, then back to `Offline`), the Dota 2 game coordinator and a CDN download with the account's depot key, then keeps the session up for `STEAMKIT_SOAK_MINUTES` minutes (default 30). It sends no chat message and doesn't change the account name.
+
+Both CDN checks treat the manifest as peer data: besides the library's manifest ceilings (`MAX_MANIFEST_FILE_SIZE` 64 GiB per file, `MAX_MANIFEST_CHUNK_SIZE` 1 GiB per chunk, equal to the public `MAX_DECOMPRESSED_CHUNK_SIZE`), a file or chunk declared larger than 64 MiB is refused (`MAX_SAMPLE_FILE_SIZE`, `MAX_SAMPLE_CHUNK_SIZE`) and every chunk is hashed into a running SHA-1, so no buffer is sized from the manifest's declared file size.
 
 ## Crates
 
